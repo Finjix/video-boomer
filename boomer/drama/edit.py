@@ -1,6 +1,7 @@
 """The cut: edit decision list from script + clip QA, then the final render.
 
-EDL rows: {"id", "clip", "in", "out" (source seconds), "speed" (1.0-1.15, pitch kept), "subs" (source seconds), "music"}.
+EDL rows: {"id", "clip", "in", "out" (source seconds), "speed" (pitch kept; includes the global FINAL_SPEED),
+"shot_speed" (the shot's own speed before FINAL_SPEED), "subs" (source seconds), "music"}.
 A shot lasts frames(r) / 24 s on the timeline; every timeline computation goes through `frames()` so picture, sound,
 subtitles and music stay in sync.
 
@@ -13,10 +14,11 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
-from boomer.drama import media
+from boomer.drama import creative, media
 from boomer.drama.project import ASSETS, Project, read, write
 
 FPS = 24
@@ -28,11 +30,18 @@ SUB_STYLE = {"16:9": {"size": 96, "margin_v": 172, "max_chars": 16, "outline": 3
 WARNING = {"16:9": ASSETS / "overlay" / "warning_16x9.png", "9:16": ASSETS / "overlay" / "warning_9x16.png"}
 DIALOGUE_LUFS = -16.0
 AMBIENT_LUFS = -26.0           # shots without lines: their wind/room sound stays a bed under the music
-TAIL = 1.2                     # hold the last frame while the music fades out
+TAIL = 0.5                     # hold the last frame while the music fades out (longer reads as a freeze)
 BGM_GAIN_DB = -9.0             # music bed ~10 dB under dialogue, ducked further while someone speaks
 TARGET_LUFS, TARGET_TP = -14.0, -1.5
-MAX_SPEED = 1.15               # dialogue may be sped up to 1.15x (pitch kept) to fit the length limit
-PRE, POST = 0.25, 0.3          # padding around speech
+FINAL_SPEED = 1.1              # the whole cut plays at 1.1x (picture and dialogue, pitch kept; music keeps its tempo)
+TARGET_CPS = 4.8               # characters per second over a shot's dialogue span (first word to last, pauses included)
+                               # before FINAL_SPEED, i.e. ~5.3 c/s heard: Magi spreads lines over its whole 4-5 s
+                               # generation (~3-4 c/s, with long gaps between two speakers), which reads as dawdling
+MAX_SHOT_SPEED = 1.4           # never speed a shot's own speech past this (before FINAL_SPEED)
+MAX_SPEED = 1.55               # with FINAL_SPEED, the most _fit may push dialogue to meet the length limit
+PRE, POST = 0.15, 0.2          # padding around speech
+REACTION_ROOM = 0.5            # a dialogue shot may keep at most this much extra action from the QA's best range
+MOVE_ROOM = 1.0                # ... or this much when the script gives it a camera move (it often plays before the line)
 AUDIO_TAIL = 0.3               # L-cut: a shot's sound may run this far past its picture, fading under the next shot
 
 
@@ -83,16 +92,23 @@ def _num(v, default):
     return float(v) if isinstance(v, (int, float)) else default
 
 
-DIALOGUE_SPEED = 1.1           # conflict dialogue plays at 1.1x (pitch kept), the usual short-drama pace
+def speech_speed(lines: list[dict]) -> float:
+    """The shot speed that brings its speech up to TARGET_CPS (never slower than 1.0, never past MAX_SHOT_SPEED)."""
+    talk = max(l["end"] for l in lines) - min(l["start"] for l in lines)
+    chars = sum(len(clean_text(l["text"]).replace(" ", "")) for l in lines)
+    if talk <= 0 or not chars:
+        return 1.0
+    return round(min(MAX_SHOT_SPEED, max(1.0, TARGET_CPS / (chars / talk))), 3)
 
 
 def build_edl(p: Project) -> dict:
     """Cut each shot to its essentials.
 
     Silent shots keep the script's planned length, starting at the QA's best_in. Dialogue shots keep the spoken lines
-    plus a little air (PRE/POST) and play at DIALOGUE_SPEED; if the script planned more time than that, the QA's best
-    range fills it. review/edl_overrides.json ({"S01": {"in": 0.3, "out": 4.1, "speed": 1.0}, ...}) is applied last, so
-    the reviewer's choices survive rebuilding."""
+    plus a little air (PRE/POST), sped up until the speech runs at TARGET_CPS; the shot never grows to fill the time the
+    script planned (at most REACTION_ROOM of the QA's best range is kept for the key action). Every shot then plays at
+    FINAL_SPEED. review/edl_overrides.json ({"S01": {"in": 0.3, "out": 4.1, "speed": 1.0}, ...}; speed is the shot's own,
+    before FINAL_SPEED) is applied last, so the reviewer's choices survive rebuilding."""
     s = p.script()
     style = SUB_STYLE[p.brief["aspect"]]
     overrides = read(p.path("review", "edl_overrides.json"), {})
@@ -117,8 +133,9 @@ def build_edl(p: Project) -> dict:
         if lines:
             a = max(first, min(l["start"] for l in lines) - PRE)
             b = min(end_max, max(l["end"] for l in lines) + POST)
-            speed = DIALOGUE_SPEED
-            room = target * speed - (b - a)             # source seconds the plan still allows
+            speed = speech_speed(lines)
+            moving = bool(creative.camera_moves(shot))
+            room = min(MOVE_ROOM if moving else REACTION_ROOM, max(target * speed - (b - a), MOVE_ROOM if moving else 0))
             if room > 0:
                 grow = min(room, max(0.0, a - best_in))
                 a -= grow
@@ -131,6 +148,8 @@ def build_edl(p: Project) -> dict:
         override = dict(overrides.get(sid, {}))
         segments = override.pop("segments", None)          # [[in, out], ...]: jump cuts inside one clip
         base.update(override)
+        base["shot_speed"] = base["speed"]
+        base["speed"] = round(base["speed"] * FINAL_SPEED, 4)
         pieces = [dict(base, id=f"{sid}.{k + 1}", **{"in": x, "out": y}) for k, (x, y) in enumerate(segments)] if segments else [base]
         for row in pieces:
             row["in"], row["out"] = _q(row["in"]), _q(min(row["out"], end_max))
@@ -164,18 +183,18 @@ def total_seconds(edl: dict) -> float:
 
 
 def _fit(p: Project, edl: dict, keep: set = frozenset()) -> None:
-    """Keep the cut under the limit: speed dialogue up to MAX_SPEED, then shorten silent shots, then tails.
+    """Keep the cut under the limit: speed dialogue up further (to MAX_SPEED at most), then shorten silent shots, then tails.
     Shots in `keep` (reviewer overrides) are left alone."""
     limit = p.brief["max_seconds"] - 0.5
     over = total_seconds(edl) - limit
     if over <= 0:
         return
     talk = [r for r in edl["shots"] if r["subs"] and r["id"] not in keep]
-    talk_len = sum(span(r) * r.get("speed", 1.0) for r in talk)
+    talk_len = sum(span(r) for r in talk)
     if talk_len:
-        speed = min(MAX_SPEED, max(r.get("speed", 1.0) for r in talk), talk_len / max(talk_len - over, 0.1))
+        factor = talk_len / max(talk_len - over, 0.1)          # scale every dialogue shot alike, each capped
         for r in talk:
-            r["speed"] = round(max(r.get("speed", 1.0), speed), 3)
+            r["speed"] = round(min(MAX_SPEED, max(r.get("speed", 1.0), r.get("speed", 1.0) * factor)), 4)
     for silent_first in (True, False):
         for r in sorted(edl["shots"], key=lambda r: -span(r)):
             over = total_seconds(edl) - limit
@@ -223,8 +242,9 @@ def plan_bgm(edl: dict) -> list[dict]:
 
 # ---------------------------------------------------------------- subtitles
 
-def _ts(t: float) -> str:
-    cs = int(round(t * 100))
+def _ts(t: float, end: bool = False) -> str:
+    """ASS time in centiseconds; an end time rounds down, so a subtitle never spills onto the next shot's first frame."""
+    cs = int(t * 100 + 1e-6) if end else int(round(t * 100))
     return f"{cs // 360000}:{cs // 6000 % 60:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
 
 
@@ -235,7 +255,7 @@ def subtitle_events(edl: dict) -> list[tuple[float, float, str]]:
         speed = r.get("speed", 1.0)
         for sub in r["subs"]:
             a = t0 + max(0.0, (sub["start"] - r["in"]) / speed)
-            b = t0 + min(span(r), (sub["end"] - r["in"]) / speed)
+            b = t0 + min(span(r) - 1.5 / FPS, (sub["end"] - r["in"]) / speed)   # the burned-in subs run ~1 frame late: stay off the cut
             if b - a >= 0.2:
                 events.append((a, b, sub["text"]))
         t0 += span(r)
@@ -243,7 +263,7 @@ def subtitle_events(edl: dict) -> list[tuple[float, float, str]]:
     for i in range(len(events) - 1):          # no overlaps: each subtitle ends when the next starts
         a, b, text = events[i]
         if b > events[i + 1][0]:
-            events[i] = (a, events[i + 1][0], text)
+            events[i] = (a, events[i + 1][0] - 1.5 / FPS, text)
     return events
 
 
@@ -265,7 +285,7 @@ Style: Sub,{FONT_NAME},{st['size']},&H00FFFFFF,&H00FFFFFF,&H00000000,&H90000000,
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     events = subtitle_events(edl)
-    lines = [f"Dialogue: 0,{_ts(a)},{_ts(b)},Sub,,0,0,0,,{text}" for a, b, text in events]
+    lines = [f"Dialogue: 0,{_ts(a)},{_ts(b, end=True)},Sub,,0,0,0,,{text}" for a, b, text in events]
     srt = []
     f = lambda t: f"{int(t // 3600):02d}:{int(t // 60 % 60):02d}:{int(t % 60):02d},{int(round(t * 1000)) % 1000:03d}"
     for n, (a, b, text) in enumerate(events, 1):
@@ -424,6 +444,7 @@ def render(p: Project, out_name: str | None = None) -> Path:
              "-r:v:0", str(FPS), "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart",
              "-metadata", f"title={p.script().get('title', p.name)}", dst]
     media.run(args, cwd=p.dir)
+    shutil.copy2(dst, p.dir.parent / dst.name)     # the deliverable also sits directly in the data folder (D:\test)
     return dst
 
 

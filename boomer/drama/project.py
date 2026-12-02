@@ -1,6 +1,6 @@
-"""A drama-ad project folder: the brief, the creative files, generated media and the final cut.
+r"""A drama-ad project folder: the brief, the creative files, generated media and the final cut.
 
-projects/<name>/
+<data_dir>/<name>/   (data_dir: VIDEO_BOOMER_DATA or %APPDATA%\video-boomer\settings.json)
   brief.json                 inputs: direction text, aspect, length limit, sample video/script, asset images
   analysis/sample.json       Gemini breakdown of the sample video (reference only, never copied)
   analysis/assets.json       Gemini description of every asset image (who/what it is, how it can be used)
@@ -20,10 +20,13 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 from pathlib import Path
 
+from boomer.common import data_dir
+
 ROOT = Path(__file__).resolve().parents[2]
-PROJECTS = ROOT / "projects"
+PROJECTS = data_dir()             # settings.json "data_dir" (D:\test here), never the repository
 ASSETS = ROOT / "assets"
 ASPECTS = {"16:9": (1920, 1080), "9:16": (1080, 1920)}
 _STATE_LOCK = threading.Lock()
@@ -44,7 +47,14 @@ def write(path: Path, value) -> Path:
     tmp = path.with_name(path.name + ".tmp")
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)
     tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    for attempt in range(20):       # Windows refuses the replace while another thread is reading the file
+        try:
+            os.replace(tmp, path)
+            break
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.05)
     return path
 
 

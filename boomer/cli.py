@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 from boomer import credentials, lumos, net
+from boomer.common import data_dir
 
 
 def _uploads(paths, kind):
@@ -57,7 +58,7 @@ def main() -> None:
         p.add_argument("--aspect", default="16:9", choices=lumos.MAGI_ASPECTS)
         p.add_argument("--no-audio", action="store_true", help="do not generate audio")
         p.add_argument("--enhance", action="store_true", help="turn on Lumos prompt enhancement (off by default)")
-        p.add_argument("--out", default="output"); p.add_argument("--timeout", type=float, default=3600)
+        p.add_argument("--out", default=str(data_dir() / "output")); p.add_argument("--timeout", type=float, default=3600)
         p.add_argument("--no-wait", action="store_true")
         return p
 
@@ -72,7 +73,7 @@ def main() -> None:
     image.add_argument("--format", default="png", choices=lumos.IMAGE_FORMATS)
     image.add_argument("--background", default="auto", choices=("auto", "opaque", "transparent"))
     image.add_argument("--count", type=int, default=1)
-    image.add_argument("--out", default="output"); image.add_argument("--timeout", type=float, default=1800)
+    image.add_argument("--out", default=str(data_dir() / "output")); image.add_argument("--timeout", type=float, default=1800)
     image.add_argument("--no-wait", action="store_true")
     i2v = generation("i2v"); i2v.add_argument("prompt"); i2v.add_argument("--image", nargs="+", required=True)
     i2v.add_argument("--audio", nargs="*")

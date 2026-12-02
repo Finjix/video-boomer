@@ -11,7 +11,8 @@
   python -m boomer.drama cover NAME [--force]
   python -m boomer.drama sheet NAME              keyframe grid (review/keyframes.jpg)
   python -m boomer.drama edl NAME                edit decision list from script + QA (edit edl.json by hand if needed)
-  python -m boomer.drama final NAME              render final/<name>_16x9.mp4
+  python -m boomer.drama final NAME              render final/<name>_16x9.mp4, then the review below
+  python -m boomer.drama review NAME [--no-gemini]  2 fps frame sheets + pacing metrics + Gemini pass (review/final_review.md)
 """
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ import json
 import sys
 from pathlib import Path
 
-from boomer.drama import creative, edit, media, render
+from boomer.drama import creative, edit, media, render, review
 from boomer.drama.project import Project, collect_assets, write
 
 
@@ -41,8 +42,10 @@ def main() -> None:
     new.add_argument("--sample-video"); new.add_argument("--sample-script")
     new.add_argument("--assets", nargs="*", default=[]); new.add_argument("--aspect", choices=("16:9", "9:16"), default="16:9")
     new.add_argument("--max-seconds", type=int, default=60); new.add_argument("--notes")
-    for name in ("analyze", "check", "sheet", "edl", "final"):
+    for name in ("analyze", "check", "sheet", "edl"):
         sub.add_parser(name).add_argument("name")
+    fi = sub.add_parser("final"); fi.add_argument("name"); fi.add_argument("--no-review", action="store_true")
+    rw = sub.add_parser("review"); rw.add_argument("name"); rw.add_argument("--no-gemini", action="store_true")
     c = sub.add_parser("concepts"); c.add_argument("name"); c.add_argument("--n", type=int, default=3)
     c.add_argument("--notes-file")
     sc = sub.add_parser("script"); sc.add_argument("name"); sc.add_argument("--concept"); sc.add_argument("--notes-file")
@@ -114,6 +117,12 @@ def main() -> None:
               f"{int(info['format']['size']) / 1e6:.1f} MB")
         problems = edit.check_cuts(p, out)
         print("cuts: clean" if not problems else "cuts:\n  " + "\n  ".join(problems))
+        if not a.no_review:
+            review.run(p, out)
+            print(p.path("review", "final_review.md").read_text(encoding="utf-8"))
+    elif a.cmd == "review":
+        review.run(p, ask_gemini=not a.no_gemini)
+        print(p.path("review", "final_review.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

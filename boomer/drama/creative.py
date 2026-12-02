@@ -9,18 +9,20 @@ import json
 from pathlib import Path
 
 from boomer import gemini
+from boomer.common import home
 from boomer.drama import media
 from boomer.drama.project import ROOT, Project, read, write
 
 PLAYBOOK = ROOT / "docs" / "drama-playbook.md"
+PRIVATE_PLAYBOOK = home() / "playbook-private.md"     # team-internal learnings, kept out of the (public) repository
 
 SYSTEM = """你是点点互动《无尽冬日》（Whiteout Survival）发行部的资深买量创意总监兼短剧编剧，专做"AI 真人剧情"买量视频：
-写实真人电影质感、冰雪末日背景、喜剧夸张、强反差、强钩子，每条 ≤60 秒。你的创意要大胆、新鲜、好笑、有记忆点，
+写实真人电影质感、冰雪末日背景、喜剧夸张、强反差、强钩子，每条 ≤40 秒。你的创意要大胆、新鲜、好笑、有记忆点，
 同时能被 AI 生图/生视频稳定拍出来。严格遵守下面的《创作手册》。示例视频只作结构与节奏参考，绝不照抄其桥段、场景和台词。
 所有输出为严格 JSON（不要 markdown 代码块）。
 
 《创作手册》
-""" + (PLAYBOOK.read_text(encoding="utf-8") if PLAYBOOK.exists() else "")
+""" + "\n\n".join(f.read_text(encoding="utf-8") for f in (PLAYBOOK, PRIVATE_PLAYBOOK) if f.exists())
 
 
 def _brief_text(p: Project) -> str:
@@ -125,19 +127,41 @@ SCRIPT_SPEC = """输出完整分镜脚本 JSON（严格按此结构）：
  "locations":[{"id":"L1","name":"","plate_prompt":"英文，无主要人物的场景空镜提示词（可含群演/道具/光线），用于统一场景"}],
  "shots":[{"id":"S01","beat":"链条节点","seconds":成片中该镜时长(1.2-5),
    "location":"L1","cast":["出场的cast id（需要保持一致的主要角色）"],
-   "shot":"景别","camera":"运镜",
+   "shot":"景别+机位（大远景/全景/中景/中近景/近景/特写/大特写；过肩/低机位仰拍/俯拍/平视），如：过肩近景（从胖叔右肩后拍主角）",
+   "camera":"一个纯粹运镜：缓推/急推/拉/上摇/横摇/侧移/前拉跟拍/升/手持晃动/固定（固定须写明虚化前景和主体大动作）",
    "keyframe_prompt":"英文，首帧画面：构图、人物位置/朝向/表情/动作起点、前后景、光线；用 cast 的 name 指代人物；如需屏幕/面板文字，写明中文内容",
    "video_prompt":"中文，这几秒内发生的动作、表情变化、镜头运动；台词写成：<look_zh>用<语气>说：“台词”；无台词写明（无台词）",
    "dialogue":[{"who":"cast id 或 extra","line":"台词（≤15字）","emotion":"语气"}],
-   "gen_seconds":Magi生成秒数(4-8，见手册),
+   "gen_seconds":Magi生成秒数(4-5，见下方要求),
    "mode":"frames（默认，首帧生成）或 reference（参考图多镜头，仅用于一问一答的对话戏）",
    "music":"suspense|comedy|epic|silence（该镜头的配乐情绪）",
-   "sfx":"音效建议"}],
+   "sfx":"音效建议",
+   "acting":"中文，表演节拍：这几秒里说话人和反应者的表情如何变化，分 2-3 拍写，具体到眉、眼、嘴、头、肩、手，
+             如：胖叔先斜眼挑眉→说到“真讲究”嘴角一撇、鼻孔哼气、下巴一抬→说完憋笑抖肚子；主角眼角抽动、咬牙假笑"}],
  "cover":{"title":"封面大字（≤10字，强冲突/强悬念）","subtitle":"副标题（可空，≤12字）",
           "prompt":"英文，封面画面（主角+冲突+高低配反差，留出上方或中部大字区域），并写明大字内容与样式"},
  "review_notes":"你对本脚本风险点的自检"}
-要求：shots 14-22 个；所有 seconds 之和 = total_seconds，且在 45 到 {max_seconds} 秒之间；前 3 秒必须是钩子；
-第 20 秒前出现查验数值面板；结尾必须有升级宣言与带「无尽冬日」的口号；台词总量适中（约 15-22 句）。"""
+要求（买量投放逻辑，按手册「节奏」一节）：
+- 时长：剧情需要多长就多长，绝不凑时长；所有 seconds 之和 = total_seconds ≤ {max_seconds} 秒（成片还会整体 1.1 倍速）。
+  shots 10-16 个，平均每镜 2-2.5 秒；seconds 按“台词按快语速说完 + 关键动作”估算（每秒约 5-6 字），不留空拍。
+- 人物要说话：无台词镜头最多 2 个（如数值面板特写、升级爽点），且每个 ≤2 秒；其余镜头都有台词，冲突靠一句接一句的对话推进。
+- 多人同框：至少 40% 的镜头是 2-3 个主要角色同框（双人中景、过肩、三人全景、一人说一人反应），冲突、嘲讽、查验、
+  安排住所这类互动戏优先同框拍；同框镜头的 cast 列出全部在画面里的角色，keyframe_prompt 写清每个人的站位、朝向和动作。
+  同框镜头里可以一问一答（同一镜最多 2 句、两人各一句，合计 ≤24 字），dialogue 按说话顺序写，video_prompt 写清谁先说谁后说。
+- 前 3 秒必须是钩子；第 15 秒前出现查验数值面板；结尾必须有升级宣言与带「无尽冬日」的口号；台词约 14-20 句。
+- gen_seconds：台词合计 ≤16 字用 4，≤24 字用 5（Magi 会把台词铺满生成时长，生成越长说得越慢）。
+- 镜头语言（手册第四节）：至少用 4 种景别，相邻两镜不能同景别、同机位。两人对话至少一组过肩正反打（keyframe_prompt 写清
+  前景是谁的肩背、虚化、占画面一侧约 20%，焦点在对面说话人脸上；守 180° 轴线，左右关系不变）。每镜只写一个运镜，全片至少用
+  到 4 种运镜（推/拉/摇/移/跟/升/手持），固定镜头不超过 3 个。施压或炫耀方用低机位仰拍，受辱方用俯拍。开头前 3 秒是
+  “环境或动作 → 情绪近景急推”。
+- 表演（手册「表演」一节）：每镜都写 acting，表情要随台词实时变化、有起有落，不能一个表情从头摆到尾；
+  反应者也要有明确的反应（翻白眼、憋笑、倒吸气、瞳孔放大、嘴角抽动）；用短剧演员那种略夸张的喜剧表演，
+  说话带手势和头肩动作。不写“表情僵硬/面无表情”以外的抽象词（如“很生气”），要写成具体的五官动作。"""
+
+
+def _script_limit(p: Project) -> int:
+    """Script seconds allowed: the cut adds a cover frame and a 1 s end hold, and plays at 1.1x."""
+    return int(p.brief["max_seconds"] - 2)
 
 
 def script(p: Project, concept_id: str | None = None, notes: str = "") -> dict:
@@ -148,7 +172,7 @@ def script(p: Project, concept_id: str | None = None, notes: str = "") -> dict:
         prompt += "【选定方案】\n" + json.dumps(chosen, ensure_ascii=False, indent=1) + "\n\n"
     if notes:
         prompt += "【主审意见，务必落实】\n" + notes + "\n\n"
-    prompt += SCRIPT_SPEC.replace("{max_seconds}", str(p.brief["max_seconds"] - 2))
+    prompt += SCRIPT_SPEC.replace("{max_seconds}", str(_script_limit(p)))
     out = gemini.generate(prompt, system=SYSTEM, json_out=True, temperature=0.9)
     p.save_script(out, note=f"from concept {concept_id}")
     return out
@@ -189,6 +213,8 @@ def check(p: Project) -> list[str]:
         for who in shot.get("cast", []):
             if who not in cast:
                 problems.append(f"{sid}: unknown cast {who}")
+        if sum(len(d.get("line", "")) for d in shot.get("dialogue", [])) > 26:
+            problems.append(f"{sid}: more than 24 chars of lines in one shot")
         for d in shot.get("dialogue", []):
             if len(d.get("line", "")) > 16:
                 problems.append(f"{sid}: line longer than 15 chars: {d['line']}")
@@ -196,16 +222,67 @@ def check(p: Project) -> list[str]:
             problems.append(f"{sid}: gen_seconds {shot.get('gen_seconds')} outside 4-12")
         if shot.get("mode", "frames") not in ("frames", "reference"):
             problems.append(f"{sid}: unknown mode {shot.get('mode')}")
-    limit = p.brief["max_seconds"]
-    if total > limit - 1:
-        problems.append(f"total {total:.1f}s exceeds {limit - 1}s")
-    if total < 30:
-        problems.append(f"total {total:.1f}s looks too short")
+    limit = _script_limit(p)
+    if total > limit:
+        problems.append(f"total {total:.1f}s exceeds {limit}s")
+    shots = s.get("shots", [])
+    silent = [x["id"] for x in shots if not x.get("dialogue")]
+    if len(silent) > 2:
+        problems.append(f"{len(silent)} shots without lines ({', '.join(silent)}); at most 2")
+    for x in shots:
+        if not x.get("dialogue") and float(x.get("seconds", 0)) > 2.2:
+            problems.append(f"{x['id']}: silent shot of {x['seconds']}s; keep it under 2.2s")
+        chars = sum(len(d.get("line", "")) for d in x.get("dialogue", []))
+        if chars and chars / float(x.get("seconds", 1) or 1) < 3.0:
+            problems.append(f"{x['id']}: {chars} chars over {x.get('seconds')}s plans slow speech; shorten the shot")
+        if len(x.get("dialogue", [])) > 1 and len(set(x.get("cast", []))) < 2:
+            problems.append(f"{x['id']}: several lines but only one person in frame")
+    problems += camera_problems(shots)
+    group = [x for x in shots if len(set(x.get("cast", []))) >= 2]
+    if shots and len(group) < 0.4 * len(shots):
+        problems.append(f"only {len(group)}/{len(shots)} shots have two or more characters in frame; want 40%+")
     banned = ("最强", "第一", "顶级", "最好")
     for shot in s.get("shots", []):
         for d in shot.get("dialogue", []):
             if any(w in d.get("line", "") for w in banned):
                 problems.append(f"{shot['id']}: absolute wording in line {d['line']}")
+    return problems
+
+
+SIZES = ("大远景", "中全景", "中近景", "大特写", "远景", "全景", "中景", "近景", "特写")
+MOVES = {"推": "推", "拉": "拉", "摇": "摇", "移": "移", "跟": "跟", "升": "升", "降": "升", "手持": "手持", "环绕": "环绕", "甩": "摇"}
+
+
+def shot_size(shot: dict) -> str:
+    text = shot.get("shot", "")
+    return next((k for k in SIZES if k in text), "?")
+
+
+def camera_moves(shot: dict) -> set:
+    text = shot.get("camera", "")
+    return {v for k, v in MOVES.items() if k in text}
+
+
+def camera_problems(shots: list[dict]) -> list[str]:
+    """Shot-size variety, no two neighbours alike, over-the-shoulder coverage and camera-move variety."""
+    problems = []
+    sizes = [shot_size(x) for x in shots]
+    if len(set(sizes) - {"?"}) < 4:
+        problems.append(f"only {len(set(sizes) - {'?'})} shot sizes used ({', '.join(sorted(set(sizes)))}); want 4+")
+    for a, b, sa, sb in zip(shots, shots[1:], sizes, sizes[1:]):
+        if sa == sb and ("过肩" in a.get("shot", "")) == ("过肩" in b.get("shot", "")) and                 camera_moves(a) == camera_moves(b) and not ("过肩" in a.get("shot", "") and "过肩" in b.get("shot", "")):
+            problems.append(f"{a['id']}→{b['id']}: same size ({sa}) and same camera; change size or angle")
+    two_talk = [x for x in shots if len({d.get("who") for d in x.get("dialogue", [])}) > 1
+                or len(set(x.get("cast", []))) >= 2 and x.get("dialogue")]
+    ots = [x for x in shots if "过肩" in x.get("shot", "")]
+    if two_talk and len(ots) < 2:
+        problems.append(f"{len(ots)} over-the-shoulder shots; want at least one shot/reverse pair (2)")
+    moves = set().union(*[camera_moves(x) for x in shots]) if shots else set()
+    if len(moves) < 4:
+        problems.append(f"camera moves used: {', '.join(sorted(moves)) or 'none'}; want 4+ kinds")
+    static = [x["id"] for x in shots if not camera_moves(x)]
+    if len(static) > 3:
+        problems.append(f"{len(static)} shots without a camera move ({', '.join(static)}); at most 3")
     return problems
 
 

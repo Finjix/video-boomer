@@ -27,11 +27,22 @@ def _image_aspect(p: Project) -> str:
     return p.brief["aspect"]
 
 
-def _wait_download(p: Project, key: str, submit, dst: Path, suffix: str, timeout: float = 3600, retries: int = 1) -> Path:
-    """Submit once (or reuse the stored id), wait, download to dst; a failed generation is resubmitted `retries` times."""
+def _fingerprint(*parts) -> str:
+    import hashlib
+    return hashlib.sha1("\n".join(str(x) for x in parts).encode("utf-8")).hexdigest()[:16]
+
+
+def _wait_download(p: Project, key: str, submit, dst: Path, suffix: str, timeout: float = 3600, retries: int = 1,
+                   fingerprint: str | None = None) -> Path:
+    """Submit once (or reuse the stored id), wait, download to dst; a failed generation is resubmitted `retries` times.
+    A stored id is reused only for the same `fingerprint` (prompt + references), so an edited shot is never
+    answered with its old generation."""
+    stored = p.state().get(key) or {}
+    if fingerprint and stored.get("generation_id") and stored.get("fingerprint") != fingerprint:
+        p.remember(key, None)
     for attempt in range(retries + 1):
         try:
-            return _wait_download_once(p, key, submit, dst, suffix, timeout)
+            return _wait_download_once(p, key, submit, dst, suffix, timeout, fingerprint)
         except lumos.GenerationFailed as error:
             p.remember(key, None)
             if attempt == retries:
@@ -39,7 +50,8 @@ def _wait_download(p: Project, key: str, submit, dst: Path, suffix: str, timeout
             _log(f"{key}: {str(error)[:160]} -- resubmitting")
 
 
-def _wait_download_once(p: Project, key: str, submit, dst: Path, suffix: str, timeout: float) -> Path:
+def _wait_download_once(p: Project, key: str, submit, dst: Path, suffix: str, timeout: float,
+                        fingerprint: str | None = None) -> Path:
     state = p.state().get(key) or {}
     gid = state.get("generation_id")
     if gid:
@@ -52,14 +64,14 @@ def _wait_download_once(p: Project, key: str, submit, dst: Path, suffix: str, ti
     if not gid:
         submitted = submit()
         gid = submitted.get("generation_id") or submitted.get("id")
-        p.remember(key, {"generation_id": gid, "submitted": time.strftime("%H:%M:%S")})
+        p.remember(key, {"generation_id": gid, "submitted": time.strftime("%H:%M:%S"), "fingerprint": fingerprint})
         _log(f"{key}: submitted {gid}")
     done = lumos.wait(gid, timeout=timeout, poll=8)
     url = lumos.result_urls(done)[0]
     tmp = dst.with_name(dst.stem + ".download" + suffix)
     net.download(url, tmp, timeout=600)
     tmp.replace(dst)
-    p.remember(key, {"generation_id": gid, "done": True})
+    p.remember(key, {"generation_id": gid, "done": True, "fingerprint": fingerprint or state.get("fingerprint")})
     _log(f"{key}: saved {dst.name}")
     return dst
 
@@ -145,7 +157,9 @@ def keyframe_prompt(p: Project, s: dict, shot: dict) -> tuple[str, list[Path]]:
     prompt = "\n".join([s.get("style", ""), "Reference images:", *legend,
                         f"Shot ({shot.get('shot', '')}): {shot['keyframe_prompt']}",
                         "This is the first frame of a live-action film shot, photorealistic, natural skin texture, "
-                        "cinematic lighting, real people (not 3D, not cartoon).", NO_TEXT])
+                        "cinematic lighting, real people (not 3D, not cartoon)."
+                        + (" Every character is caught mid-expression and mid-gesture (brows, eyes, mouth and hands "
+                           "already acting), never a neutral or posed face." if shot.get("cast") else ""), NO_TEXT])
     return prompt, refs
 
 
@@ -173,7 +187,8 @@ def keyframes(p: Project, only: list[str] | None = None, force: bool = False, wo
                                               resolution="2K", quality="high")
                 return lumos.submit_image(prompt, model=IMAGE_MODEL, aspect_ratio=_image_aspect(p), resolution="2K",
                                           quality="high")
-            return _wait_download(p, f"keyframe:{sid}", submit, dst, ".png", 1800)
+            return _wait_download(p, f"keyframe:{sid}", submit, dst, ".png", 1800,
+                                  fingerprint=_fingerprint(prompt, *refs))
         jobs[sid] = job
     return _parallel(jobs, workers)
 
@@ -205,20 +220,35 @@ def cover(p: Project, force: bool = False) -> Path:
 # ---------------------------------------------------------------- clips
 
 def gen_seconds(shot: dict) -> int:
-    if shot.get("gen_seconds"):
-        return max(4, min(12, int(shot["gen_seconds"])))
+    """Magi spreads the lines over the whole generation, so it gets the least time the lines need at a brisk pace
+    (4 s is its minimum): <=16 chars 4 s, <=24 chars 5 s, more 6 s."""
     chars = sum(len(d.get("line", "")) for d in shot.get("dialogue", []))
-    return 4 if chars <= 8 else 5 if chars <= 15 else 6
+    need = 4 if chars <= 16 else 5 if chars <= 24 else 6
+    if shot.get("gen_seconds"):
+        return max(4, min(need + 1 if chars else 12, int(shot["gen_seconds"])))   # +1 s at most for action
+    return need
 
 
 def video_prompt(p: Project, s: dict, shot: dict) -> str:
-    tail = ("写实真人电影质感，真人演员表演，表情生动夸张但真实；保持人物外观、服装与场景一致；"
-            "台词用中文普通话说出，口型同步，语速自然偏快；保留环境音（风雪声等）；画面中不要出现字幕或任何新增文字。")
+    talk = bool(shot.get("dialogue"))
+    pace = ("台词用中文普通话说出，口型同步；像网剧短剧吵架一样语速快、节奏紧：镜头一开始就立刻开口，"
+            "一句接一句不停顿，说完马上接动作反应；" if talk else "")
+    if len({d.get("who") for d in shot.get("dialogue", [])}) > 1:
+        pace += "画面里的人按台词顺序轮流说话，说话的人嘴动，其他人不说话只做反应；"
+    move = (f"镜头：{shot.get('shot', '')}，运镜只做这一个：{shot['camera']}，从首帧构图开始，不切换景别、不新增人物；"
+            if shot.get("camera") else "")
+    people = bool(shot.get("cast"))
+    acting = (f"表演节拍：{shot['acting']}\n" if shot.get("acting") else "")
+    perform = ("表演像短剧喜剧演员：表情随台词实时变化、有起有落，眉毛、眼神、嘴角、头部和肩膀一直有细节动作，"
+               "说话时带手势；不要面无表情地念台词，不要僵住不动，不要一个表情从头摆到尾；不说话的人也要有明显的表情反应；"
+               if people else "")
+    tail = ("写实真人电影质感，真人演员表演，表情生动夸张但真实；保持人物外观、服装与场景一致；" + perform + move
+            + pace + "保留环境音（风雪声等）；画面中不要出现字幕或任何新增文字。")
     if shot.get("mode") == "reference":
         cast = _cast_map(p, s)
         legend = "；".join(f"参考图{i + 1}是{cast[w]['look_zh']}（{cast[w]['name']}）" for i, w in enumerate(shot.get("cast", [])))
-        return f"{legend}。\n{shot['video_prompt']}\n{tail}"
-    return f"{shot['video_prompt']}\n{tail}"
+        return f"{legend}。\n{shot['video_prompt']}\n{acting}{tail}"
+    return f"{shot['video_prompt']}\n{acting}{tail}"
 
 
 def clips(p: Project, only: list[str] | None = None, force: bool = False, workers: int = 8) -> dict:
@@ -256,7 +286,10 @@ def clips(p: Project, only: list[str] | None = None, force: bool = False, worker
             def submit(kf=kf, prompt=prompt, seconds=seconds):
                 return lumos.submit_frames_to_video(_upload(kf, "image-to-video"), None, prompt, duration=seconds,
                                                     aspect_ratio=aspect)
-        jobs[sid] = (lambda submit=submit, dst=dst, sid=sid: _wait_download(p, f"clip:{sid}", submit, dst, ".mp4", 3600))
+        fp = _fingerprint(prompt, seconds, shot.get("mode"), p.path("keyframes", f"{sid}.png").stat().st_mtime
+                          if p.path("keyframes", f"{sid}.png").exists() else "")
+        jobs[sid] = (lambda submit=submit, dst=dst, sid=sid, fp=fp: _wait_download(p, f"clip:{sid}", submit, dst, ".mp4",
+                                                                                   3600, fingerprint=fp))
     return _parallel(jobs, workers)
 
 

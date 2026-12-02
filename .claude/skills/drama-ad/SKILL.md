@@ -15,7 +15,7 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
 
 - 方向：文本或文件。
 - 画幅：16:9 或 9:16。
-- 时长上限：默认 60 秒。
+- 时长上限：默认 40 秒（`new --max-seconds`）。剧情多长就多长，不凑时长。
 - 可选：示例视频、示例脚本、素材图（文件夹或文件，多为角色三视图定妆照）。
 - 示例和素材都只作参考：示例不能照抄，素材按需挑选，不必全用。
 
@@ -23,6 +23,7 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
 
 - Lumos 登录：`.venv\Scripts\python -m boomer login`（飞书扫码）。
 - Gemini key：`.venv\Scripts\python -m boomer gemini-key <key>`（DPAPI 加密存储；不带参数可查看是否已存）。也可以用环境变量 `GEMINI_NEON_KEY` 覆盖。
+- 产出目录：所有项目、成片和临时文件都放在数据目录（`%APPDATA%\video-boomer\settings.json` 的 `data_dir`，本机为 `D:\test`；环境变量 `VIDEO_BOOMER_DATA` 可覆盖），不放进仓库。自己的临时脚本和抽帧也放在 `D:\test\scratch` 之类的子目录。
 - 资源都在仓库里：
   - 字体 `assets/fonts/source-han-sans-sc/SourceHanSansSC-Heavy.otf`（OFL 协议）
   - 警示语贴片 `assets/overlay/warning_16x9.png` 和 `warning_9x16.png`
@@ -30,37 +31,43 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
 
 ## 步骤
 
-所有命令都写作 `python -m boomer.drama <cmd> NAME`，从仓库根目录用 `.venv\Scripts\python` 运行。产出都在 `projects/NAME/` 下。
+所有命令都写作 `python -m boomer.drama <cmd> NAME`，从仓库根目录用 `.venv\Scripts\python` 运行。产出都在 `<data_dir>/NAME/` 下（下文简写为 `NAME/`）。
 
 1. **立项**：`new NAME --direction 方向.txt --aspect 16:9 [--sample-video 示例.mp4] [--sample-script 脚本.txt] --assets D:/角色 [--notes "额外要求"]`
 2. **分析**：`analyze NAME`。Gemini 看示例视频，得到 `analysis/sample.json`（结构、手法和 `do_not_copy` 禁抄清单）；看每张素材图，得到 `analysis/assets.json`（外观、声线、适合的角色）。
 3. **发散**：`concepts NAME --n 3`，产出 `concepts.md`。
    - **审阅**：读 `concepts.md`，按 `docs/drama-playbook.md` 打分（钩子强度、待遇反差、笑点密度、方向链条完整性、与示例的差异、AI 可拍性）。
    - 选一个方案或融合多个，意见写入 `review/concepts.md`（要具体：保留什么、换掉什么、禁用什么）。
-4. **脚本**：`script NAME --concept C1 --notes-file projects/NAME/review/concepts.md`，产出 `script.json` 和 `script.md`，并自动跑 `check`。
-   - **审阅**要点：
-     - 前 3 秒钩子。
-     - 第 20 秒前出现查验数值面板。
-     - 每镜只有一个人说话，台词 ≤15 字。
+4. **脚本**：`script NAME --concept C1 --notes-file NAME/review/concepts.md`，产出 `script.json` 和 `script.md`，并自动跑 `check`。
+   - **审阅**要点（`check` 会机械检查其中带 * 的项）：
+     - 前 3 秒钩子；第 15 秒前出现查验数值面板。
+     - *总时长 ≤ 上限−2 秒，剧情需要多长就多长；镜头 10–16 个，平均 2–2.5 秒。不许为凑时长加镜头、拉长镜头或放慢台词。
+     - *无台词镜头最多 2 个、每个 ≤2.2 秒；其余镜头都有人说话。
+     - *至少 40% 镜头 2–3 人同框；冲突、嘲讽、查验、安排住所这类互动戏同框拍，不要拆成单人轮切。
+     - *每句 ≤15 字；同框镜头可一问一答，一镜合计 ≤24 字；单人镜头只说一句。
+     - *台词字数和镜头秒数匹配（<3 字/秒 说明镜头留长了）。
+     - *镜头语言（手册第四节）：至少 4 种景别；相邻两镜不同景别同机位；两人对话至少一组过肩正反打（守 180° 轴线）；每镜一个纯粹运镜，全片至少 4 种（推/拉/摇/移/跟/升/手持），固定镜头 ≤3 个。施压方低机位仰拍，受辱方俯拍。`shot` 写“景别+机位”，`camera` 写运镜，两者都会自动写进 Magi 提示词。
      - 配乐分段不要太碎（3–4 段）。
      - 不出现示例桥段，不用极限词。
      - 屏幕和灯牌文字简短。
      - 不写“憋红脸”这类颜色描述。
-     - 总时长 48–58 秒。
    - 大改：把意见写进 `review/script_vN.md`，再跑 `revise NAME --notes-file ...`。
    - 小改：直接编辑 `script.json`（`Project.save_script` 会保留旧版本），然后跑 `check`。
+   - 镜头设计按 `docs/drama-playbook.md` 第四节「镜头语言」和第五节「表演」；团队内部范例和组长反馈在本机的 `%APPDATA%\video-boomer\playbook-private.md`（不入库，仓库是公开的；Gemini 会自动读到）。内部资料只能放在这个文件，不能写进仓库。
 5. **场景空镜**：`plates NAME`。查看 `plates/*.png`，检查空镜里的文字是否正确。
 6. **关键帧 + 封面**（可以并行跑）：`keyframes NAME`、`cover NAME`，再用 `sheet NAME` 生成 `review/keyframes.jpg`。
-   - **审阅**：角色是否一致、构图是否符合镜头意图、屏幕文字是否正确、有无多余文字。
+   - **审阅**：角色是否一致、构图是否符合镜头意图、屏幕文字是否正确、有无多余文字；同框镜头里每个角色都要在、站位朝向对、没有多出一个人。
    - 重做：`keyframes NAME --shots S05 --force`，需要时先改该镜的 `keyframe_prompt`。
 7. **视频片段**：`clips NAME`。Magi-2 首帧模式，台词写在提示词里，会生成同期声；约 2 分钟一段，并发提交。生成 id 存在 `state.json`，中断后重跑会续接，不会重复计费。
 8. **质检**：`qa NAME`。Gemini 转写每段台词并给出时间，用音频能量校准到实际发声位置；同时检查崩坏和口型，结果写入 `clips/Sxx.qa.json`，并生成 `clips/Sxx.sheet.jpg`。
-   - **审阅**：逐个看 sheet，遇到 severity≥2、台词不符或人物崩坏就重拍：先改 `video_prompt`，再跑 `clips --shots Sxx --force`，然后 `qa --shots Sxx --force`。
+   - **审阅**：逐个看 sheet，遇到 severity≥2、台词不符、同框镜头说话人张冠李戴（该说话的没张嘴、别人在说）或人物崩坏就重拍：先改 `video_prompt`，再跑 `clips --shots Sxx --force`，然后 `qa --shots Sxx --force`。
 9. **剪辑表**：`edl NAME`，生成 `edl.json`，规则如下：
    - 无台词镜头保留脚本规划的时长。
-   - 对话镜头只截取“台词 ± 余量”，默认 1.1 倍速（变速不变调）。
+   - 对话镜头只截取“台词 ± 0.15/0.2 秒余量”，最多再留 0.5 秒关键动作（脚本写了运镜的镜头留 1 秒，因为 Magi 的运镜常在开口前完成），绝不按脚本秒数补长。开口前的动作或运镜比 1 秒还长时（比如砸馒头、沿窗横移），用 override 的 `in` 指定入点。
+   - 语速归一：按 Gemini 转写的字数和发声时长，把每镜语速提到 5.2 字/秒（最多 1.3 倍，变速不变调）。
+   - 全片再整体 1.1 倍速（画面和台词；BGM 保持原速），所以听感约 5.7 字/秒。`speed` 字段已含 1.1，`shot_speed` 是单镜自身速度。
    - 长句按真实停顿拆成多条字幕。
-   - 超过时长上限时，先把对话最多提速到 1.15 倍，再压缩无台词镜头。
+   - 超过时长上限时，先按比例把对话提速（含 1.1 最多 1.35 倍），再压缩无台词镜头。
    - 配乐按情绪分段，CC0 曲目优先。
    - 片尾定格 1.2 秒，让 BGM 淡出。
 
@@ -69,16 +76,21 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
      - 只有在被剪掉的那段里，人物姿势没有变化时才能用。
      - 如果人物正在转头或回身，跳切会让人“瞬间归位”，很假。S01 就是这样，最后改回了连续。
    - `{"S07": {"in": 1.2, "out": 3.9}}`：手动指定入出点。
+   - override 里的 `speed` 是单镜自身速度（不含 1.1），整体 1.1 倍速会在其上再乘。
 
    不要直接改 `edl.json`，它会被覆盖。
-10. **成片**：`final NAME`，输出 `final/NAME_16x9.mp4`、`final/cover.jpg`、`final/NAME.srt`。
+10. **成片**：`final NAME`，输出 `final/NAME_16x9.mp4`、`final/cover.jpg`、`final/NAME.srt`，成片同时复制一份直接放在数据目录根下（`D:\test\NAME_16x9.mp4`，方便用户查看），随后自动跑第 11 步。
     - 规格：1080p，24fps，H.264 CRF 20，AAC 48kHz，响度 -14 LUFS。
     - 片头放一帧封面（同剪映的“封面添加至片头”），同时把封面内嵌为 MP4 缩略图。
     - 全程叠加警示语贴片。
-    - **终审**：抽帧检查字幕位置和警示语、封面帧、时长 ≤60 秒。
-    - 让 Gemini 看并听一遍成片（480p 代理），覆盖字幕同步、混音、节奏、穿帮和合规。
-    - 主审逐条核实 Gemini 的意见，确认属实的才修。
     - 把用到的曲目授权告诉用户。
+11. **成片审核（必做，不能跳过）**：`review NAME`（`final` 已自动调用；只想重看可加 `--no-gemini`）。
+    - 每秒抽 2 帧，拼成 `review/final_sheet_NN.jpg`（每张 12 帧 = 6 秒，每格标了成片时间和镜头号），单帧在 `review/final_frames/`。
+    - `review/final_review.md` 给出指标：时长是否 ≤ 上限、镜头数和平均时长、无台词镜头及总秒数、多人同框比例、每镜听感语速（<4.5 字/秒 标为偏慢）、景别种类、过肩镜头、运镜种类、镜头语言检查、切点是否干净。
+    - 看联系表时还要确认每镜的运镜真的拍出来了（Magi 有时会忽略运镜或擅自换景别），过肩镜头的前景肩背是虚化的、没有遮住说话人的脸。
+    - Gemini 看全部联系表并听成片音频，列出画面、节奏、声音、字幕和投放逻辑问题。
+    - **主审必须自己逐张看完全部联系表**，逐帧找：崩坏、人物不一致、穿帮文字、字幕挡脸或压警示语、静帧/卡顿、跳切突变、封面帧。Gemini 的意见只是线索，逐条按原分辨率核实（`review/final_frames/` 或原片抽帧），属实才修。
+    - 不达标（超时、无台词镜头 >2、同框 <40%、偏慢镜头多、切点不干净、任何画面问题）就回到对应步骤修，再 `final` 重出，直到审核通过。审核记录写进 `review/final_check.md`。
 
 ## 经验（实测）
 
@@ -86,6 +98,11 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
 - Magi 会把台词铺满生成时长：短句生成 4 秒，≤15 字生成 5 秒。成片每镜只截取 1.5–4 秒。
 - GPT-Image-2.6 能准确渲染中文屏幕文字和灯牌（2K，quality high，约 20–30 秒一张）。参考图超过 3MB 会自动转成 JPEG，否则服务端拉取会超时。
 - Gemini 转写台词准确；它给的时间戳用 `media.snap_speech` 按音频能量校准。
+- Magi 即使提示词写了“语速快”，实际也只有 3–4 字/秒（4 秒是最短生成时长，台词会被铺满），两人对话之间还会空 0.5–1.3 秒。所以剪辑按“首字到末字”整段语速提速（最多 1.4 倍，再乘 1.1），听感约 5.5–6 字/秒。
+- 生成 id 只在提示词和参考图都没变时才复用（state.json 的 `fingerprint`）。改了 `keyframe_prompt` 或 `video_prompt` 之后直接重跑就行，不会拿回旧图。
+- 同一组人物连续两镜同框时，后一镜要换景别或机位（更紧、低机位、过肩），否则像跳切，道具变化（碗→卡）也会很扎眼。
+- 首帧模式下写“快速后拉”，Magi 可能先推到局部再拉开，人物会从画面边缘“长”出来。同框全景用固定机位或轻微前推。
+- Gemini 终审常见误报：把灯牌当成多余字幕、说领带或手套“消失”、把快速推镜当成跳切。都要按单帧核实。
 - 曲库里的 Kevin MacLeod 曲目是 CC BY，必须署名。默认选曲优先 CC0。
 - Gemini 质检会误报“画面里出现多余字幕/乱码”，原因可能是它拿到了预期台词。凡是判 regen 的片段，都要按原分辨率抽帧核实后再决定是否重拍。
 - 定妆照里的手持道具（拐杖、绳子、包）会被带进远景。关键帧提示词默认已写“不要照搬道具”，仍出现的话就在该镜头补一句“双手空着”。
