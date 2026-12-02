@@ -159,8 +159,18 @@ def keyframe_prompt(p: Project, s: dict, shot: dict) -> tuple[str, list[Path]]:
                         "This is the first frame of a live-action film shot, photorealistic, natural skin texture, "
                         "cinematic lighting, real people (not 3D, not cartoon)."
                         + (" Every character is caught mid-expression and mid-gesture (brows, eyes, mouth and hands "
-                           "already acting), never a neutral or posed face." if shot.get("cast") else ""), NO_TEXT])
+                           "already acting), never a neutral or posed face." if shot.get("cast") else ""),
+                        SNOW_STILL, NO_TEXT])
     return prompt, refs
+
+
+# A keyframe with motion-blurred snow streaks painted over the sky gets animated as a frozen backdrop: Magi keeps
+# the streaks where they are. Only a few sharp flakes go into the still; the video prompt makes the snow fall.
+SNOW_STILL = ("Falling snow, if any, appears only as a few small sharp separate flakes in mid-air; do NOT paint "
+              "motion-blurred snow streaks, a snowfall texture or a hazy snow overlay across the background or sky "
+              "(the snowfall is animated later). Snow lying on the ground and on clothes is fine.")
+SNOW_MOVING = ("环境必须一直在动：大雪持续从画面上方落下、被风斜吹着横扫过画面，前景有雪花快速掠过镜头，远处风雪雾气流动，"
+               "人物的头发、毛领和衣角被风吹动；背景、雪花和天空绝不能是静止不动的贴图；")
 
 
 def keyframes(p: Project, only: list[str] | None = None, force: bool = False, workers: int = 8) -> dict:
@@ -242,8 +252,9 @@ def video_prompt(p: Project, s: dict, shot: dict) -> str:
     perform = ("表演像短剧喜剧演员：表情随台词实时变化、有起有落，眉毛、眼神、嘴角、头部和肩膀一直有细节动作，"
                "说话时带手势；不要面无表情地念台词，不要僵住不动，不要一个表情从头摆到尾；不说话的人也要有明显的表情反应；"
                if people else "")
+    snowy = "雪" in shot.get("video_prompt", "") + shot.get("keyframe_prompt", "") or "snow" in shot.get("keyframe_prompt", "")
     tail = ("写实真人电影质感，真人演员表演，表情生动夸张但真实；保持人物外观、服装与场景一致；" + perform + move
-            + pace + "保留环境音（风雪声等）；画面中不要出现字幕或任何新增文字。")
+            + (SNOW_MOVING if snowy else "") + pace + "保留环境音（风雪声等）；画面中不要出现字幕或任何新增文字。")
     if shot.get("mode") == "reference":
         cast = _cast_map(p, s)
         legend = "；".join(f"参考图{i + 1}是{cast[w]['look_zh']}（{cast[w]['name']}）" for i, w in enumerate(shot.get("cast", [])))

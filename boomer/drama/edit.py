@@ -19,7 +19,7 @@ import subprocess
 from pathlib import Path
 
 from boomer.drama import creative, media
-from boomer.drama.project import ASSETS, Project, read, write
+from boomer.drama.project import ASSETS, PROJECTS, Project, read, write
 
 FPS = 24
 FONT_DIR = ASSETS / "fonts" / "source-han-sans-sc"
@@ -420,6 +420,10 @@ def render(p: Project, out_name: str | None = None) -> Path:
         chains.append(f"[{idx}:v]{to24},{cut},{fit},tpad=stop_mode=clone:stop=2,trim=end_frame={frames(r)},"
                       f"setpts=PTS-STARTPTS,setparams=range=tv[v{i}]")
         labels.append(f"[v{i}]")
+    snow_windows = _snow_windows(p, edl)
+    if snow_windows:
+        inputs += ["-stream_loop", "-1", "-i", str(media.snow_layer(SNOW_CACHE / f"snow_{w}x{h}.mp4", (w, h)))]
+        snow_idx = n_in() - 1
     inputs += ["-i", str(WARNING[aspect])]
     warn_idx = n_in() - 1
     inputs += ["-i", str(mix)]
@@ -427,7 +431,19 @@ def render(p: Project, out_name: str | None = None) -> Path:
     fonts = FONT_DIR.as_posix().replace(":", "\\:")
     subs = ass.relative_to(p.dir).as_posix()
     hold = f",tpad=stop_mode=clone:stop_duration={edl.get('tail', 0.0):.4f}" if edl.get("tail") else ""
-    chains.append(f"{''.join(labels)}concat=n={len(labels)}:v=1:a=0{hold},subtitles={subs}:fontsdir='{fonts}'[vs]")
+    if snow_windows:
+        # composited falling snow: Magi tends to freeze snow that the keyframe painted in, so the edit adds its own
+        total = total_seconds(edl)
+        enable = "+".join(f"between(t,{a:.4f},{b - 0.5 / FPS:.4f})" for a, b in snow_windows)
+        chains.append(f"[{snow_idx}:v]fps={FPS},trim=duration={total:.4f},setpts=PTS-STARTPTS,format=gray,"
+                      f"scale={w}:{h},setsar=1[snowa]")
+        chains.append(f"color=c=white:s={w}x{h}:r={FPS},trim=duration={total:.4f},format=yuv420p,setsar=1[snowc]")
+        chains.append("[snowc][snowa]alphamerge[snow]")
+        chains.append(f"{''.join(labels)}concat=n={len(labels)}:v=1:a=0{hold}[vc]")
+        chains.append(f"[vc][snow]overlay=0:0:format=auto:enable='{enable}',format=yuv420p,"
+                      f"subtitles={subs}:fontsdir='{fonts}'[vs]")
+    else:
+        chains.append(f"{''.join(labels)}concat=n={len(labels)}:v=1:a=0{hold},subtitles={subs}:fontsdir='{fonts}'[vs]")
     chains.append(f"[{warn_idx}:v]scale={w}:{h},format=rgba[warn]")
     chains.append("[vs][warn]overlay=0:0:format=auto,format=yuv420p,"
                   "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709[vout]")
@@ -446,6 +462,34 @@ def render(p: Project, out_name: str | None = None) -> Path:
     media.run(args, cwd=p.dir)
     shutil.copy2(dst, p.dir.parent / dst.name)     # the deliverable also sits directly in the data folder (D:\test)
     return dst
+
+
+SNOW_CACHE = PROJECTS / "_cache"     # the generated snow matte is reused by every project
+
+
+def is_snowy(p: Project, shot: dict) -> bool:
+    """A shot whose prompts or location mention snow: it gets the composited snowfall."""
+    places = {l["id"]: l.get("plate_prompt", "") for l in p.script().get("locations", [])}
+    text = (shot.get("video_prompt", "") + shot.get("keyframe_prompt", "") + places.get(shot.get("location"), "")).lower()
+    return any(w in text for w in ("雪", "snow", "blizzard"))
+
+
+def _snow_windows(p: Project, edl: dict) -> list[tuple[float, float]]:
+    """Timeline spans that get the composited snow: shots whose prompts or location mention snow, unless the EDL row
+    (or an override) sets "snow_fx": false. Neighbouring spans merge; the last one runs through the end hold."""
+    script = {s["id"]: s for s in p.script()["shots"]}
+    t = 1 / FPS if edl.get("cover_frame") else 0.0
+    spans = []
+    for k, r in enumerate(edl["shots"]):
+        on = r.get("snow_fx", is_snowy(p, script.get(r["id"].split(".")[0], {})))
+        end = t + span(r) + (edl.get("tail", 0.0) if k == len(edl["shots"]) - 1 else 0.0)
+        if on:
+            if spans and abs(spans[-1][1] - t) < 1e-6:
+                spans[-1] = (spans[-1][0], end)
+            else:
+                spans.append((t, end))
+        t += span(r)
+    return spans
 
 
 def check_cuts(p: Project, path: Path | None = None) -> list[str]:

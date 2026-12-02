@@ -16,13 +16,15 @@ from boomer.drama.project import Project, read, write
 
 FPS = 2                # frames per second pulled from the cut
 PER_SHEET = 12         # 4 x 3 frames, 6 s of film per sheet
+STILL_BG = 4.0         # media.corner_motion (on the cut) below this in a snowy shot: check that the snow really moves
+                       # (white flakes over snowy ground also read low, so this is a lead to look at, not a verdict)
 
 REVIEW_PROMPT = """你是《无尽冬日》买量短剧成片终审。附件是成片按每秒 2 帧抽出的全部画面（拼成若干张联系表，每格左上角标了
 成片时间和镜头号），以及成片音频。剪辑表摘要：
 {summary}
 逐帧检查并只报告真实存在的问题：
 1) 画面：人物崩坏（脸、手、肢体）、同一角色在不同镜头外观不一致、穿帮（多余人物/文字/乱码）、字幕遮挡人脸或与警示语重叠、
-   画面卡顿/静帧、跳切导致动作突变、构图与剧情不符；
+   画面卡顿/静帧、跳切导致动作突变、构图与剧情不符；背景和飘雪是否真的在动（对比相邻几格，雪花位置完全不变就是静止贴图）；
 2) 节奏与投放逻辑：前 3 秒钩子是否成立；有没有拖沓、没人说话的空镜头；说话是否够快；多人同框是否足够；
    镜头语言是否够丰富（景别变化、过肩正反打、每镜的运镜是否真的做出来了，有没有显得平）；
    冲突链条（受罪→加码→高级去处→查验→实力太低→荒诞住所→再次受罪→主动升级→口号）是否完整、好懂；
@@ -62,6 +64,8 @@ def metrics(p: Project, edl: dict, video: Path) -> dict:
         rows.append({"id": r["id"], "start": round(a, 2), "seconds": round(b - a, 2), "speed": r.get("speed", 1.0),
                      "size": creative.shot_size(shot), "ots": "过肩" in shot.get("shot", ""),
                      "moves": "/".join(sorted(creative.camera_moves(shot))) or "固定",
+                     "bg_motion": media.corner_motion(video, a + 1 / edit.FPS, max(0.3, b - a - 2 / edit.FPS)),
+                     "snowy": edit.is_snowy(p, shot) and r.get("snow_fx", True) is not False,
                      "cast_in_frame": len(set(shot.get("cast", []))), "talks": bool(r["subs"]),
                      "heard_cps": round(chars / talk, 1) if talk > 0.2 else None})
     total = media.duration(video)
@@ -77,6 +81,7 @@ def metrics(p: Project, edl: dict, video: Path) -> dict:
             "sizes": sorted({x["size"] for x in rows}), "ots_shots": [x["id"] for x in rows if x["ots"]],
             "moves": sorted({m for x in rows for m in x["moves"].split("/")}),
             "camera_problems": creative.camera_problems(list(script.values())),
+            "still_background": [x["id"] for x in rows if x["snowy"] and x["bg_motion"] < STILL_BG],
             "rows": rows}
 
 
@@ -148,6 +153,8 @@ def markdown(r: dict) -> str:
            f"- 听感语速中位数 {m['heard_cps_median']} 字/秒；偏慢（<4.5）：{', '.join(m['slow_shots']) or '无'}",
            f"- 景别 {len(m['sizes'])} 种（{'、'.join(m['sizes'])}）；过肩 {len(m['ots_shots'])} 镜；运镜 {'、'.join(m['moves'])}",
            f"- 镜头语言检查：{'ok' if not m['camera_problems'] else '; '.join(m['camera_problems'])}",
+           f"- 背景/雪花疑似静止（角落运动 <{STILL_BG}）：{', '.join(m['still_background']) or '无'}"
+           "（逐镜按 0.5 秒间隔对比背景截图核实）",
            f"- 切点：{'clean' if not r['cuts'] else '; '.join(r['cuts'])}",
            f"- 抽帧（每秒 2 帧）联系表：{len(r['sheets'])} 张，review/final_sheet_*.jpg（主审须逐张看完）", ""]
     g = r.get("gemini") or {}

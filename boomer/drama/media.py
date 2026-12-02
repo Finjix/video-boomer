@@ -202,3 +202,75 @@ def moving_range(src: Path, fps: float | None = None) -> tuple[float, float]:
     first = max(0, moving[0] - 1) / fps          # the frame before the first change is where motion starts
     last = (moving[-1] + 1) / fps                # include the last frame that still changed
     return round(first, 3), round(last, 3)
+
+
+def corner_motion(src: Path, start: float | None = None, length: float | None = None) -> float:
+    """Mean frame-to-frame luma change in the busier of the two top corners (a third of the width, 30% of the height).
+
+    A snowy background whose snow is frozen scores ~1.5-3; real falling snow or a moving camera scores 4+.
+    Magi's repeated 25th frames (diff 0) are left out."""
+    best = 0.0
+    for x in ("0", "iw*2/3"):
+        window = (["-ss", f"{start:.3f}"] if start is not None else []) + (["-t", f"{length:.3f}"] if length else [])
+        out = subprocess.run([FFMPEG, "-hide_banner", "-nostats", *window, "-i", str(src), "-map", "0:v:0", "-vf",
+                              f"crop=iw/3:ih*0.3:{x}:0,scale=320:-2,signalstats,"
+                              "metadata=print:key=lavfi.signalstats.YDIF:file=-", "-an", "-f", "null", "-"],
+                             capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+        values = [float(v) for v in __import__("re").findall(r"YDIF=([0-9.]+)", out)[1:]]
+        values = [v for v in values if v > 0.05]
+        if values:
+            best = max(best, sum(values) / len(values))
+    return round(best, 2)
+
+
+def snow_layer(dst: Path, size: tuple[int, int] = (1920, 1080), seconds: float = 8.0, fps: int = 24, seed: int = 7) -> Path:
+    """A seamlessly looping falling-snow matte (white flakes on black, grey = opacity) for compositing over shots.
+
+    Three depths: many small far flakes, mid flakes, and a few big soft flakes rushing past the lens; all drift
+    diagonally with the wind and sway a little. Every flake travels a whole number of frame heights per loop, so the
+    last frame meets the first."""
+    import random
+    from PIL import Image, ImageDraw, ImageFilter
+    if dst.exists():
+        return dst
+    w, h = size
+    rnd = random.Random(seed)
+    n_frames = int(seconds * fps)
+    layers = [  # count, radius range, loops per clip (speed), opacity, blur, wind (x per y)
+        (420, (0.9, 1.7), (2, 3), 150, 0.0, 0.35),
+        (160, (2.0, 3.6), (3, 5), 200, 0.8, 0.45),
+        (14, (8.0, 15.0), (6, 8), 120, 5.0, 0.55),
+    ]
+    flakes = []
+    for count, (r0, r1), (l0, l1), alpha, blur, wind in layers:
+        flakes.append([(rnd.uniform(0, w), rnd.uniform(0, h), rnd.uniform(r0, r1), rnd.randint(l0, l1),
+                        rnd.uniform(0, 6.283), rnd.uniform(8, 30)) for _ in range(count)] + [(alpha, blur, wind)])
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen([FFMPEG, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{w}x{h}",
+                             "-r", str(fps), "-i", "-", "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
+                             str(dst)], stdin=subprocess.PIPE)
+    for k in range(n_frames):
+        phase = k / n_frames
+        frame = Image.new("L", (w, h), 0)
+        for layer in flakes:
+            alpha, blur, wind = layer[-1]
+            img = Image.new("L", (w, h), 0)
+            draw = ImageDraw.Draw(img)
+            for x0, y0, r, loops, sway, amp in layer[:-1]:
+                travel = loops * (h + 40) * phase
+                y = (y0 + travel) % (h + 40) - 20
+                x = (x0 + wind * travel + amp * math.sin(sway + 6.283 * loops * phase)) % (w + 40) - 20
+                draw.ellipse([x - r, y - r, x + r, y + r], fill=alpha)
+            if blur:
+                img = img.filter(ImageFilter.GaussianBlur(blur))
+            frame = _lighter(frame, img)
+        proc.stdin.write(frame.tobytes())
+    proc.stdin.close()
+    if proc.wait():
+        raise RuntimeError("snow layer encode failed")
+    return dst
+
+
+def _lighter(a, b):
+    from PIL import ImageChops
+    return ImageChops.lighter(a, b)
