@@ -1,0 +1,442 @@
+"""The cut: edit decision list from script + clip QA, then the final render.
+
+EDL rows: {"id", "clip", "in", "out" (source seconds), "speed" (1.0-1.15, pitch kept), "subs" (source seconds), "music"}.
+A shot lasts frames(r) / 24 s on the timeline; every timeline computation goes through `frames()` so picture, sound,
+subtitles and music stay in sync.
+
+Audio pass: per-shot dialogue levelled to the same loudness, BGM sections by mood with fades and ducking under speech,
+two-pass loudness normalisation to -14 LUFS. Video pass: 24 fps CFR, ASS subtitles (Source Han Sans SC Heavy, styled
+after the sample), the warning overlay, a cover frame at the head and the cover embedded as the thumbnail.
+H.264 CRF 20, 1080p, AAC 48 kHz.
+"""
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from pathlib import Path
+
+from boomer.drama import media
+from boomer.drama.project import ASSETS, Project, read, write
+
+FPS = 24
+FONT_DIR = ASSETS / "fonts" / "source-han-sans-sc"
+FONT_NAME = "Source Han Sans SC Heavy"
+# calibrated against the sample: 8 glyphs = 526 px wide at 1920x1080, glyph bottom at y=894
+SUB_STYLE = {"16:9": {"size": 96, "margin_v": 172, "max_chars": 16, "outline": 3, "shadow": 2},
+             "9:16": {"size": 96, "margin_v": 306, "max_chars": 11, "outline": 3, "shadow": 2}}
+WARNING = {"16:9": ASSETS / "overlay" / "warning_16x9.png", "9:16": ASSETS / "overlay" / "warning_9x16.png"}
+DIALOGUE_LUFS = -16.0
+AMBIENT_LUFS = -26.0           # shots without lines: their wind/room sound stays a bed under the music
+TAIL = 1.2                     # hold the last frame while the music fades out
+BGM_GAIN_DB = -9.0             # music bed ~10 dB under dialogue, ducked further while someone speaks
+TARGET_LUFS, TARGET_TP = -14.0, -1.5
+MAX_SPEED = 1.15               # dialogue may be sped up to 1.15x (pitch kept) to fit the length limit
+PRE, POST = 0.25, 0.3          # padding around speech
+AUDIO_TAIL = 0.3               # L-cut: a shot's sound may run this far past its picture, fading under the next shot
+
+
+def _q(t: float) -> float:
+    """Snap a time to the 24 fps frame grid."""
+    return round(round(t * FPS) / FPS, 4)
+
+
+def frames(r: dict) -> int:
+    """Timeline length of a row in frames."""
+    return max(1, round((r["out"] - r["in"]) / r.get("speed", 1.0) * FPS))
+
+
+def span(r: dict) -> float:
+    return frames(r) / FPS
+
+
+def clean_text(text: str) -> str:
+    text = re.sub(r"[“”\"'《》【】()（）]", "", text.strip())
+    text = re.sub(r"^[，。！？、；：,.!?;:~…\s]+|[，。！？、；：,.!?;:~…\s]+$", "", text)
+    return re.sub(r"[，。！？、；：,.!?;:~…]+", " ", text).strip()
+
+
+def split_line(text: str, max_chars: int) -> list[str]:
+    """One subtitle per line; long lines split at a space nearest the middle, else in half."""
+    if len(text) <= max_chars:
+        return [text]
+    spaces = [i for i, ch in enumerate(text) if ch == " "]
+    cut = min(spaces, key=lambda i: abs(i - len(text) / 2)) if spaces else len(text) // 2
+    left, right = text[:cut].strip(), text[cut:].strip()
+    return split_line(left, max_chars) + split_line(right, max_chars)
+
+
+def merge_clauses(clauses: list[str], limit: int = 10) -> list[str]:
+    """Neighbouring clauses share one subtitle while together they stay within `limit` characters."""
+    out = []
+    for c in (x for x in clauses if x):
+        if out and len(out[-1]) + 1 + len(c) <= limit + 1:
+            out[-1] = f"{out[-1]} {c}"
+        else:
+            out.append(c)
+    return out
+
+
+# ---------------------------------------------------------------- EDL
+
+def _num(v, default):
+    return float(v) if isinstance(v, (int, float)) else default
+
+
+DIALOGUE_SPEED = 1.1           # conflict dialogue plays at 1.1x (pitch kept), the usual short-drama pace
+
+
+def build_edl(p: Project) -> dict:
+    """Cut each shot to its essentials.
+
+    Silent shots keep the script's planned length, starting at the QA's best_in. Dialogue shots keep the spoken lines
+    plus a little air (PRE/POST) and play at DIALOGUE_SPEED; if the script planned more time than that, the QA's best
+    range fills it. review/edl_overrides.json ({"S01": {"in": 0.3, "out": 4.1, "speed": 1.0}, ...}) is applied last, so
+    the reviewer's choices survive rebuilding."""
+    s = p.script()
+    style = SUB_STYLE[p.brief["aspect"]]
+    overrides = read(p.path("review", "edl_overrides.json"), {})
+    rows = []
+    for shot in s["shots"]:
+        sid = shot["id"]
+        clip = p.path("clips", f"{sid}.mp4")
+        if not clip.exists():
+            raise FileNotFoundError(f"{sid}: clip missing")
+        qa = read(p.path("clips", f"{sid}.qa.json"), {})
+        dur = qa.get("clip_seconds") or media.duration(clip)
+        move_a, move_b = media.moving_range(clip)
+        first = max(0.25 if shot.get("mode", "frames") == "frames" else 0.1, move_a)
+        end_max = min(dur - 0.08, move_b - 1 / FPS)         # the last ~0.2 s of a Magi clip is near-still (+1 frame margin)
+        target = float(shot.get("seconds", 2.5))
+        lines = [l for l in qa.get("lines", []) if l.get("text")]
+        levels = media.energy(clip) if lines else []
+        lines = media.snap_lines(levels, lines) if lines else []          # re-snap from Gemini's rough times
+        best_in = min(max(first, _num(qa.get("best_in"), first)), end_max - 1.0)
+        best_out = min(end_max, max(best_in + 1.0, _num(qa.get("best_out"), end_max)))
+        speed = 1.0
+        if lines:
+            a = max(first, min(l["start"] for l in lines) - PRE)
+            b = min(end_max, max(l["end"] for l in lines) + POST)
+            speed = DIALOGUE_SPEED
+            room = target * speed - (b - a)             # source seconds the plan still allows
+            if room > 0:
+                grow = min(room, max(0.0, a - best_in))
+                a -= grow
+                b = min(end_max, b + min(room - grow, max(0.0, best_out - b)))
+        else:
+            a = best_in
+            b = min(end_max, a + target)
+        base = {"id": sid, "clip": f"clips/{sid}.mp4", "in": a, "out": b, "speed": speed, "audio_end": round(dur - 0.02, 3),
+                "music": shot.get("music", "suspense"), "qa": {"severity": qa.get("severity"), "issues": qa.get("issues")}}
+        override = dict(overrides.get(sid, {}))
+        segments = override.pop("segments", None)          # [[in, out], ...]: jump cuts inside one clip
+        base.update(override)
+        pieces = [dict(base, id=f"{sid}.{k + 1}", **{"in": x, "out": y}) for k, (x, y) in enumerate(segments)] if segments else [base]
+        for row in pieces:
+            row["in"], row["out"] = _q(row["in"]), _q(min(row["out"], end_max))
+            subs = []
+            for l in lines:
+                text = clean_text(l["text"])
+                if not text or l["end"] <= row["in"] or l["start"] >= row["out"]:
+                    continue
+                parts = [q for c in merge_clauses(text.split(" ")) for q in split_line(c, style["max_chars"]) if q]
+                start, stop = max(row["in"], l["start"] - 0.1), min(row["out"], l["end"] + 0.15)
+                total = sum(len(x) for x in parts)
+                cuts, done = [start], 0
+                for part in parts[:-1]:                     # split where the speaker actually pauses
+                    done += len(part)
+                    expect = l["start"] + (l["end"] - l["start"]) * done / total
+                    cuts.append(max(cuts[-1] + 0.3, media.find_pause(levels, l["start"], l["end"], expect)))
+                cuts.append(stop)
+                for k, part in enumerate(parts):
+                    subs.append({"text": part, "start": round(cuts[k], 2), "end": round(max(cuts[k + 1], cuts[k] + 0.3), 2)})
+            row["subs"] = subs
+            rows.append(row)
+    edl = {"shots": rows, "cover_frame": True, "tail": TAIL, "bgm": None}
+    _fit(p, edl, keep={r["id"] for r in rows if r["id"].split(".")[0] in overrides})
+    edl["bgm"] = plan_bgm(edl)
+    write(p.path("edl.json"), edl)
+    return edl
+
+
+def total_seconds(edl: dict) -> float:
+    return (1 / FPS if edl.get("cover_frame") else 0.0) + sum(span(r) for r in edl["shots"]) + edl.get("tail", 0.0)
+
+
+def _fit(p: Project, edl: dict, keep: set = frozenset()) -> None:
+    """Keep the cut under the limit: speed dialogue up to MAX_SPEED, then shorten silent shots, then tails.
+    Shots in `keep` (reviewer overrides) are left alone."""
+    limit = p.brief["max_seconds"] - 0.5
+    over = total_seconds(edl) - limit
+    if over <= 0:
+        return
+    talk = [r for r in edl["shots"] if r["subs"] and r["id"] not in keep]
+    talk_len = sum(span(r) * r.get("speed", 1.0) for r in talk)
+    if talk_len:
+        speed = min(MAX_SPEED, max(r.get("speed", 1.0) for r in talk), talk_len / max(talk_len - over, 0.1))
+        for r in talk:
+            r["speed"] = round(max(r.get("speed", 1.0), speed), 3)
+    for silent_first in (True, False):
+        for r in sorted(edl["shots"], key=lambda r: -span(r)):
+            over = total_seconds(edl) - limit
+            if over <= 0:
+                return
+            if r["id"] in keep or (silent_first and r["subs"]):
+                continue
+            last_word = max([x["end"] for x in r["subs"]] or [r["in"]])
+            floor = max(r["in"] + 1.0, last_word + 0.15)
+            r["out"] = _q(max(floor, r["out"] - over * r.get("speed", 1.0)))
+    if total_seconds(edl) > limit:
+        print(f"warning: cut is {total_seconds(edl):.1f}s, over the {limit:.1f}s limit; trim edl.json by hand")
+
+
+def library() -> list[dict]:
+    return read(ASSETS / "bgm" / "library.json", [])
+
+
+def plan_bgm(edl: dict) -> list[dict]:
+    """Group consecutive shots by music mood into timeline sections and pick a track for each (CC0 first)."""
+    tracks = library()
+    t = 1 / FPS if edl.get("cover_frame") else 0.0
+    sections = []
+    for r in edl["shots"]:
+        mood = r.get("music") or "suspense"
+        if sections and sections[-1]["mood"] == mood:
+            sections[-1]["end"] = round(t + span(r), 3)
+        else:
+            sections.append({"mood": mood, "start": round(t, 3), "end": round(t + span(r), 3)})
+        t += span(r)
+    if sections:
+        sections[-1]["end"] = round(sections[-1]["end"] + edl.get("tail", 0.0), 3)
+    used: dict[str, int] = {}
+    for sec in sections:
+        pool = [x for x in tracks if x["mood"] == sec["mood"]]
+        if sec["mood"] == "silence" or not pool:
+            sec["track"] = None
+            continue
+        pick = pool[used.get(sec["mood"], 0) % len(pool)]
+        used[sec["mood"]] = used.get(sec["mood"], 0) + 1
+        sec.update(track=pick["file"], offset=pick.get("offset", 0.0), gain_db=pick.get("gain_db", 0.0),
+                   license=pick.get("license"), title=pick.get("title"), artist=pick.get("artist"))
+    return sections
+
+
+# ---------------------------------------------------------------- subtitles
+
+def _ts(t: float) -> str:
+    cs = int(round(t * 100))
+    return f"{cs // 360000}:{cs // 6000 % 60:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
+
+
+def subtitle_events(edl: dict) -> list[tuple[float, float, str]]:
+    events = []
+    t0 = 1 / FPS if edl.get("cover_frame") else 0.0
+    for r in edl["shots"]:
+        speed = r.get("speed", 1.0)
+        for sub in r["subs"]:
+            a = t0 + max(0.0, (sub["start"] - r["in"]) / speed)
+            b = t0 + min(span(r), (sub["end"] - r["in"]) / speed)
+            if b - a >= 0.2:
+                events.append((a, b, sub["text"]))
+        t0 += span(r)
+    events.sort()
+    for i in range(len(events) - 1):          # no overlaps: each subtitle ends when the next starts
+        a, b, text = events[i]
+        if b > events[i + 1][0]:
+            events[i] = (a, events[i + 1][0], text)
+    return events
+
+
+def write_subs(p: Project, edl: dict) -> tuple[Path, Path]:
+    w, h = p.size
+    st = SUB_STYLE[p.brief["aspect"]]
+    header = f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {w}
+PlayResY: {h}
+WrapStyle: 2
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Sub,{FONT_NAME},{st['size']},&H00FFFFFF,&H00FFFFFF,&H00000000,&H90000000,0,0,0,0,100,100,0,0,1,{st['outline']},{st['shadow']},2,60,60,{st['margin_v']},1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+    events = subtitle_events(edl)
+    lines = [f"Dialogue: 0,{_ts(a)},{_ts(b)},Sub,,0,0,0,,{text}" for a, b, text in events]
+    srt = []
+    f = lambda t: f"{int(t // 3600):02d}:{int(t // 60 % 60):02d}:{int(t % 60):02d},{int(round(t * 1000)) % 1000:03d}"
+    for n, (a, b, text) in enumerate(events, 1):
+        srt.append(f"{n}\n{f(a)} --> {f(b)}\n{text}\n")
+    ass = write(p.path("final", "subs.ass"), header + "\n".join(lines) + "\n")
+    srt_path = write(p.path("final", f"{p.name}.srt"), "\n".join(srt))
+    return ass, srt_path
+
+
+# ---------------------------------------------------------------- render
+
+def _loudness(path: Path, extra: list | None = None) -> dict:
+    args = [media.FFMPEG, "-hide_banner", "-nostats", *(extra or []), "-i", str(path), "-af",
+            f"loudnorm=I={TARGET_LUFS}:TP={TARGET_TP}:LRA=11:print_format=json", "-f", "null", "-"]
+    out = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace").stderr
+    return json.loads(out[out.rindex("{"):out.rindex("}") + 1])
+
+
+def _tempo(speed: float) -> str:
+    return f",atempo={speed:.4f}" if abs(speed - 1.0) > 1e-3 else ""
+
+
+def render_audio(p: Project, edl: dict) -> Path:
+    shots = edl["shots"]
+    head = 1 / FPS if edl.get("cover_frame") else 0.0
+    inputs, chains, labels = [], [], []
+    t0 = head
+    for i, r in enumerate(shots):
+        clip = p.path(r["clip"])
+        d = span(r)
+        speed = r.get("speed", 1.0)
+        last = i == len(shots) - 1
+        tail = 0.0 if last and not edl.get("tail") else AUDIO_TAIL
+        src_end = min(r.get("audio_end", r["out"] + tail * speed), r["out"] + tail * speed)
+        ext = round((src_end - r["in"]) / speed, 4)               # timeline length including the L-cut tail
+        if media.has_audio(clip):
+            m = _loudness(clip, ["-ss", str(r["in"]), "-t", str(r["out"] - r["in"])])
+            target, cap = (DIALOGUE_LUFS, 12.0) if r["subs"] else (AMBIENT_LUFS, 3.0)
+            gain = target - float(m["input_i"]) if m["input_i"] not in ("-inf", "inf") else 0.0
+            gain = max(-18.0, min(gain, cap))
+            inputs += ["-i", str(clip)]
+            idx = len(inputs) // 2 - 1
+            fade = max(0.03, ext - d) if ext > d + 0.02 else 0.03        # the tail fades out under the next shot
+            chains.append(f"[{idx}:a]atrim=start={r['in']}:end={src_end},asetpts=PTS-STARTPTS{_tempo(speed)},"
+                          f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={gain:.2f}dB,"
+                          f"afade=t=in:d=0.015,afade=t=out:st={max(0, ext - fade):.4f}:d={fade:.4f},"
+                          f"adelay={int(round(t0 * 1000))}:all=1[d{i}]")
+            labels.append(f"[d{i}]")
+        t0 += d
+    total = total_seconds(edl)
+    # a full-length silent bed as the first input fixes the mix length (apad after a delayed amix is unreliable)
+    chains.append(f"anullsrc=r=48000:cl=stereo,atrim=duration={total:.4f}[dbase]")
+    labels.insert(0, "[dbase]")
+    windows = "+".join(f"between(t,{a - 0.05:.2f},{b + 0.1:.2f})" for a, b, _ in subtitle_events(edl)) or "0"
+    chains.append(f"{''.join(labels)}amix=inputs={len(labels)}:normalize=0:duration=first,asplit=2[dlg][key0]")
+    chains.append(f"[key0]volume='if({windows},1,0)':eval=frame[key]")    # duck the music for speech only
+    music = []
+    sections = [x for x in (edl.get("bgm") or []) if x.get("track")]
+    for j, sec in enumerate(sections):
+        inputs += ["-i", str(ASSETS / "bgm" / sec["track"])]
+        idx = len(inputs) // 2 - 1
+        start = max(0.0, sec["start"] - 0.2)                      # overlap the previous section a little
+        length = sec["end"] - start + (0.3 if j < len(sections) - 1 else 0.0)
+        fade_out = 0.35 if j < len(sections) - 1 else max(1.5, tail + 0.4)
+        chains.append(f"[{idx}:a]atrim=start={sec.get('offset', 0)}:duration={length:.3f},asetpts=PTS-STARTPTS,"
+                      f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                      f"volume={BGM_GAIN_DB + sec.get('gain_db', 0):.1f}dB,afade=t=in:d=0.25,"
+                      f"afade=t=out:st={max(0, length - fade_out):.3f}:d={fade_out},"
+                      f"adelay={int(start * 1000)}:all=1[m{j}]")
+        music.append(f"[m{j}]")
+    if music:
+        chains.append(f"anullsrc=r=48000:cl=stereo,atrim=duration={total:.4f}[mbase]")
+        chains.append(f"[mbase]{''.join(music)}amix=inputs={len(music) + 1}:normalize=0:duration=first[bgm]")
+        chains.append("[bgm][key]sidechaincompress=threshold=0.03:ratio=4:attack=15:release=300[duck]")
+        chains.append("[dlg][duck]amix=inputs=2:normalize=0:duration=first[mix]")
+    else:
+        chains.append("[key]anullsink")
+        chains.append("[dlg]anull[mix]")
+    raw = p.path("final", "mix_raw.wav")
+    media.run([media.FFMPEG, "-v", "error", "-y", *inputs, "-filter_complex", ";".join(chains), "-map", "[mix]",
+               "-t", f"{total:.4f}", "-c:a", "pcm_s16le", raw])
+    m = _loudness(raw)
+    out = p.path("final", "mix.wav")
+    media.run([media.FFMPEG, "-v", "error", "-y", "-i", raw, "-af",
+               f"loudnorm=I={TARGET_LUFS}:TP={TARGET_TP}:LRA=11:measured_I={m['input_i']}:measured_TP={m['input_tp']}:"
+               f"measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}:offset={m['target_offset']}:linear=true,"
+               f"aresample=48000", "-c:a", "pcm_s16le", out])
+    return out
+
+
+def _source_fps(path: Path) -> float:
+    rate = next(x for x in media.probe(path)["streams"] if x["codec_type"] == "video")["r_frame_rate"]
+    num, den = (float(x) for x in rate.split("/"))
+    return num / den
+
+
+def render(p: Project, out_name: str | None = None) -> Path:
+    edl = read(p.path("edl.json"))
+    w, h = p.size
+    aspect = p.brief["aspect"]
+    p.path("final").mkdir(parents=True, exist_ok=True)
+    ass, _ = write_subs(p, edl)
+    mix = render_audio(p, edl)
+    cover = p.path("cover.png")
+    cover_jpg = p.path("final", "cover.jpg")
+    if cover.exists():
+        media.run([media.FFMPEG, "-v", "error", "-y", "-i", cover, "-vf",
+                   f"scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h}", "-q:v", "2", cover_jpg])
+    inputs, chains, labels = [], [], []
+    n_in = lambda: sum(1 for x in inputs if x == "-i")
+    fit = f"scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h},setsar=1,format=yuv420p"
+    head = bool(edl.get("cover_frame") and cover_jpg.exists())
+    if head:
+        inputs += ["-loop", "1", "-framerate", str(FPS), "-t", f"{1 / FPS:.4f}", "-i", str(cover_jpg)]
+        cover_fit = (f"scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos:in_range=pc:out_range=tv:"
+                     f"in_color_matrix=bt601:out_color_matrix=bt709,crop={w}:{h},setsar=1,format=yuv420p")
+        chains.append(f"[0:v]{cover_fit},fps={FPS},trim=end_frame=1,setpts=PTS-STARTPTS,setparams=range=tv[vh]")
+        labels.append("[vh]")
+    for i, r in enumerate(edl["shots"]):
+        inputs += ["-i", str(p.path(r["clip"]))]
+        idx = n_in() - 1
+        speed = r.get("speed", 1.0)
+        src = _source_fps(p.path(r["clip"]))
+        # Magi renders 24 unique frames/s padded to 25 fps (one repeat per second): drop exactly that repeat
+        to24 = f"decimate=cycle=25,setpts=N/{FPS}/TB" if abs(src - 25) < 0.01 else f"fps={FPS}"
+        if abs(speed - 1.0) < 1e-3:
+            cut = f"trim=start_frame={round(r['in'] * FPS)}:end_frame={round(r['in'] * FPS) + frames(r)},setpts=PTS-STARTPTS"
+        else:
+            # take 3 extra source frames so the exact frame count below never needs a cloned (frozen) frame
+            cut = (f"trim=start={r['in']}:end={r['out'] + 3 / FPS:.4f},setpts=(PTS-STARTPTS)/{speed:.4f},"
+                   f"framerate=fps={FPS}:interp_start=32:interp_end=224")
+        chains.append(f"[{idx}:v]{to24},{cut},{fit},tpad=stop_mode=clone:stop=2,trim=end_frame={frames(r)},"
+                      f"setpts=PTS-STARTPTS,setparams=range=tv[v{i}]")
+        labels.append(f"[v{i}]")
+    inputs += ["-i", str(WARNING[aspect])]
+    warn_idx = n_in() - 1
+    inputs += ["-i", str(mix)]
+    mix_idx = n_in() - 1
+    fonts = FONT_DIR.as_posix().replace(":", "\\:")
+    subs = ass.relative_to(p.dir).as_posix()
+    hold = f",tpad=stop_mode=clone:stop_duration={edl.get('tail', 0.0):.4f}" if edl.get("tail") else ""
+    chains.append(f"{''.join(labels)}concat=n={len(labels)}:v=1:a=0{hold},subtitles={subs}:fontsdir='{fonts}'[vs]")
+    chains.append(f"[{warn_idx}:v]scale={w}:{h},format=rgba[warn]")
+    chains.append("[vs][warn]overlay=0:0:format=auto,format=yuv420p,"
+                  "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709[vout]")
+    name = out_name or f"{p.name}_{aspect.replace(':', 'x')}.mp4"
+    dst = p.path("final", name)
+    args = [media.FFMPEG, "-v", "error", "-y", *inputs]
+    maps = ["-map", "[vout]", "-map", f"{mix_idx}:a"]
+    if cover_jpg.exists():
+        args += ["-i", str(cover_jpg)]
+        maps += ["-map", f"{mix_idx + 1}:v", "-c:v:1", "mjpeg", "-disposition:v:1", "attached_pic"]
+    args += ["-filter_complex", ";".join(chains), *maps,
+             "-c:v:0", "libx264", "-preset", "slow", "-crf", "20", "-profile:v:0", "high", "-pix_fmt:v:0", "yuv420p",
+             "-color_range:v:0", "tv", "-colorspace:v:0", "bt709", "-color_primaries:v:0", "bt709", "-color_trc:v:0", "bt709",
+             "-r:v:0", str(FPS), "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart",
+             "-metadata", f"title={p.script().get('title', p.name)}", dst]
+    media.run(args, cwd=p.dir)
+    return dst
+
+
+def check_cuts(p: Project, path: Path | None = None) -> list[str]:
+    """Still (repeated) frames in the last 4 frames before any cut: the stutter viewers notice right before a cut."""
+    edl = read(p.path("edl.json"))
+    path = path or p.path("final", f"{p.name}_{p.brief['aspect'].replace(':', 'x')}.mp4")
+    diffs = media.motion(path)
+    t, problems = (1 / FPS if edl.get("cover_frame") else 0.0), []
+    for r in edl["shots"][:-1]:
+        t += span(r)
+        k = round(t * FPS)
+        tail = diffs[max(0, k - 4):k]
+        if tail and min(tail) < 0.3:
+            problems.append(f"{r['id']}: still frame before the cut at {t:.2f}s (diffs {[round(x, 2) for x in tail]})")
+    return problems

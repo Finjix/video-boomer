@@ -1,0 +1,115 @@
+"""A drama-ad project folder: the brief, the creative files, generated media and the final cut.
+
+projects/<name>/
+  brief.json                 inputs: direction text, aspect, length limit, sample video/script, asset images
+  analysis/sample.json       Gemini breakdown of the sample video (reference only, never copied)
+  analysis/assets.json       Gemini description of every asset image (who/what it is, how it can be used)
+  concepts.json / .md        divergent concepts from Gemini
+  review/*.md                the main agent's review notes (fed back to Gemini)
+  script.json                current shot script (older versions: script.v<N>.json)
+  plates/<location>.png      location plates (GPT-Image), reused as references for keyframes
+  keyframes/<shot>.png       first frames (GPT-Image, character sheets + plate as references)
+  clips/<shot>.mp4           Magi-2 clips (+ <shot>.qa.json speech timing and checks)
+  cover.png                  cover (GPT-Image)
+  edl.json                   edit decision list: trims and subtitles per shot (editable)
+  final/                     the deliverables
+  state.json                 generation ids, so an interrupted run can pick up its submissions
+"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+PROJECTS = ROOT / "projects"
+ASSETS = ROOT / "assets"
+ASPECTS = {"16:9": (1920, 1080), "9:16": (1080, 1920)}
+_STATE_LOCK = threading.Lock()
+
+
+def read(path: Path, default=None):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if default is not None:
+            return default
+        raise
+
+
+def write(path: Path, value) -> Path:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+    return path
+
+
+class Project:
+    def __init__(self, name_or_path: str | Path):
+        path = Path(name_or_path)
+        self.dir = path if path.is_absolute() or path.exists() else PROJECTS / str(name_or_path)
+        self.name = self.dir.name
+
+    def path(self, *parts) -> Path:
+        return self.dir.joinpath(*parts)
+
+    @property
+    def brief(self) -> dict:
+        return read(self.path("brief.json"))
+
+    @property
+    def size(self) -> tuple[int, int]:
+        return ASPECTS[self.brief["aspect"]]
+
+    def script(self) -> dict:
+        return read(self.path("script.json"))
+
+    def save_script(self, script: dict, note: str = "") -> Path:
+        """Keep every version: the current one is script.json, earlier ones script.v<N>.json."""
+        current = self.path("script.json")
+        if current.exists():
+            n = 1 + max([int(p.stem.split(".v")[1]) for p in self.dir.glob("script.v*.json")] or [0])
+            os.replace(current, self.path(f"script.v{n}.json"))
+        if note:
+            script = {**script, "_note": note}
+        return write(current, script)
+
+    def state(self) -> dict:
+        return read(self.path("state.json"), {})
+
+    def remember(self, key: str, value) -> None:
+        with _STATE_LOCK:
+            state = self.state()
+            state[key] = value
+            write(self.path("state.json"), state)
+
+    def assets(self) -> list[dict]:
+        """Asset images listed in the brief: [{"id": file stem, "path": str}]."""
+        return self.brief.get("assets", [])
+
+    def asset_path(self, asset_id: str) -> Path:
+        for row in self.assets():
+            if row["id"] == asset_id:
+                return Path(row["path"])
+        raise KeyError(f"asset {asset_id!r} is not in the brief (known: {[a['id'] for a in self.assets()]})")
+
+
+IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def collect_assets(sources: list[str]) -> list[dict]:
+    rows, seen = [], set()
+    for source in sources:
+        source = Path(source)
+        files = sorted(p for p in source.iterdir() if p.suffix.lower() in IMAGE_SUFFIXES) if source.is_dir() else [source]
+        for f in files:
+            asset_id = f.stem
+            while asset_id in seen:
+                asset_id += "_"
+            seen.add(asset_id)
+            rows.append({"id": asset_id, "path": str(f.resolve())})
+    return rows

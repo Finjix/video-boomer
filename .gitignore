@@ -7,3 +7,5 @@ probe/*.png
 probe/*.log
 probe/js/
 probe/samples/
+projects/
+work/

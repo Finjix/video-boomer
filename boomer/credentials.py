@@ -72,6 +72,14 @@ def _get(key: str) -> tuple[str | None, dict]:
         return None, row
 
 
+def get_secret(key: str) -> str | None:
+    return _get(key)[0]
+
+
+def save_secret(key: str, secret: str | None):
+    _store(key, secret)
+
+
 def lumos_refresh_token() -> str:
     value, _ = _get("lumos_refresh_token")
     if not value:
