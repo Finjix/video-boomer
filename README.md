@@ -18,7 +18,7 @@ python -m venv .venv
 .venv\Scripts\python -m boomer v2v "提示词" --video src.mp4 --duration 5 --aspect 9:16
 .venv\Scripts\python -m boomer i2v "提示词" --image a.png b.png [--audio voice.mp3]
 .venv\Scripts\python -m boomer frames first.png last.png --prompt "提示词"
-.venvScriptspython -m boomer image "提示词" [--image ref.png] --aspect 9:16 --resolution 2K
+.venv\Scripts\python -m boomer image "提示词" [--image ref.png] --aspect 9:16 --resolution 2K
 .venv\Scripts\python -m boomer status <generation_id>
 ```
 生成命令会上传素材、提交、轮询并把结果下载到 `output/`；`--no-wait` 只提交。视频选项：`--no-audio`、`--enhance`（提示词优化默认关闭）。
