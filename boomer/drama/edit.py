@@ -141,6 +141,8 @@ def build_edl(p: Project) -> dict:
             voice = [v0, v1]
             head = MOVE_ROOM if creative.camera_moves(shot) else HEAD_KEEP
             a = first if v0 - first <= head else v0 - head
+            if v0 < a + 0.05:      # the voice opens before the usual first frame: start earlier, or its first consonant goes
+                a = max(move_a, 0.0, min(a, v0 - 0.05))
             b = end_max if end_max - v1 <= TAIL_KEEP else v1 + TAIL_KEEP
             b = max(b, min(end_max, v1 + POST))
             speed = speech_speed(lines)
@@ -175,6 +177,9 @@ def build_edl(p: Project) -> dict:
                     subs.append({"text": part, "start": round(cuts[k], 2), "end": round(max(cuts[k + 1], cuts[k] + 0.3), 2)})
             row["subs"] = subs
             rows.append(row)
+    last = "".join(x["text"] for x in (rows[-1]["subs"] if rows else []))
+    if creative.ENDING_LINE not in re.sub(r"[\s，。！!、]", "", last):
+        print(f"warning: the cut must end on 「{creative.ENDING_LINE}」; the last shot says {last!r}")
     edl = {"shots": rows, "cover_frame": True, "tail": TAIL, "bgm": None}
     _fit(p, edl, keep={r["id"] for r in rows if r["id"].split(".")[0] in overrides})
     edl["bgm"] = plan_bgm(p, edl)
@@ -208,7 +213,9 @@ def _fit(p: Project, edl: dict, keep: set = frozenset()) -> None:
                 continue
             last_word = max([x["end"] for x in r["subs"]] + [(r.get("voice") or [0, 0])[1]] or [r["in"]])
             floor = max(r["in"] + 1.0, last_word + POST)
-            r["out"] = _q(max(floor, r["out"] - over * r.get("speed", 1.0)))
+            new_out = max(floor, r["out"] - over * r.get("speed", 1.0))
+            if new_out < r["out"]:          # only ever shorten: a floor past the current out-point must not lengthen it
+                r["out"] = _q(new_out)
     if total_seconds(edl) > limit:
         print(f"warning: cut is {total_seconds(edl):.1f}s, over the {limit:.1f}s limit; trim edl.json by hand")
 
@@ -532,7 +539,13 @@ def check_speech_cuts(p: Project, edl: dict | None = None) -> list[str]:
         dur = media.duration(clip)
         if r["out"] < dur - 0.1 and media.voiced(levels, r["out"] - 0.04, r["out"] + 0.2):
             problems.append(f"{r['id']}: voice still going at the out-point ({r['out']:.2f}s of {dur:.2f}s) -- the line is cut")
-        if r["in"] > 0.3 and media.voiced(levels, r["in"] - 0.2, r["in"] + 0.02):   # 0.25 s is the earliest usable frame
+        # Also near the clip start, where a voice that opens before the default 0.25 s in-point loses its first
+        # consonant. There the window is narrow and the transcribed voice must start right there, because Magi clips
+        # often open on a short burst of noise that is not the line.
+        near = r["in"] <= 0.3
+        line_here = not near or (r.get("voice") or [99])[0] <= r["in"] + 0.15
+        if r["in"] > 0.05 and line_here and media.voiced(levels, r["in"] - (0.08 if near else 0.2),
+                                                         r["in"] + (0.04 if near else 0.02)):
             problems.append(f"{r['id']}: voice already going at the in-point ({r['in']:.2f}s) -- the first word is cut")
         voice = r.get("voice") or [0, 0]
         if voice[1] >= dur - 0.06 and media.voiced(levels, dur - 0.15, dur):
