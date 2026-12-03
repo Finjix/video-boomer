@@ -33,7 +33,7 @@ python -m venv .venv
 .venv\Scripts\python -m boomer.drama new demo --direction D:\方向.txt --sample-video D:\示例视频.mp4 --assets D:\角色 --aspect 16:9
 .venv\Scripts\python -m boomer.drama analyze demo
 .venv\Scripts\python -m boomer.drama concepts demo
-.venv\Scripts\python -m boomer.drama script demo --concept C1 --notes-file D:\test\demo\review\concepts.md
+.venv\Scripts\python -m boomer.drama script demo --concept C1 --notes-file <data_dir>\demo\review\concepts.md
 .venv\Scripts\python -m boomer.drama plates demo && .venv\Scripts\python -m boomer.drama keyframes demo && .venv\Scripts\python -m boomer.drama cover demo
 .venv\Scripts\python -m boomer.drama clips demo && .venv\Scripts\python -m boomer.drama qa demo
 .venv\Scripts\python -m boomer.drama edl demo && .venv\Scripts\python -m boomer.drama final demo   # final 之后自动做每秒 2 帧的成片审核（review）
@@ -41,7 +41,7 @@ python -m venv .venv
 
 - 完整步骤和各环节的审阅要点见 [.claude/skills/drama-ad/SKILL.md](.claude/skills/drama-ad/SKILL.md)。
 - 创作规范见 [docs/drama-playbook.md](docs/drama-playbook.md)。
-- 数据目录：项目、临时文件和成片都在 `<data_dir>/<name>/` 下（`%APPDATA%\video-boomer\settings.json` 的 `data_dir`，本机为 `D:\test`；环境变量 `VIDEO_BOOMER_DATA` 可覆盖），不放进仓库。`final` 还会把成片复制一份放在数据目录根下，方便查看。
+- 数据目录：项目、临时文件和成片都在 `<data_dir>/<name>/` 下（`%APPDATA%\video-boomer\settings.json` 的 `data_dir`，本机为 `D:\ai 成片`；环境变量 `VIDEO_BOOMER_DATA` 可覆盖），不放进仓库。`final` 还会把成片复制一份放在数据目录根下，方便查看。
 - 仓库是公开的：团队内部资料（飞书内部文档、组长反馈）提炼的经验只放在本机的 `%APPDATA%\video-boomer\playbook-private.md`，Gemini 会自动读到，不要写进仓库。
 
 资源：

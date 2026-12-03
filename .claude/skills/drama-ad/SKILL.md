@@ -23,7 +23,7 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
 
 - Lumos 登录：`.venv\Scripts\python -m boomer login`（飞书扫码）。
 - Gemini key：`.venv\Scripts\python -m boomer gemini-key <key>`（DPAPI 加密存储；不带参数可查看是否已存）。也可以用环境变量 `GEMINI_NEON_KEY` 覆盖。
-- 产出目录：所有项目、成片和临时文件都放在数据目录（`%APPDATA%\video-boomer\settings.json` 的 `data_dir`，本机为 `D:\test`；环境变量 `VIDEO_BOOMER_DATA` 可覆盖），不放进仓库。自己的临时脚本和抽帧也放在 `D:\test\scratch` 之类的子目录。
+- 产出目录：所有项目、成片和临时文件都放在数据目录（`%APPDATA%\video-boomer\settings.json` 的 `data_dir`，本机为 `D:\ai 成片`；环境变量 `VIDEO_BOOMER_DATA` 可覆盖），不放进仓库。自己的临时脚本和抽帧也放在 `<data_dir>\scratch` 之类的子目录。
 - 资源都在仓库里：
   - 字体 `assets/fonts/source-han-sans-sc/SourceHanSansSC-Heavy.otf`（OFL 协议）
   - 警示语贴片 `assets/overlay/warning_16x9.png` 和 `warning_9x16.png`
@@ -49,6 +49,7 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
      - *台词字数和镜头秒数匹配（<3 字/秒 说明镜头留长了）。
      - *镜头语言（手册第四节）：至少 4 种景别；相邻两镜不同景别同机位；两人对话至少一组过肩正反打（守 180° 轴线）；每镜一个纯粹运镜，全片至少 4 种（推/拉/摇/移/跟/升/手持），固定镜头 ≤3 个。施压方低机位仰拍，受辱方俯拍。`shot` 写“景别+机位”，`camera` 写运镜，两者都会自动写进 Magi 提示词。
      - 配乐分段不要太碎（3–4 段）。
+     - 台词要大白话、直接：像普通人吵架那样说，观众一听就懂；查验指标（如收留人数）直接在台词里说出来，不用“光杆司令”“敞亮通风”这类绕弯子的说法或成语。
      - 不出现示例桥段，不用极限词。
      - 屏幕和灯牌文字简短。
      - 不写“憋红脸”这类颜色描述。
@@ -83,7 +84,7 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
    - override 里的 `speed` 是单镜自身速度（不含 1.1），整体 1.1 倍速会在其上再乘。
 
    不要直接改 `edl.json`，它会被覆盖。
-10. **成片**：`final NAME`，输出 `final/NAME_16x9.mp4`、`final/cover.jpg`、`final/NAME.srt`，成片同时复制一份直接放在数据目录根下（`D:\test\NAME_16x9.mp4`，方便用户查看），随后自动跑第 11 步。
+10. **成片**：`final NAME`，输出 `final/NAME_16x9.mp4`、`final/cover.jpg`、`final/NAME.srt`，成片同时复制一份直接放在数据目录根下（`<data_dir>\NAME_16x9.mp4`，方便用户查看；交付时按用户的命名习惯改名，如 `方向a-02.mp4`），随后自动跑第 11 步。
     - 规格：1080p，24fps，H.264 CRF 20，AAC 48kHz，响度 -14 LUFS。
     - 片头放一帧封面（同剪映的“封面添加至片头”），同时把封面内嵌为 MP4 缩略图。
     - 全程叠加警示语贴片。
@@ -101,7 +102,7 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
 ## 经验（实测）
 
 - Magi-2 首帧模式下构图最稳、人物还原最好。参考图模式能一次生成多个镜头（“镜头1（0–3秒）…”），但服装颜色会轻微漂移。
-- Magi 会把台词铺满生成时长：一镜台词 ≤16 字生成 4 秒（最短 4 秒），≤24 字生成 5 秒，有大动作的再加 1 秒。成片每镜只截取 1.5–3 秒。台词说不完（最后一两个字被截断）时，给该镜加 1 秒重拍。
+- Magi 会把台词铺满生成时长：一镜台词 ≤16 字生成 4 秒（最短 4 秒），≤24 字生成 5 秒，有大动作的再加 1 秒。成片里对话镜头默认整段保留（只剪掉超过 0.5 秒的空白）。台词说不完（最后一两个字被截断）时，给该镜加 1 秒重拍。
 - GPT-Image-2.6 能准确渲染中文屏幕文字和灯牌（2K，quality high，约 20–30 秒一张）。参考图超过 3MB 会自动转成 JPEG，否则服务端拉取会超时。
 - Gemini 转写台词准确，但时间戳常常偏早结束（尤其是喊叫、拖长的最后一个字）。先用 `media.snap_speech` 校准，剪辑再用 `media.speech_bounds` 按音频能量把人声起止往外扩，所以不会切掉尾字。
 - 背景群演、路人和窗内人物容易定格成照片：视频提示词默认要求他们全程在动。审片时单独裁出背景人物区域，逐帧对比姿势是否变化。
