@@ -475,13 +475,13 @@ def is_snowy(p: Project, shot: dict) -> bool:
 
 
 def _snow_windows(p: Project, edl: dict) -> list[tuple[float, float]]:
-    """Timeline spans that get the composited snow: shots whose prompts or location mention snow, unless the EDL row
-    (or an override) sets "snow_fx": false. Neighbouring spans merge; the last one runs through the end hold."""
+    """Timeline spans that get the composited snow: only rows (or overrides) with "snow_fx": true. It is a last resort
+    for a shot whose snow Magi left frozen; a film-wide snow layer reads as overdone (user feedback). Neighbouring spans merge; the last one runs through the end hold."""
     script = {s["id"]: s for s in p.script()["shots"]}
     t = 1 / FPS if edl.get("cover_frame") else 0.0
     spans = []
     for k, r in enumerate(edl["shots"]):
-        on = r.get("snow_fx", is_snowy(p, script.get(r["id"].split(".")[0], {})))
+        on = bool(r.get("snow_fx", False))          # opt-in per shot: a film-wide snow layer looks overdone
         end = t + span(r) + (edl.get("tail", 0.0) if k == len(edl["shots"]) - 1 else 0.0)
         if on:
             if spans and abs(spans[-1][1] - t) < 1e-6:

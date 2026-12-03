@@ -169,8 +169,9 @@ def keyframe_prompt(p: Project, s: dict, shot: dict) -> tuple[str, list[Path]]:
 SNOW_STILL = ("Falling snow, if any, appears only as a few small sharp separate flakes in mid-air; do NOT paint "
               "motion-blurred snow streaks, a snowfall texture or a hazy snow overlay across the background or sky "
               "(the snowfall is animated later). Snow lying on the ground and on clothes is fine.")
-SNOW_MOVING = ("环境必须一直在动：大雪持续从画面上方落下、被风斜吹着横扫过画面，前景有雪花快速掠过镜头，远处风雪雾气流动，"
-               "人物的头发、毛领和衣角被风吹动；背景、雪花和天空绝不能是静止不动的贴图；")
+SNOW_MOVING = ("背景要像真实外景一样是活的：远处的风雪雾气被风吹着缓缓翻滚流动，地面积雪被风吹起贴地飘移，天上的云在移动，"
+               "空中有适量细雪随风斜着飘落（自然、不要铺满画面），人物的头发、毛领和衣角被风吹动；"
+               "背景绝不能像一张静止的照片或贴图；")
 
 
 def keyframes(p: Project, only: list[str] | None = None, force: bool = False, workers: int = 8) -> dict:
