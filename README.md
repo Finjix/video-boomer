@@ -21,20 +21,19 @@ python -m venv .venv
 .venv\Scripts\python -m boomer image "提示词" [--image ref.png] --aspect 9:16 --resolution 2K
 .venv\Scripts\python -m boomer status <generation_id>
 ```
-生成命令会上传素材、提交、轮询并把结果下载到 `output/`；`--no-wait` 只提交。视频选项：`--no-audio`、`--enhance`（提示词优化默认关闭）。
+生成命令会上传素材、提交、轮询并把结果下载到数据目录的 `output/`（见下文“数据目录”）；`--no-wait` 只提交。视频选项：`--no-audio`、`--enhance`（提示词优化默认关闭）。
 
 接口细节和实测特性（同期声、25fps 重复帧、片尾静止帧等）见 [docs/lumos-magi2.md](docs/lumos-magi2.md)。`probe/` 中是探测脚本：`drive.py` 驱动页面并拦截提交请求（不消耗额度），`capture.py` 记录页面接口调用。
 
 ## AI 剧情买量视频工作流
 
-流程：给出方向 → Gemini-neon 发散创意并写分镜，主 agent 审阅 → GPT-Image-2.6 生成场景空镜、首帧关键帧和封面 → Magi-2 首帧生视频（含同期声）→ Gemini 质检和对齐台词 → ffmpeg 合成成片。成片规格：1080p，24fps，CRF 20；带字幕、警示语贴片和 BGM，封面内嵌。
+流程：给出方向 → Gemini-neon 发散创意并写分镜，主 agent 审阅 → GPT-Image-2.6 生成场景空镜、首帧关键帧和封面 → Magi-2 首帧生视频（含同期声）→ Gemini 质检和对齐台词 → ffmpeg 合成成片 → 每秒 2 帧抽帧终审。成片规格：≤40 秒（剧情多长就多长），整体 1.1 倍速，1080p，24fps，CRF 20；带字幕、警示语贴片和 BGM，封面内嵌。
 
 ```
 .venv\Scripts\python -m boomer.drama new demo --direction D:\方向.txt --sample-video D:\示例视频.mp4 --assets D:\角色 --aspect 16:9
 .venv\Scripts\python -m boomer.drama analyze demo
 .venv\Scripts\python -m boomer.drama concepts demo
 .venv\Scripts\python -m boomer.drama script demo --concept C1 --notes-file D:\test\demo\review\concepts.md
-eview\concepts.md
 .venv\Scripts\python -m boomer.drama plates demo && .venv\Scripts\python -m boomer.drama keyframes demo && .venv\Scripts\python -m boomer.drama cover demo
 .venv\Scripts\python -m boomer.drama clips demo && .venv\Scripts\python -m boomer.drama qa demo
 .venv\Scripts\python -m boomer.drama edl demo && .venv\Scripts\python -m boomer.drama final demo   # final 之后自动做每秒 2 帧的成片审核（review）
@@ -42,7 +41,8 @@ eview\concepts.md
 
 - 完整步骤和各环节的审阅要点见 [.claude/skills/drama-ad/SKILL.md](.claude/skills/drama-ad/SKILL.md)。
 - 创作规范见 [docs/drama-playbook.md](docs/drama-playbook.md)。
-- 产出都在数据目录 `<data_dir>/<name>/` 下（`%APPDATA%\video-boomer\settings.json` 的 `data_dir`，本机为 `D:\test`），不放进仓库。
+- 数据目录：项目、临时文件和成片都在 `<data_dir>/<name>/` 下（`%APPDATA%\video-boomer\settings.json` 的 `data_dir`，本机为 `D:\test`；环境变量 `VIDEO_BOOMER_DATA` 可覆盖），不放进仓库。`final` 还会把成片复制一份放在数据目录根下，方便查看。
+- 仓库是公开的：团队内部资料（飞书内部文档、组长反馈）提炼的经验只放在本机的 `%APPDATA%\video-boomer\playbook-private.md`，Gemini 会自动读到，不要写进仓库。
 
 资源：
 - 字体：思源黑体 SC Heavy（SIL OFL）。
