@@ -225,7 +225,7 @@ def cover(p: Project, force: bool = False) -> Path:
     def submit():
         return lumos.submit_image(prompt, [_upload(r, "image-to-image") for r in refs], model=IMAGE_MODEL,
                                   aspect_ratio=_image_aspect(p), resolution="2K", quality="high")
-    return _wait_download(p, "cover", submit, dst, ".png", 1800)
+    return _wait_download(p, "cover", submit, dst, ".png", 1800, fingerprint=_fingerprint(prompt, *refs))
 
 
 # ---------------------------------------------------------------- clips
