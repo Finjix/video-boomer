@@ -178,9 +178,6 @@ def build_edl(p: Project) -> dict:
     edl = {"shots": rows, "cover_frame": True, "tail": TAIL, "bgm": None}
     _fit(p, edl, keep={r["id"] for r in rows if r["id"].split(".")[0] in overrides})
     edl["bgm"] = plan_bgm(p, edl)
-    last = "".join(x["text"] for x in (rows[-1]["subs"] if rows else []))
-    if creative.ENDING_LINE not in re.sub(r"[\s，。！!、]", "", last):
-        print(f"warning: the cut must end on 「{creative.ENDING_LINE}」; last shot says {last!r}")
     write(p.path("edl.json"), edl)
     return edl
 

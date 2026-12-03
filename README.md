@@ -48,5 +48,4 @@ python -m venv .venv
 - 字体：思源黑体 SC Heavy（SIL OFL）。
 - 警示语贴片：`assets/overlay/`。
 - BGM：仓库不带曲库。每个项目用用户提供的曲目，或现找免费开源曲目（CC0 优先，CC BY 需署名），放在 `<data_dir>/<name>/bgm/`，授权记录在同目录 `library.json`。
-- 成片最后一句台词固定为「无尽冬日启动」。
 - Gemini-neon key：`.venv\Scripts\python -m boomer gemini-key <key>`（DPAPI 加密存储），也可以用环境变量 `GEMINI_NEON_KEY` 提供。

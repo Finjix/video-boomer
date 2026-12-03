@@ -96,7 +96,7 @@ def concepts(p: Project, n: int = 3, notes: str = "") -> dict:
  "high_place":"高级去处","low_place":"荒诞低配住所（越荒诞越好但要一眼看懂）",
  "beats":[{{"beat":"链条节点","story":"1-2句"}}],
  "cast":[{{"asset":"素材id","role":"角色定位/人设"}}],
- "gags":["主要笑点"],"ending":"结尾升级宣言，最后一句台词固定为「无尽冬日启动」","why_it_works":"跑量逻辑","ai_risk":"AI 拍摄风险及规避"}}]}}"""
+ "gags":["主要笑点"],"ending":"结尾升级宣言与口号","why_it_works":"跑量逻辑","ai_risk":"AI 拍摄风险及规避"}}]}}"""
     if notes:
         prompt += "\n\n【审阅意见，务必采纳】\n" + notes
     out = gemini.generate(prompt, system=SYSTEM, json_out=True, temperature=1.0)
@@ -148,7 +148,7 @@ SCRIPT_SPEC = """输出完整分镜脚本 JSON（严格按此结构）：
 - 多人同框：至少 40% 的镜头是 2-3 个主要角色同框（双人中景、过肩、三人全景、一人说一人反应），冲突、嘲讽、查验、
   安排住所这类互动戏优先同框拍；同框镜头的 cast 列出全部在画面里的角色，keyframe_prompt 写清每个人的站位、朝向和动作。
   同框镜头里可以一问一答（同一镜最多 2 句、两人各一句，合计 ≤24 字），dialogue 按说话顺序写，video_prompt 写清谁先说谁后说。
-- 前 3 秒必须是钩子；第 15 秒前出现查验数值面板；结尾必须有升级宣言，全片最后一句台词必须一字不差是「无尽冬日启动」（最后一镜的最后一句）；台词约 14-20 句。
+- 前 3 秒必须是钩子；第 15 秒前出现查验数值面板；结尾必须有升级宣言与带「无尽冬日」的口号；台词约 14-20 句。
 - gen_seconds：台词合计 ≤16 字用 4，≤24 字用 5（Magi 会把台词铺满生成时长，生成越长说得越慢）。
 - 镜头语言（手册第四节）：至少用 4 种景别，相邻两镜不能同景别、同机位。两人对话至少一组过肩正反打（keyframe_prompt 写清
   前景是谁的肩背、虚化、占画面一侧约 20%，焦点在对面说话人脸上；守 180° 轴线，左右关系不变）。每镜只写一个运镜，全片至少用
@@ -157,9 +157,6 @@ SCRIPT_SPEC = """输出完整分镜脚本 JSON（严格按此结构）：
 - 表演（手册「表演」一节）：每镜都写 acting，表情要随台词实时变化、有起有落，不能一个表情从头摆到尾；
   反应者也要有明确的反应（翻白眼、憋笑、倒吸气、瞳孔放大、嘴角抽动）；用短剧演员那种略夸张的喜剧表演，
   说话带手势和头肩动作。不写“表情僵硬/面无表情”以外的抽象词（如“很生气”），要写成具体的五官动作。"""
-
-
-ENDING_LINE = "无尽冬日启动"     # every cut ends on this line
 
 
 def _script_limit(p: Project) -> int:
@@ -244,9 +241,6 @@ def check(p: Project) -> list[str]:
     group = [x for x in shots if len(set(x.get("cast", []))) >= 2]
     if shots and len(group) < 0.4 * len(shots):
         problems.append(f"only {len(group)}/{len(shots)} shots have two or more characters in frame; want 40%+")
-    last = [d.get("line", "") for x in shots for d in x.get("dialogue", [])][-1:]
-    if last != [ENDING_LINE] and (not last or last[0].strip(" ，。！!") != ENDING_LINE):
-        problems.append(f"the last line must be 「{ENDING_LINE}」, got {last[0] if last else None!r}")
     banned = ("最强", "第一", "顶级", "最好")
     for shot in s.get("shots", []):
         for d in shot.get("dialogue", []):
