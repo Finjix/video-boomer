@@ -24,11 +24,11 @@ REVIEW_PROMPT = """你是《无尽冬日》买量短剧成片终审。附件是�
 {summary}
 逐帧检查并只报告真实存在的问题：
 1) 画面：人物崩坏（脸、手、肢体）、同一角色在不同镜头外观不一致、穿帮（多余人物/文字/乱码）、字幕遮挡人脸或与警示语重叠、
-   画面卡顿/静帧、跳切导致动作突变、构图与剧情不符；背景和飘雪是否真的在动（对比相邻几格，雪花位置完全不变就是静止贴图）；
+   画面卡顿/静帧、跳切导致动作突变、构图与剧情不符；背景和飘雪是否真的在动（对比相邻几格，雪花位置完全不变就是静止贴图）；背景里的群演、路人、窗内人物是否全程定格不动（像照片）；
 2) 节奏与投放逻辑：前 3 秒钩子是否成立；有没有拖沓、没人说话的空镜头；说话是否够快；多人同框是否足够；
    镜头语言是否够丰富（景别变化、过肩正反打、每镜的运镜是否真的做出来了，有没有显得平）；
    冲突链条（受罪→加码→高级去处→查验→实力太低→荒诞住所→再次受罪→主动升级→口号）是否完整、好懂；
-3) 声音：台词是否与字幕一致、有无被截断、BGM 是否盖住台词、音量是否突变。
+3) 声音：台词是否与字幕一致、有无被截断（重点听每个切点前的最后一个字是否说完）、BGM 是否盖住台词、音量是否突变。
 只输出 JSON：{{"issues":[{{"time":"秒或区间","shot":"镜头号","kind":"picture|pace|sound|subtitle|logic","severity":1-3,
 "what":"问题","fix":"建议"}}],"pace_verdict":"一句话评价节奏","hook_ok":true,"overall":"ok|fix"}}"""
 
@@ -131,7 +131,7 @@ def run(p: Project, video: Path | None = None, ask_gemini: bool = True) -> dict:
     m = metrics(p, edl, video)
     sheets = frames_and_sheets(p, video, timeline)
     result = {"video": str(video), "metrics": m, "sheets": [str(s) for s in sheets],
-              "cuts": edit.check_cuts(p, video)}
+              "cuts": edit.check_cuts(p, video), "speech_cuts": edit.check_speech_cuts(p, edl)}
     if ask_gemini:
         summary = "\n".join(f"{r['id']} {r['start']:.1f}s 起 {r['seconds']:.1f}s {r['size']}{'过肩' if r['ots'] else ''} "
                             f"运镜{r['moves']} 同框{r['cast_in_frame']}人 "
@@ -156,6 +156,7 @@ def markdown(r: dict) -> str:
            f"- 背景/雪花疑似静止（角落运动 <{STILL_BG}）：{', '.join(m['still_background']) or '无'}"
            "（逐镜按 0.5 秒间隔对比背景截图核实）",
            f"- 切点：{'clean' if not r['cuts'] else '; '.join(r['cuts'])}",
+           f"- 台词完整（切点不压在人声上）：{'clean' if not r.get('speech_cuts') else '; '.join(r['speech_cuts'])}",
            f"- 抽帧（每秒 2 帧）联系表：{len(r['sheets'])} 张，review/final_sheet_*.jpg（主审须逐张看完）", ""]
     g = r.get("gemini") or {}
     if g:

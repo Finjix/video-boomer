@@ -141,6 +141,58 @@ def snap_speech(levels: list[float], start: float, end: float, frame: float = 0.
     return round(s, 2), round(e, 2)
 
 
+def speech_threshold(levels: list[float]) -> float:
+    """Level (dBFS) above which a frame counts as voice: well over the clip's noise floor, not far under its peak."""
+    if not levels:
+        return 0.0
+    ordered = sorted(levels)
+    return max(ordered[len(ordered) // 10] + 12, ordered[-1] - 22)
+
+
+def speech_bounds(levels: list[float], start: float, end: float, frame: float = 0.02,
+                  gap: float = 0.35) -> tuple[float, float]:
+    """Where the voice really starts and stops around a transcribed span [start, end].
+
+    Gemini's timestamps often stop before the last syllable has died away (a held or shouted final word), so a cut made
+    at its `end` clips the word. From the span, walk outwards while loud frames keep coming with silences shorter than
+    `gap`; the result is never inside [start, end]."""
+    if not levels:
+        return start, end
+    thr = speech_threshold(levels)
+    loud = [v >= thr for v in levels]
+    n = len(levels)
+    i = min(n - 1, max(0, int(end / frame)))
+    last, quiet = i, 0
+    while i < n:
+        if loud[i]:
+            last, quiet = i, 0
+        else:
+            quiet += 1
+            if quiet * frame > gap:
+                break
+        i += 1
+    j = min(n - 1, max(0, int(start / frame)))
+    first, quiet = j, 0
+    while j >= 0:
+        if loud[j]:
+            first, quiet = j, 0
+        else:
+            quiet += 1
+            if quiet * frame > gap:
+                break
+        j -= 1
+    return round(min(start, first * frame), 2), round(max(end, (last + 1) * frame), 2)
+
+
+def voiced(levels: list[float], t0: float, t1: float, frame: float = 0.02) -> bool:
+    """True when the window [t0, t1] holds voice (a third of its frames above the speech threshold)."""
+    a, b = max(0, int(t0 / frame)), min(len(levels), int(t1 / frame) + 1)
+    if b <= a:
+        return False
+    thr = speech_threshold(levels)
+    return sum(v >= thr for v in levels[a:b]) >= max(1, (b - a) / 3)
+
+
 def find_pause(levels: list[float], start: float, end: float, expect: float, frame: float = 0.02,
                search: float = 0.6, width: float = 0.12) -> float:
     """The quietest `width`-long moment near `expect` inside a spoken span: where to split a subtitle."""

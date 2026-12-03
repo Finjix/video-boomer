@@ -104,6 +104,8 @@ def main() -> None:
         print(out)
     elif a.cmd == "edl":
         e = edit.build_edl(p)
+        for problem in edit.check_speech_cuts(p, e):
+            print("warning:", problem)
         for r in e["shots"]:
             print(f"{r['id']} {r['in']:.2f}-{r['out']:.2f} x{r.get('speed', 1.0):.2f} = {edit.span(r):.2f}s {r['music']:9} "
                   + " | ".join(x["text"] for x in r["subs"]))
@@ -117,6 +119,8 @@ def main() -> None:
               f"{int(info['format']['size']) / 1e6:.1f} MB")
         problems = edit.check_cuts(p, out)
         print("cuts: clean" if not problems else "cuts:\n  " + "\n  ".join(problems))
+        speech = edit.check_speech_cuts(p)
+        print("speech at cuts: clean" if not speech else "speech at cuts:\n  " + "\n  ".join(speech))
         if not a.no_review:
             review.run(p, out)
             print(p.path("review", "final_review.md").read_text(encoding="utf-8"))

@@ -39,9 +39,10 @@ TARGET_CPS = 4.8               # characters per second over a shot's dialogue sp
                                # generation (~3-4 c/s, with long gaps between two speakers), which reads as dawdling
 MAX_SHOT_SPEED = 1.4           # never speed a shot's own speech past this (before FINAL_SPEED)
 MAX_SPEED = 1.55               # with FINAL_SPEED, the most _fit may push dialogue to meet the length limit
-PRE, POST = 0.15, 0.2          # padding around speech
-REACTION_ROOM = 0.5            # a dialogue shot may keep at most this much extra action from the QA's best range
-MOVE_ROOM = 1.0                # ... or this much when the script gives it a camera move (it often plays before the line)
+POST = 0.25                    # at least this much after the voice dies away before a cut (when the clip has it)
+HEAD_KEEP = 0.5                # dialogue shots are not trimmed unless they hold more than this before the first word,
+TAIL_KEEP = 0.5                # ... or more than this after the last one (the reaction plays out, the word is never cut)
+MOVE_ROOM = 1.0                # ... before the first word when the script gives the shot a camera move (it plays first)
 AUDIO_TAIL = 0.3               # L-cut: a shot's sound may run this far past its picture, fading under the next shot
 
 
@@ -104,10 +105,11 @@ def speech_speed(lines: list[dict]) -> float:
 def build_edl(p: Project) -> dict:
     """Cut each shot to its essentials.
 
-    Silent shots keep the script's planned length, starting at the QA's best_in. Dialogue shots keep the spoken lines
-    plus a little air (PRE/POST), sped up until the speech runs at TARGET_CPS; the shot never grows to fill the time the
-    script planned (at most REACTION_ROOM of the QA's best range is kept for the key action). Every shot then plays at
-    FINAL_SPEED. review/edl_overrides.json ({"S01": {"in": 0.3, "out": 4.1, "speed": 1.0}, ...}; speed is the shot's own,
+    Silent shots keep the script's planned length, starting at the QA's best_in. Dialogue shots are not cut unless they
+    have to be: the clip is kept from its first moving frame to its last, and only dead air longer than HEAD_KEEP
+    (MOVE_ROOM with a camera move) before the first word or TAIL_KEEP after the last is trimmed. The voice span comes
+    from the audio (media.speech_bounds), not only from the transcript, so a held last word is never clipped. The shot
+    is then sped up until its speech runs at TARGET_CPS, and every shot plays at FINAL_SPEED. review/edl_overrides.json ({"S01": {"in": 0.3, "out": 4.1, "speed": 1.0}, ...}; speed is the shot's own,
     before FINAL_SPEED) is applied last, so the reviewer's choices survive rebuilding."""
     s = p.script()
     style = SUB_STYLE[p.brief["aspect"]]
@@ -130,20 +132,22 @@ def build_edl(p: Project) -> dict:
         best_in = min(max(first, _num(qa.get("best_in"), first)), end_max - 1.0)
         best_out = min(end_max, max(best_in + 1.0, _num(qa.get("best_out"), end_max)))
         speed = 1.0
+        voice = None
         if lines:
-            a = max(first, min(l["start"] for l in lines) - PRE)
-            b = min(end_max, max(l["end"] for l in lines) + POST)
+            # Trim only what is dead air: the clip is kept whole unless it holds more than HEAD_KEEP (MOVE_ROOM for a
+            # camera move) before the first word or TAIL_KEEP after the last; a cut never lands on the voice.
+            v0, v1 = media.speech_bounds(levels, min(l["start"] for l in lines), max(l["end"] for l in lines))
+            lines[-1]["end"] = max(lines[-1]["end"], v1)          # subtitles last as long as the voice does
+            voice = [v0, v1]
+            head = MOVE_ROOM if creative.camera_moves(shot) else HEAD_KEEP
+            a = first if v0 - first <= head else v0 - head
+            b = end_max if end_max - v1 <= TAIL_KEEP else v1 + TAIL_KEEP
+            b = max(b, min(end_max, v1 + POST))
             speed = speech_speed(lines)
-            moving = bool(creative.camera_moves(shot))
-            room = min(MOVE_ROOM if moving else REACTION_ROOM, max(target * speed - (b - a), MOVE_ROOM if moving else 0))
-            if room > 0:
-                grow = min(room, max(0.0, a - best_in))
-                a -= grow
-                b = min(end_max, b + min(room - grow, max(0.0, best_out - b)))
         else:
             a = best_in
             b = min(end_max, a + target)
-        base = {"id": sid, "clip": f"clips/{sid}.mp4", "in": a, "out": b, "speed": speed, "audio_end": round(dur - 0.02, 3),
+        base = {"id": sid, "clip": f"clips/{sid}.mp4", "in": a, "out": b, "speed": speed, "audio_end": round(dur - 0.02, 3), "voice": voice,
                 "music": shot.get("music", "suspense"), "qa": {"severity": qa.get("severity"), "issues": qa.get("issues")}}
         override = dict(overrides.get(sid, {}))
         segments = override.pop("segments", None)          # [[in, out], ...]: jump cuts inside one clip
@@ -205,8 +209,8 @@ def _fit(p: Project, edl: dict, keep: set = frozenset()) -> None:
                 return
             if r["id"] in keep or (silent_first and r["subs"]):
                 continue
-            last_word = max([x["end"] for x in r["subs"]] or [r["in"]])
-            floor = max(r["in"] + 1.0, last_word + 0.15)
+            last_word = max([x["end"] for x in r["subs"]] + [(r.get("voice") or [0, 0])[1]] or [r["in"]])
+            floor = max(r["in"] + 1.0, last_word + POST)
             r["out"] = _q(max(floor, r["out"] - over * r.get("speed", 1.0)))
     if total_seconds(edl) > limit:
         print(f"warning: cut is {total_seconds(edl):.1f}s, over the {limit:.1f}s limit; trim edl.json by hand")
@@ -515,4 +519,26 @@ def check_cuts(p: Project, path: Path | None = None) -> list[str]:
         tail = diffs[max(0, k - 4):k]
         if tail and min(tail) < 0.3:
             problems.append(f"{r['id']}: still frame before the cut at {t:.2f}s (diffs {[round(x, 2) for x in tail]})")
+    return problems
+
+
+def check_speech_cuts(p: Project, edl: dict | None = None) -> list[str]:
+    """Dialogue clipped at a cut: voice still going at a shot's out-point (or already going at its in-point), and voice
+    that runs to the very end of the generated clip (the generation itself cut the word: regenerate with +1 s)."""
+    edl = edl or read(p.path("edl.json"))
+    problems = []
+    for r in edl["shots"]:
+        if not r.get("subs"):
+            continue
+        clip = p.path(r["clip"])
+        levels = media.energy(clip)
+        dur = media.duration(clip)
+        if r["out"] < dur - 0.1 and media.voiced(levels, r["out"] - 0.04, r["out"] + 0.2):
+            problems.append(f"{r['id']}: voice still going at the out-point ({r['out']:.2f}s of {dur:.2f}s) -- the line is cut")
+        if r["in"] > 0.3 and media.voiced(levels, r["in"] - 0.2, r["in"] + 0.02):   # 0.25 s is the earliest usable frame
+            problems.append(f"{r['id']}: voice already going at the in-point ({r['in']:.2f}s) -- the first word is cut")
+        voice = r.get("voice") or [0, 0]
+        if voice[1] >= dur - 0.06 and media.voiced(levels, dur - 0.15, dur):
+            problems.append(f"{r['id']}: voice runs to the end of the clip ({dur:.2f}s) -- check the last word; "
+                            f"regenerate with gen_seconds +1 if it is cut")
     return problems

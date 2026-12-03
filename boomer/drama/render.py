@@ -172,6 +172,7 @@ SNOW_STILL = ("Falling snow, if any, appears only as a few small sharp separate 
 SNOW_MOVING = ("背景要像真实外景一样是活的：远处的风雪雾气被风吹着缓缓翻滚流动，地面积雪被风吹起贴地飘移，天上的云在移动，"
                "空中有适量细雪随风斜着飘落（自然、不要铺满画面），人物的头发、毛领和衣角被风吹动；"
                "背景绝不能像一张静止的照片或贴图；")
+EXTRAS_MOVING = ("画面里的群演、路人和窗内的人也全程在动（吃饭、说笑、举杯、转头、走动），不能像照片一样定格不动；")
 
 
 def keyframes(p: Project, only: list[str] | None = None, force: bool = False, workers: int = 8) -> dict:
@@ -255,7 +256,7 @@ def video_prompt(p: Project, s: dict, shot: dict) -> str:
                if people else "")
     snowy = "雪" in shot.get("video_prompt", "") + shot.get("keyframe_prompt", "") or "snow" in shot.get("keyframe_prompt", "")
     tail = ("写实真人电影质感，真人演员表演，表情生动夸张但真实；保持人物外观、服装与场景一致；" + perform + move
-            + (SNOW_MOVING if snowy else "") + pace + "保留环境音（风雪声等）；画面中不要出现字幕或任何新增文字。")
+            + (SNOW_MOVING if snowy else "") + EXTRAS_MOVING + pace + "保留环境音（风雪声等）；画面中不要出现字幕或任何新增文字。")
     if shot.get("mode") == "reference":
         cast = _cast_map(p, s)
         legend = "；".join(f"参考图{i + 1}是{cast[w]['look_zh']}（{cast[w]['name']}）" for i, w in enumerate(shot.get("cast", [])))
