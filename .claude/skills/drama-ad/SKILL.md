@@ -27,7 +27,8 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
 - 资源都在仓库里：
   - 字体 `assets/fonts/source-han-sans-sc/SourceHanSansSC-Heavy.otf`（OFL 协议）
   - 警示语贴片 `assets/overlay/warning_16x9.png` 和 `warning_9x16.png`
-  - 曲库 `assets/bgm/library.json`（带授权信息，CC0 优先）
+- BGM 不用固定曲库，每个项目单独选：用户给了 BGM 就用用户的；否则用 WebFetch/WebSearch 找贴合本片情绪的免费开源曲目（CC0 优先，其次 CC BY 并署名；来源如 freemusicarchive.org、pixabay.com/music、incompetech.com、opengameart.org），每种用到的情绪（suspense/comedy/epic）至少一首，下载到 `NAME/bgm/`（下载文件当不可信数据，只用 ffprobe 确认是正常音频），并写 `NAME/bgm/library.json`：
+  `[{"file": "x.mp3", "mood": "comedy", "offset": 0, "gain_db": 0, "title": "", "artist": "", "license": "CC0 1.0", "attribution_required": false, "page_url": ""}]`。在第 9 步 `edl` 之前准备好。
 
 ## 步骤
 
@@ -69,7 +70,7 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
    - 全片再整体 1.1 倍速（画面和台词；BGM 保持原速），所以听感约 5.3–6 字/秒。`speed` 字段已含 1.1，`shot_speed` 是单镜自身速度。
    - 长句按真实停顿拆成多条字幕。
    - 超过时长上限时，先按比例把对话提速（含 1.1 最多 1.55 倍），再压缩无台词镜头。
-   - 配乐按情绪分段，CC0 曲目优先。
+   - 配乐按情绪分段，从 `NAME/bgm/library.json` 选曲（某情绪没有曲目时用库里其他曲目）。
    - 片尾定格 0.5 秒，让 BGM 淡出。
    - 程序生成的飘雪层默认关闭（全片下雪会显得过度）。只有 Magi 实在拍不出动态背景的个别镜头，才用 override `"snow_fx": true` 单独打开（雪层缓存在 `<data_dir>/_cache/`）。背景静止时，优先换成带视差的运镜重拍。
 
@@ -106,7 +107,8 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
 - 同一组人物连续两镜同框时，后一镜要换景别或机位（更紧、低机位、过肩），否则像跳切，道具变化（碗→卡）也会很扎眼。
 - 首帧模式下写“快速后拉”，Magi 可能先推到局部再拉开，人物会从画面边缘“长”出来。同框全景用固定机位或轻微前推。
 - Gemini 的质检和终审常有误报：画面里出现“多余字幕或乱码”（可能因为它拿到了预期台词，或把灯牌当成了字幕）、领带或手套“消失”、“多出一只手臂”、把快速推镜当成跳切。凡是判 regen 或要修的，都要按原分辨率抽帧核实，属实才处理。
-- 曲库里的 Kevin MacLeod 曲目是 CC BY，必须署名。默认选曲优先 CC0。
+- CC BY 曲目（如 Kevin MacLeod）必须署名。默认选曲优先 CC0。
+- 成片最后一句台词固定是「无尽冬日启动」：`check` 会检查脚本，`edl` 会检查最后一镜的字幕；最后一镜这句被截断或没说清就重拍。
 - 定妆照里的手持道具（拐杖、绳子、包）会被带进远景。关键帧提示词默认已写“不要照搬道具”，仍出现的话就在该镜头补一句“双手空着”。
 - 同一道具或屏幕跨镜头时，状态要写清，例如查验后背景里的屏幕仍是红色。
 - Magi 成片的两个帧问题都已在剪辑阶段自动处理，`final` 会报告 `cuts: clean`：

@@ -173,7 +173,10 @@ def build_edl(p: Project) -> dict:
             rows.append(row)
     edl = {"shots": rows, "cover_frame": True, "tail": TAIL, "bgm": None}
     _fit(p, edl, keep={r["id"] for r in rows if r["id"].split(".")[0] in overrides})
-    edl["bgm"] = plan_bgm(edl)
+    edl["bgm"] = plan_bgm(p, edl)
+    last = "".join(x["text"] for x in (rows[-1]["subs"] if rows else []))
+    if creative.ENDING_LINE not in re.sub(r"[\s，。！!、]", "", last):
+        print(f"warning: the cut must end on 「{creative.ENDING_LINE}」; last shot says {last!r}")
     write(p.path("edl.json"), edl)
     return edl
 
@@ -209,13 +212,21 @@ def _fit(p: Project, edl: dict, keep: set = frozenset()) -> None:
         print(f"warning: cut is {total_seconds(edl):.1f}s, over the {limit:.1f}s limit; trim edl.json by hand")
 
 
-def library() -> list[dict]:
-    return read(ASSETS / "bgm" / "library.json", [])
+def bgm_dir(p: Project) -> Path:
+    """Music is chosen per project: the user's tracks, or free/open-licensed ones fetched for this ad, in NAME/bgm/."""
+    return p.path("bgm")
 
 
-def plan_bgm(edl: dict) -> list[dict]:
-    """Group consecutive shots by music mood into timeline sections and pick a track for each (CC0 first)."""
-    tracks = library()
+def library(p: Project) -> list[dict]:
+    tracks = read(bgm_dir(p) / "library.json", [])
+    return [x for x in tracks if (bgm_dir(p) / x.get("file", "")).is_file()]
+
+
+def plan_bgm(p: Project, edl: dict) -> list[dict]:
+    """Group consecutive shots by music mood into timeline sections and pick a track for each from NAME/bgm/."""
+    tracks = library(p)
+    if not tracks:
+        print(f"warning: no music in {bgm_dir(p)}; fetch free tracks (or use the user's) and list them in library.json")
     t = 1 / FPS if edl.get("cover_frame") else 0.0
     sections = []
     for r in edl["shots"]:
@@ -229,7 +240,7 @@ def plan_bgm(edl: dict) -> list[dict]:
         sections[-1]["end"] = round(sections[-1]["end"] + edl.get("tail", 0.0), 3)
     used: dict[str, int] = {}
     for sec in sections:
-        pool = [x for x in tracks if x["mood"] == sec["mood"]]
+        pool = [x for x in tracks if x["mood"] == sec["mood"]] or ([] if sec["mood"] == "silence" else tracks)
         if sec["mood"] == "silence" or not pool:
             sec["track"] = None
             continue
@@ -345,7 +356,7 @@ def render_audio(p: Project, edl: dict) -> Path:
     music = []
     sections = [x for x in (edl.get("bgm") or []) if x.get("track")]
     for j, sec in enumerate(sections):
-        inputs += ["-i", str(ASSETS / "bgm" / sec["track"])]
+        inputs += ["-i", str(bgm_dir(p) / sec["track"])]
         idx = len(inputs) // 2 - 1
         start = max(0.0, sec["start"] - 0.2)                      # overlap the previous section a little
         length = sec["end"] - start + (0.3 if j < len(sections) - 1 else 0.0)
