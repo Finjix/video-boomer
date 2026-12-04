@@ -2,13 +2,13 @@
 
 EDL rows: {"id", "clip", "in", "out" (source seconds), "speed" (pitch kept; includes the global FINAL_SPEED),
 "shot_speed" (the shot's own speed before FINAL_SPEED), "subs" (source seconds), "music"}.
-A shot lasts frames(r) / 24 s on the timeline; every timeline computation goes through `frames()` so picture, sound,
+A shot lasts frames(r) / FPS s on the timeline; every timeline computation goes through `frames()` so picture, sound,
 subtitles and music stay in sync.
 
 Audio pass: per-shot dialogue levelled to the same loudness, BGM sections by mood with fades and ducking under speech,
-two-pass loudness normalisation to -14 LUFS. Video pass: 24 fps CFR, ASS subtitles (Source Han Sans SC Heavy, styled
+two-pass loudness normalisation to -12 LUFS. Video pass: 25 fps CFR, ASS subtitles (Source Han Sans SC Heavy, styled
 after the sample), the warning overlay, a cover frame at the head and the cover embedded as the thumbnail.
-H.264 CRF 20, 1080p, AAC 48 kHz.
+H.264 CRF 22, 1080p, AAC 192 kbps 44.1 kHz.
 """
 from __future__ import annotations
 
@@ -21,7 +21,8 @@ from pathlib import Path
 from boomer.drama import creative, media
 from boomer.drama.project import ASSETS, PROJECTS, Project, read, write
 
-FPS = 24
+FPS = 25
+SAMPLE_RATE = 44100
 FONT_DIR = ASSETS / "fonts" / "source-han-sans-sc"
 FONT_NAME = "Source Han Sans SC Heavy"
 # calibrated against the sample: 8 glyphs = 526 px wide at 1920x1080, glyph bottom at y=894
@@ -32,7 +33,7 @@ DIALOGUE_LUFS = -16.0
 AMBIENT_LUFS = -26.0           # shots without lines: their wind/room sound stays a bed under the music
 TAIL = 0.5                     # hold the last frame while the music fades out (longer reads as a freeze)
 BGM_GAIN_DB = -9.0             # music bed ~10 dB under dialogue, ducked further while someone speaks
-TARGET_LUFS, TARGET_TP = -14.0, -1.5
+TARGET_LUFS, TARGET_TP = -12.0, -1.5
 FINAL_SPEED = 1.1              # the whole cut plays at 1.1x (picture and dialogue, pitch kept; music keeps its tempo)
 TARGET_CPS = 4.8               # characters per second over a shot's dialogue span (first word to last, pauses included)
                                # before FINAL_SPEED, i.e. ~5.3 c/s heard: Magi spreads lines over its whole 4-5 s
@@ -47,7 +48,7 @@ AUDIO_TAIL = 0.3               # L-cut: a shot's sound may run this far past its
 
 
 def _q(t: float) -> float:
-    """Snap a time to the 24 fps frame grid."""
+    """Snap a time to the FPS frame grid."""
     return round(round(t * FPS) / FPS, 4)
 
 
@@ -395,14 +396,14 @@ def render_audio(p: Project, edl: dict) -> Path:
             hold = max(d, min(ext - 0.06, (v_end - r["in"]) / speed + 0.02)) if v_end <= src_end else d
             fade = max(0.03, ext - hold) if ext > d + 0.02 else 0.03
             chains.append(f"[{idx}:a]atrim=start={r['in']}:end={src_end},asetpts=PTS-STARTPTS{_tempo(speed)},"
-                          f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={gain:.2f}dB,"
+                          f"aresample={SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,volume={gain:.2f}dB,"
                           f"afade=t=in:d=0.015,afade=t=out:st={max(0, ext - fade):.4f}:d={fade:.4f},"
                           f"adelay={int(round(t0 * 1000))}:all=1[d{i}]")
             labels.append(f"[d{i}]")
         t0 += d
     total = total_seconds(edl)
     # a full-length silent bed as the first input fixes the mix length (apad after a delayed amix is unreliable)
-    chains.append(f"anullsrc=r=48000:cl=stereo,atrim=duration={total:.4f}[dbase]")
+    chains.append(f"anullsrc=r={SAMPLE_RATE}:cl=stereo,atrim=duration={total:.4f}[dbase]")
     labels.insert(0, "[dbase]")
     windows = "+".join(f"between(t,{a - 0.05:.2f},{b + 0.1:.2f})" for a, b, _ in subtitle_events(edl)) or "0"
     chains.append(f"{''.join(labels)}amix=inputs={len(labels)}:normalize=0:duration=first,asplit=2[dlg][key0]")
@@ -416,13 +417,13 @@ def render_audio(p: Project, edl: dict) -> Path:
         length = sec["end"] - start + (0.3 if j < len(sections) - 1 else 0.0)
         fade_out = 0.35 if j < len(sections) - 1 else max(1.5, tail + 0.4)
         chains.append(f"[{idx}:a]atrim=start={sec.get('offset', 0)}:duration={length:.3f},asetpts=PTS-STARTPTS,"
-                      f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                      f"aresample={SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,"
                       f"volume={BGM_GAIN_DB + sec.get('gain_db', 0):.1f}dB,afade=t=in:d=0.25,"
                       f"afade=t=out:st={max(0, length - fade_out):.3f}:d={fade_out},"
                       f"adelay={int(start * 1000)}:all=1[m{j}]")
         music.append(f"[m{j}]")
     if music:
-        chains.append(f"anullsrc=r=48000:cl=stereo,atrim=duration={total:.4f}[mbase]")
+        chains.append(f"anullsrc=r={SAMPLE_RATE}:cl=stereo,atrim=duration={total:.4f}[mbase]")
         chains.append(f"[mbase]{''.join(music)}amix=inputs={len(music) + 1}:normalize=0:duration=first[bgm]")
         chains.append("[bgm][key]sidechaincompress=threshold=0.03:ratio=4:attack=15:release=300[duck]")
         chains.append("[dlg][duck]amix=inputs=2:normalize=0:duration=first[mix]")
@@ -437,14 +438,8 @@ def render_audio(p: Project, edl: dict) -> Path:
     media.run([media.FFMPEG, "-v", "error", "-y", "-i", raw, "-af",
                f"loudnorm=I={TARGET_LUFS}:TP={TARGET_TP}:LRA=11:measured_I={m['input_i']}:measured_TP={m['input_tp']}:"
                f"measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}:offset={m['target_offset']}:linear=true,"
-               f"aresample=48000", "-c:a", "pcm_s16le", out])
+               f"aresample={SAMPLE_RATE}", "-c:a", "pcm_s16le", out])
     return out
-
-
-def _source_fps(path: Path) -> float:
-    rate = next(x for x in media.probe(path)["streams"] if x["codec_type"] == "video")["r_frame_rate"]
-    num, den = (float(x) for x in rate.split("/"))
-    return num / den
 
 
 def render(p: Project, out_name: str | None = None) -> Path:
@@ -473,16 +468,14 @@ def render(p: Project, out_name: str | None = None) -> Path:
         inputs += ["-i", str(p.path(r["clip"]))]
         idx = n_in() - 1
         speed = r.get("speed", 1.0)
-        src = _source_fps(p.path(r["clip"]))
-        # Magi renders 24 unique frames/s padded to 25 fps (one repeat per second): drop exactly that repeat
-        to24 = f"decimate=cycle=25,setpts=N/{FPS}/TB" if abs(src - 25) < 0.01 else f"fps={FPS}"
+        to_fps = f"fps={FPS}"      # Magi clips are already 25 fps: a no-op for them
         if abs(speed - 1.0) < 1e-3:
             cut = f"trim=start_frame={round(r['in'] * FPS)}:end_frame={round(r['in'] * FPS) + frames(r)},setpts=PTS-STARTPTS"
         else:
             # take 3 extra source frames so the exact frame count below never needs a cloned (frozen) frame
             cut = (f"trim=start={r['in']}:end={r['out'] + 3 / FPS:.4f},setpts=(PTS-STARTPTS)/{speed:.4f},"
                    f"framerate=fps={FPS}:interp_start=32:interp_end=224")
-        chains.append(f"[{idx}:v]{to24},{cut},{fit},tpad=stop_mode=clone:stop=2,trim=end_frame={frames(r)},"
+        chains.append(f"[{idx}:v]{to_fps},{cut},{fit},tpad=stop_mode=clone:stop=2,trim=end_frame={frames(r)},"
                       f"setpts=PTS-STARTPTS,setparams=range=tv[v{i}]")
         labels.append(f"[v{i}]")
     snow_windows = _snow_windows(p, edl)
@@ -520,9 +513,9 @@ def render(p: Project, out_name: str | None = None) -> Path:
         args += ["-i", str(cover_jpg)]
         maps += ["-map", f"{mix_idx + 1}:v", "-c:v:1", "mjpeg", "-disposition:v:1", "attached_pic"]
     args += ["-filter_complex", ";".join(chains), *maps,
-             "-c:v:0", "libx264", "-preset", "slow", "-crf", "20", "-profile:v:0", "high", "-pix_fmt:v:0", "yuv420p",
+             "-c:v:0", "libx264", "-preset", "slow", "-crf", "22", "-profile:v:0", "high", "-pix_fmt:v:0", "yuv420p",
              "-color_range:v:0", "tv", "-colorspace:v:0", "bt709", "-color_primaries:v:0", "bt709", "-color_trc:v:0", "bt709",
-             "-r:v:0", str(FPS), "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-movflags", "+faststart",
+             "-r:v:0", str(FPS), "-c:a", "aac", "-b:a", "192k", "-ar", str(SAMPLE_RATE), "-movflags", "+faststart",
              "-metadata", f"title={p.script().get('title', p.name)}", dst]
     media.run(args, cwd=p.dir)
     shutil.copy2(dst, p.dir.parent / dst.name)     # the deliverable also sits directly in the data folder (D:\test)

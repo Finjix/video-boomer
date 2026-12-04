@@ -27,7 +27,7 @@ python -m venv .venv
 
 ## AI 剧情买量视频工作流
 
-流程：给出方向 → Gemini-neon 发散创意并写分镜，主 agent 审阅 → GPT-Image-2.6 生成场景空镜、首帧关键帧和封面 → Magi-2 首帧生视频（含同期声；同一地点连续的镜头合成一次生成，再按硬切切开）→ Gemini 质检和对齐台词 → ffmpeg 合成成片 → 每秒 2 帧抽帧终审。成片规格：≤40 秒（剧情多长就多长），整体 1.1 倍速，1080p，24fps，CRF 20；带字幕、警示语贴片和 BGM，封面内嵌。
+流程：给出方向 → Gemini-neon 发散创意并写分镜，主 agent 审阅 → GPT-Image-2.6 生成场景空镜、首帧关键帧和封面 → Magi-2 首帧生视频（含同期声；同一地点连续的镜头合成一次生成，再按硬切切开）→ Gemini 质检和对齐台词 → ffmpeg 合成成片 → 每秒 2 帧抽帧终审。成片规格：≤40 秒（剧情多长就多长），整体 1.1 倍速，1080p，25fps，CRF 22，AAC 192kbps 44.1kHz，-12 LUFS；带字幕、警示语贴片和 BGM，封面内嵌。
 
 ```
 .venv\Scripts\python -m boomer.drama new demo --direction D:\方向.txt --sample-video D:\示例视频.mp4 --assets D:\角色 --aspect 16:9

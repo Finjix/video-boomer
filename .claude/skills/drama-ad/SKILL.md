@@ -1,6 +1,6 @@
 ---
 name: drama-ad
-description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival) from an outline, plan or direction — Gemini-neon invents and writes, the main agent reviews, GPT-Image-2.6 draws keyframes and the cover, Magi-2 shoots the clips, ffmpeg cuts the final 1080p 24fps video with subtitles, warning overlay and BGM. Use when the user gives a direction/框架/方案 for a 买量剧情视频 (optionally with a sample video, sample script and asset images) and an aspect (16:9 or 9:16).
+description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival) from an outline, plan or direction — Gemini-neon invents and writes, the main agent reviews, GPT-Image-2.6 draws keyframes and the cover, Magi-2 shoots the clips, ffmpeg cuts the final 1080p 25fps video with subtitles, warning overlay and BGM. Use when the user gives a direction/框架/方案 for a 买量剧情视频 (optionally with a sample video, sample script and asset images) and an aspect (16:9 or 9:16).
 ---
 
 # AI 剧情买量视频工作流
@@ -102,7 +102,7 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
 
    不要直接改 `edl.json`，它会被覆盖。
 10. **成片**：`final NAME`，输出 `final/NAME_16x9.mp4`、`final/cover.jpg`、`final/NAME.srt`，成片同时复制一份直接放在数据目录根下（`<data_dir>\NAME_16x9.mp4`，方便用户查看；交付时按用户的命名习惯改名，如 `方向a-02.mp4`），随后自动跑第 11 步。
-    - 规格：1080p，24fps，H.264 CRF 20，AAC 48kHz，响度 -14 LUFS。
+    - 规格：1080p，25fps，H.264 CRF 22，AAC 192kbps 44.1kHz，响度 -12 LUFS。
     - 片头放一帧封面（同剪映的“封面添加至片头”），同时把封面内嵌为 MP4 缩略图。
     - 全程叠加警示语贴片。
     - 把用到的曲目授权告诉用户。
@@ -114,7 +114,7 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
     - 背景和雪必须在动：报告会列出“背景/雪花疑似静止”的镜头（按成片里角落区域的帧间变化算）。对这些镜头，把相隔几帧的两张图做差、放大 10 倍：雪花在动时会出现一片分散的亮点，静止时只有人物的轮廓。白色雪地上的雪花对比度低，读数也会偏低，所以这只是线索，以差值图为准。背景静止的镜头先加强运镜（横移或缓推）重拍，再和旧素材比较背景区域相隔 2 秒的差值，留下更活的那条。
     - Gemini 看全部联系表并听成片音频，列出画面、节奏、声音、字幕和投放逻辑问题。
     - **主审必须自己逐张看完全部联系表**，在联系表的帧里找：崩坏、人物不一致、穿帮文字、字幕挡脸或压警示语、静帧/卡顿、跳切突变、封面帧。Gemini 的意见只是线索，逐条按原分辨率核实（`review/final_frames/` 或原片抽帧），属实才修。
-    - 抽帧密度：全片每秒 2 帧；要细看的地方（切点、卡点特效、花字动画、结尾）最多每秒 6 帧，不要按 24 帧/秒逐帧看。静帧/卡顿交给帧差检查（`cuts: clean`），不靠肉眼逐帧找。
+    - 抽帧密度：全片每秒 2 帧；要细看的地方（切点、卡点特效、花字动画、结尾）最多每秒 6 帧，不要按 25 帧/秒逐帧看。静帧/卡顿交给帧差检查（`cuts: clean`），不靠肉眼逐帧找。
     - 不达标（超时、无台词镜头 >2、同框 <40%、偏慢镜头多、切点不干净、任何画面问题）就回到对应步骤修，再 `final` 重出，直到审核通过。审核记录写进 `review/final_check.md`。
 
 ## 经验（实测）
@@ -134,7 +134,7 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
 - 同一道具或屏幕跨镜头时，状态要写清，例如查验后背景里的屏幕仍是红色。
 - Magi 成片的两个帧问题都已在剪辑阶段自动处理，`final` 会报告 `cuts: clean`：
   - 每段末尾约 0.2 秒几乎静止，会造成“切镜前卡一下”。剪辑表用 `media.moving_range` 把出点限制在运动结束前 1 帧；只有人声还没说完时，出点才跟着人声进入这段静帧（台词优先，见第 9 步）。台词尾音用 L-cut（声音比画面多 0.3 秒，人声停了才在下一镜下淡出）补上。
-  - 每段是 24 帧/秒的画面补成了 25fps（每秒重复一帧）。渲染时用 `decimate=cycle=25` 去掉这一帧，不能直接 `fps=24`，否则每秒会顿一下。变速镜头用 `framerate` 做帧融合。
+  - 每段是 24 帧/秒的画面补成了 25fps（每秒重复一帧）。成片就是 25fps，按原帧直接用，不做 `decimate`。变速镜头用 `framerate` 做帧融合。
 - 参考图（首帧）是静止的，Magi-2 常把没写到的背景整个定住，笼统的“背景要活”不管用：背景里要动的东西必须一样样写进脚本的 `background_motion` / `background`（见第 4 步），写清位置、怎么动和方向。
 - 关键帧里画了带运动模糊的雪线和雪雾时，Magi 会把它当成静止背景，雪一直停在原地。所以关键帧只画少量清晰的雪花，视频提示词再要求背景是活的。机位不动的镜头背景显得死，就加带视差的运镜（横移、缓推）。不要靠全片叠加飘雪来解决（用户明确不要）。
 - 烧录的字幕比画面晚约 1 帧显示，所以字幕结束时间放在切点前 1.5 帧，否则上一句会压到下一镜的第一帧。用切点后的首帧抽查字幕区来验证。
@@ -149,4 +149,4 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
 - 混音要点：
   - 无台词镜头的环境声压到 -26 LUFS。
   - BGM 只在台词时段被压低（侧链用台词时间窗做门控）。
-  - 整体两遍 loudnorm 到 -14 LUFS。
+  - 整体两遍 loudnorm 到 -12 LUFS。

@@ -91,10 +91,11 @@ def frames_and_sheets(p: Project, video: Path, timeline) -> list[Path]:
     folder = p.path("review", "final_frames")
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir(parents=True)
-    # exactly every (24 / FPS)-th frame of the 24 fps cut, so frame k is at k / FPS seconds and its label is exact
-    step = edit.FPS // FPS
+    # for each k, the cut frame nearest k / FPS seconds (the cut's frame rate need not be a multiple of FPS), so frame k
+    # is labelled k / FPS to within half a cut frame
+    pick = f"eq(n\\,round(round(n*{FPS}/{edit.FPS})*{edit.FPS}/{FPS}))"
     media.run([media.FFMPEG, "-v", "error", "-y", "-i", video, "-map", "0:v:0", "-vf",
-               f"select=not(mod(n\\,{step})),scale=640:-2", "-fps_mode", "passthrough", "-q:v", "3",
+               f"select={pick},scale=640:-2", "-fps_mode", "passthrough", "-q:v", "3",
                folder / "f_%04d.jpg"])
     frames = sorted(folder.glob("f_*.jpg"))
     for old in p.path("review").glob("final_sheet_*.jpg"):
