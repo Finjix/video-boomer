@@ -154,7 +154,17 @@ def keyframe_prompt(p: Project, s: dict, shot: dict) -> tuple[str, list[Path]]:
     if plate.exists():
         refs.append(plate)
         legend.append(f"Image {len(refs)} = the location plate; keep this environment, lighting and colour palette.")
-    prompt = "\n".join([s.get("style", ""), "Reference images:", *legend,
+    staging = []
+    loc = next((l for l in s.get("locations", []) if l.get("id") == shot.get("location")), {})
+    if loc.get("blocking") and shot.get("cast"):
+        staging.append(f"Fixed staging for this location, identical in every shot here (keep left/right sides, facing "
+                       f"and relative heights; a reverse angle moves the camera, not the people): {loc['blocking']}")
+    shots = s.get("shots", [])
+    i = next((k for k, x in enumerate(shots) if x.get("id") == shot.get("id")), 0)
+    if i and shots[i - 1].get("end_state") and shots[i - 1].get("location") == shot.get("location"):
+        staging.append(f"Continuity: the previous shot ended like this, so props in hand, clothes and anything that "
+                       f"already happened carry over: {shots[i - 1]['end_state']}")
+    prompt = "\n".join([s.get("style", ""), "Reference images:", *legend, *staging,
                         f"Shot ({shot.get('shot', '')}): {shot['keyframe_prompt']}",
                         "This is the first frame of a live-action film shot, photorealistic, natural skin texture, "
                         "cinematic lighting, real people (not 3D, not cartoon)."
@@ -252,6 +262,8 @@ def video_prompt(p: Project, s: dict, shot: dict) -> str:
             if shot.get("camera") else "")
     people = bool(shot.get("cast"))
     acting = (f"表演节拍：{shot['acting']}\n" if shot.get("acting") else "")
+    if shot.get("end_state"):
+        acting += f"末态：这一镜结束时{shot['end_state']}；动作做完整，不提前停住。\n"
     perform = ("表演像短剧喜剧演员：表情随台词实时变化、有起有落，眉毛、眼神、嘴角、头部和肩膀一直有细节动作，"
                "说话时带手势；不要面无表情地念台词，不要僵住不动，不要一个表情从头摆到尾；不说话的人也要有明显的表情反应；"
                if people else "")

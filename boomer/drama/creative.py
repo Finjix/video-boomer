@@ -124,7 +124,10 @@ SCRIPT_SPEC = """输出完整分镜脚本 JSON（严格按此结构）：
  "style":"英文，全片统一视觉风格与光线描述（每张关键帧都会逐字前置），如 photorealistic live-action cinematic film still ...",
  "cast":[{"id":"英文小写短id","asset":"素材id（必须来自可用素材）","name":"中文角色名","persona":"人设",
           "look_en":"英文外观（直接复用素材描述，不得改写服装）","look_zh":"中文外观指认短语","voice":"声音特点"}],
- "locations":[{"id":"L1","name":"","plate_prompt":"英文，无主要人物的场景空镜提示词（可含群演/道具/光线），用于统一场景"}],
+ "locations":[{"id":"L1","name":"","plate_prompt":"英文，无主要人物的场景空镜提示词（可含群演/道具/光线），用于统一场景",
+   "blocking":"中文，这个地点的站位图，同场景每一镜照它：从主机位看，门窗和关键道具在画面哪一侧；每个主要角色站或坐在哪一侧、
+               脸朝谁、谁比谁高多少；背景固定 2-3 个群演各在哪、各干什么。如：主机位朝里看，门在画面左后，熔炉在右后；
+               胖叔站左、面朝右，主角站右、面朝左，主角比胖叔矮半头；背景右后两个住户在烤火、一个在铲雪"}],
  "shots":[{"id":"S01","beat":"链条节点","seconds":成片中该镜时长(1.2-5),
    "location":"L1","cast":["出场的cast id（需要保持一致的主要角色）"],
    "shot":"景别+机位（大远景/全景/中景/中近景/近景/特写/大特写；过肩/低机位仰拍/俯拍/平视），如：过肩近景（从胖叔右肩后拍主角）",
@@ -136,6 +139,7 @@ SCRIPT_SPEC = """输出完整分镜脚本 JSON（严格按此结构）：
    "mode":"frames（默认，首帧生成）或 reference（参考图多镜头，仅用于一问一答的对话戏）",
    "music":"suspense|comedy|epic|silence（该镜头的配乐情绪）",
    "sfx":"音效建议",
+   "end_state":"中文，这一镜结束时的状态：人在哪、朝哪、手里拿着什么、衣服和道具什么状态、刚发生了什么（下一镜的首帧要接得上）",
    "acting":"中文，表演节拍：这几秒里说话人和反应者的表情如何变化，分 2-3 拍写，具体到眉、眼、嘴、头、肩、手，
              如：胖叔先斜眼挑眉→说到“真讲究”嘴角一撇、鼻孔哼气、下巴一抬→说完憋笑抖肚子；主角眼角抽动、咬牙假笑"}],
  "cover":{"title":"封面大字（≤10字，强冲突/强悬念）","subtitle":"副标题（可空，≤12字）",
@@ -158,6 +162,12 @@ SCRIPT_SPEC = """输出完整分镜脚本 JSON（严格按此结构）：
   前景是谁的肩背、虚化、占画面一侧约 20%，焦点在对面说话人脸上；守 180° 轴线，左右关系不变）。每镜只写一个运镜，全片至少用
   到 4 种运镜（推/拉/摇/移/跟/升/手持），固定镜头不超过 3 个。施压或炫耀方用低机位仰拍，受辱方用俯拍。开头前 3 秒是
   “环境或动作 → 情绪近景急推”。
+- 空间调度与衔接（手册第四节「空间调度」）：每个地点写 blocking，同场景每一镜的 keyframe_prompt 都照它摆位，反打时
+  左右关系不变；每镜写 end_state，下一镜首帧接着它（手里的道具、衣服状态、已经倒下的人、已经亮起的面板都接上），
+  上一镜已经发生的事不再重演。手里拿什么写进每一镜的画面里，不写进人设。人物出场时已经在画面里，不从画外跳进来；
+  需要出场的人前面先在背景露一下。不拍走路、起身、转身离开的过程，说完就切到下一个地方。每次被刺激（被拒、被嘲、
+  看到面板）后面接一镜被刺激者约 1 秒的反应近景。全景、大远景只用来交代空间，≤2 秒且画面里必须有动作；大特写只给
+  情绪最高点那一句，≤1.5 秒。推搡、抢东西这类肢体冲突，在接触前切一刀，接手部或脸的特写，不拍完整的拉扯过程。
 - 表演（手册「表演」一节）：每镜都写 acting，表情要随台词实时变化、有起有落，不能一个表情从头摆到尾；
   反应者也要有明确的反应（翻白眼、憋笑、倒吸气、瞳孔放大、嘴角抽动）；用短剧演员那种略夸张的喜剧表演，
   说话带手势和头肩动作。不写“表情僵硬/面无表情”以外的抽象词（如“很生气”），要写成具体的五官动作。"""
@@ -245,6 +255,7 @@ def check(p: Project) -> list[str]:
         if len(x.get("dialogue", [])) > 1 and len(set(x.get("cast", []))) < 2:
             problems.append(f"{x['id']}: several lines but only one person in frame")
     problems += camera_problems(shots)
+    problems += staging_problems(s)
     group = [x for x in shots if len(set(x.get("cast", []))) >= 2]
     if shots and len(group) < 0.4 * len(shots):
         problems.append(f"only {len(group)}/{len(shots)} shots have two or more characters in frame; want 40%+")
@@ -294,6 +305,25 @@ def camera_problems(shots: list[dict]) -> list[str]:
     static = [x["id"] for x in shots if not camera_moves(x)]
     if len(static) > 3:
         problems.append(f"{len(static)} shots without a camera move ({', '.join(static)}); at most 3")
+    return problems
+
+
+def staging_problems(s: dict) -> list[str]:
+    """Blocking for every location with group shots, an end state per shot, and length caps on the widest and closest sizes."""
+    problems, shots = [], s.get("shots", [])
+    group_locs = {x.get("location") for x in shots if len(set(x.get("cast", []))) >= 2}
+    for loc in s.get("locations", []):
+        if loc.get("id") in group_locs and not loc.get("blocking"):
+            problems.append(f"location {loc['id']}: group shots but no blocking (who stands where, facing whom)")
+    missing = [x.get("id") for x in shots if not x.get("end_state")]
+    if missing:
+        problems.append(f"{len(missing)} shots without end_state ({', '.join(missing)})")
+    for x in shots:
+        size, sec = shot_size(x), float(x.get("seconds", 0))
+        if size == "大特写" and sec > 1.5:
+            problems.append(f"{x['id']}: 大特写 for {sec}s; keep it to 1.5s")
+        if size in ("大远景", "远景", "全景") and not x.get("dialogue") and sec > 2:
+            problems.append(f"{x['id']}: silent {size} for {sec}s; a space-setting wide shot is 2s at most")
     return problems
 
 
