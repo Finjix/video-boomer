@@ -6,6 +6,7 @@ inventing, the agent does the judging.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from boomer import gemini
@@ -89,8 +90,9 @@ def analyze(p: Project) -> dict:
 def concepts(p: Project, n: int = 3, notes: str = "") -> dict:
     prompt = f"""{_context(p)}
 
-请发散出 {n} 个差异明显的创意方案（不同的高级去处、不同的荒诞低配住所、不同的主要指标与笑点机制、不同的主角人设），
-每个都完整走完方向里的剧情链条。输出 JSON：
+请发散出 {n} 个差异明显的创意方案（不同的猎奇开场、不同的场景与反差、不同的主要指标与笑点机制、不同的主角人设和缺点），
+每个都完整走完方向里的剧情链条（方向给了模板就按模板的节点走；high_place/low_place 填方向里对应的高配和低配一方，
+没有这对反差就填升级前和升级后）。每个节点都要因果相接：危机的起因先拍到，失败来自开场交代的缺点，结尾回收它。输出 JSON：
 {{"concepts":[{{"id":"C1","title":"内部片名","logline":"一句话故事",
  "hook":"前3秒钩子（画面+第一句台词）","indicator":"主打指标（熔炉等级/幸存者人数/身份/生存天数，可组合）及数值对比",
  "high_place":"高级去处","low_place":"荒诞低配住所（越荒诞越好但要一眼看懂）",
@@ -158,6 +160,8 @@ SCRIPT_SPEC = """输出完整分镜脚本 JSON（严格按此结构）：
 - 台词要大白话、直接：像普通人吵架一样说，观众听一遍就懂；查验指标直接说出来（如“一个都没有？要三百人才能进！”），
   不用成语、书面语和绕弯子的俏皮话（如“光杆司令”“敞亮通风”“欺人太甚”）。acting 里引用的台词片段必须与 dialogue 一字不差。
 - gen_seconds：台词合计 ≤16 字用 4，≤24 字用 5（Magi 会把台词铺满生成时长，生成越长说得越慢）。
+- 同一地点连续的镜头会合成一次 Magi 生成（按时间硬切，只有第一镜有首帧），所以每镜的 video_prompt 都要单独写清：
+  本镜景别和机位、谁在画面哪一侧、朝向、手里拿什么，不能写“同上”“接上一镜”。
 - 镜头语言（手册第四节）：至少用 4 种景别，相邻两镜不能同景别、同机位。两人对话至少一组过肩正反打（keyframe_prompt 写清
   前景是谁的肩背、虚化、占画面一侧约 20%，焦点在对面说话人脸上；守 180° 轴线，左右关系不变）。每镜只写一个运镜，全片至少用
   到 4 种运镜（推/拉/摇/移/跟/升/手持），固定镜头不超过 3 个。施压或炫耀方用低机位仰拍，受辱方用俯拍。开头前 3 秒是
@@ -168,6 +172,10 @@ SCRIPT_SPEC = """输出完整分镜脚本 JSON（严格按此结构）：
   需要出场的人前面先在背景露一下。不拍走路、起身、转身离开的过程，说完就切到下一个地方。每次被刺激（被拒、被嘲、
   看到面板）后面接一镜被刺激者约 1 秒的反应近景。全景、大远景只用来交代空间，≤2 秒且画面里必须有动作；大特写只给
   情绪最高点那一句，≤1.5 秒。推搡、抢东西这类肢体冲突，在接触前切一刀，接手部或脸的特写，不拍完整的拉扯过程。
+- 逻辑（手册「逻辑」一节）：每句台词都是对画面里正在发生的事的反应（喊“别掀锅”时画面里有人在掀锅，喊“快进来”时人在门外）；
+  危机的起因先拍到；面板和屏幕状态按动作顺序变（资源放进去，进度才满，才显示升级）；失败来自开场交代的主角缺点，
+  结尾回收同一个缺点或道具；第二次危机在台词里说清为什么刚升的等级不够；数字前后一致；道具先出现再使用；人物不瞬移。
+  在 review_notes 里写一份逻辑链：每镜一句“因为…所以…”。
 - 表演（手册「表演」一节）：每镜都写 acting，表情要随台词实时变化、有起有落，不能一个表情从头摆到尾；
   反应者也要有明确的反应（翻白眼、憋笑、倒吸气、瞳孔放大、嘴角抽动）；用短剧演员那种略夸张的喜剧表演，
   说话带手势和头肩动作。不写“表情僵硬/面无表情”以外的抽象词（如“很生气”），要写成具体的五官动作。"""
@@ -176,8 +184,13 @@ SCRIPT_SPEC = """输出完整分镜脚本 JSON（严格按此结构）：
 ENDING_LINE = "无尽冬日启动"     # every cut ends on the lead shouting this, alone in the last shot
 
 
+def chars(line: str) -> int:
+    """Spoken characters of a line (punctuation and spaces do not count)."""
+    return len(re.sub(r"[\s，。！？、；：,.!?;:~…“”\"'《》（）()【】-]", "", line))
+
+
 def _script_limit(p: Project) -> int:
-    """Script seconds allowed: the cut adds a cover frame and a 1 s end hold, and plays at 1.1x."""
+    """Script seconds allowed: 2 s under the limit, room for the cover frame, the end hold and generation slack."""
     return int(p.brief["max_seconds"] - 2)
 
 
@@ -200,7 +213,7 @@ def revise(p: Project, notes: str) -> dict:
     current.pop("_note", None)
     prompt = (_context(p, with_sample=False) + "\n\n【当前脚本】\n" + json.dumps(current, ensure_ascii=False, indent=1)
               + "\n\n【主审修改意见，逐条落实；未提到的部分保持不变】\n" + notes + "\n\n"
-              + "输出修改后的完整脚本，结构与当前脚本相同。\n" + SCRIPT_SPEC.replace("{max_seconds}", str(p.brief["max_seconds"] - 2)))
+              + "输出修改后的完整脚本，结构与当前脚本相同。\n" + SCRIPT_SPEC.replace("{max_seconds}", str(_script_limit(p))))
     out = gemini.generate(prompt, system=SYSTEM, json_out=True, temperature=0.7)
     p.save_script(out, note="revised")
     return out
@@ -230,10 +243,10 @@ def check(p: Project) -> list[str]:
         for who in shot.get("cast", []):
             if who not in cast:
                 problems.append(f"{sid}: unknown cast {who}")
-        if sum(len(d.get("line", "")) for d in shot.get("dialogue", [])) > 26:
+        if sum(chars(d.get("line", "")) for d in shot.get("dialogue", [])) > 24:
             problems.append(f"{sid}: more than 24 chars of lines in one shot")
         for d in shot.get("dialogue", []):
-            if len(d.get("line", "")) > 16:
+            if chars(d.get("line", "")) > 15:
                 problems.append(f"{sid}: line longer than 15 chars: {d['line']}")
         if not 4 <= int(shot.get("gen_seconds", 5)) <= 12:
             problems.append(f"{sid}: gen_seconds {shot.get('gen_seconds')} outside 4-12")
@@ -249,13 +262,15 @@ def check(p: Project) -> list[str]:
     for x in shots:
         if not x.get("dialogue") and float(x.get("seconds", 0)) > 2.2:
             problems.append(f"{x['id']}: silent shot of {x['seconds']}s; keep it under 2.2s")
-        chars = sum(len(d.get("line", "")) for d in x.get("dialogue", []))
-        if chars and chars / float(x.get("seconds", 1) or 1) < 3.0:
-            problems.append(f"{x['id']}: {chars} chars over {x.get('seconds')}s plans slow speech; shorten the shot")
+        n = sum(chars(d.get("line", "")) for d in x.get("dialogue", []))
+        if n and n / float(x.get("seconds", 1) or 1) < 3.0:
+            problems.append(f"{x['id']}: {n} chars over {x.get('seconds')}s plans slow speech; shorten the shot")
         if len(x.get("dialogue", [])) > 1 and len(set(x.get("cast", []))) < 2:
             problems.append(f"{x['id']}: several lines but only one person in frame")
     problems += camera_problems(shots)
     problems += staging_problems(s)
+    from boomer.drama import render          # render imports this module
+    problems += render.group_problems(s)
     group = [x for x in shots if len(set(x.get("cast", []))) >= 2]
     if shots and len(group) < 0.4 * len(shots):
         problems.append(f"only {len(group)}/{len(shots)} shots have two or more characters in frame; want 40%+")

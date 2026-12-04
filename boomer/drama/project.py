@@ -26,7 +26,7 @@ from pathlib import Path
 from boomer.common import data_dir
 
 ROOT = Path(__file__).resolve().parents[2]
-PROJECTS = data_dir()             # settings.json "data_dir" (D:\test here), never the repository
+PROJECTS = data_dir()             # VIDEO_BOOMER_DATA or settings.json "data_dir", never the repository
 ASSETS = ROOT / "assets"
 ASPECTS = {"16:9": (1920, 1080), "9:16": (1080, 1920)}
 _STATE_LOCK = threading.Lock()

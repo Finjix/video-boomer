@@ -108,9 +108,11 @@ def build_edl(p: Project) -> dict:
     Silent shots keep the script's planned length, starting at the QA's best_in. Dialogue shots are not cut unless they
     have to be: the clip is kept from its first moving frame to its last, and only dead air longer than HEAD_KEEP
     (MOVE_ROOM with a camera move) before the first word or TAIL_KEEP after the last is trimmed. The voice span comes
-    from the audio (media.speech_bounds), not only from the transcript, so a held last word is never clipped. The shot
-    is then sped up until its speech runs at TARGET_CPS, and every shot plays at FINAL_SPEED. review/edl_overrides.json ({"S01": {"in": 0.3, "out": 4.1, "speed": 1.0}, ...}; speed is the shot's own,
-    before FINAL_SPEED) is applied last, so the reviewer's choices survive rebuilding."""
+    from the audio (media.speech_bounds), not only from the transcript, so a held last word is never clipped; when the
+    voice runs into the clip's near-still tail, the out-point follows the voice, not the motion. The shot is then sped
+    up until its speech runs at TARGET_CPS, and every shot plays at FINAL_SPEED. review/edl_overrides.json
+    ({"S01": {"in": 0.3, "out": 4.1, "speed": 1.0}, ...}; speed is the shot's own, before FINAL_SPEED) is applied
+    last, so the reviewer's choices survive rebuilding."""
     s = p.script()
     style = SUB_STYLE[p.brief["aspect"]]
     overrides = read(p.path("review", "edl_overrides.json"), {})
@@ -123,14 +125,17 @@ def build_edl(p: Project) -> dict:
         qa = read(p.path("clips", f"{sid}.qa.json"), {})
         dur = qa.get("clip_seconds") or media.duration(clip)
         move_a, move_b = media.moving_range(clip)
-        first = max(0.25 if shot.get("mode", "frames") == "frames" else 0.1, move_a)
-        end_max = min(dur - 0.08, move_b - 1 / FPS)         # the last ~0.2 s of a Magi clip is near-still (+1 frame margin)
+        src = read(p.path("clips", f"{sid}.src.json"), {})          # set when the clip was cut out of a clip group
+        # a generation opens on its held keyframe; a shot that starts at a cut inside a group clip does not
+        lead_in = 0.0 if src.get("index") else 0.25 if shot.get("mode", "frames") == "frames" else 0.1
+        first = max(lead_in, move_a)
+        hard_end = dur - 0.08                                # the last frames a cut may use
+        still_end = min(hard_end, move_b - 1 / FPS)          # Magi clips may end on ~0.2 s of near-still frames
         target = float(shot.get("seconds", 2.5))
-        lines = [l for l in qa.get("lines", []) if l.get("text")]
+        # qa already snapped Gemini's times to the audio; a hand fix in qa.json (start/end) is used as written
+        lines = [dict(l) for l in qa.get("lines", []) if l.get("text")]
         levels = media.energy(clip) if lines else []
-        lines = media.snap_lines(levels, lines) if lines else []          # re-snap from Gemini's rough times
-        best_in = min(max(first, _num(qa.get("best_in"), first)), end_max - 1.0)
-        best_out = min(end_max, max(best_in + 1.0, _num(qa.get("best_out"), end_max)))
+        best_in = min(max(first, _num(qa.get("best_in"), first)), still_end - 1.0)
         speed = 1.0
         voice = None
         if lines:
@@ -143,12 +148,16 @@ def build_edl(p: Project) -> dict:
             a = first if v0 - first <= head else v0 - head
             if v0 < a + 0.05:      # the voice opens before the usual first frame: start earlier, or its first consonant goes
                 a = max(move_a, 0.0, min(a, v0 - 0.05))
-            b = end_max if end_max - v1 <= TAIL_KEEP else v1 + TAIL_KEEP
-            b = max(b, min(end_max, v1 + POST))
+            b = still_end if still_end - v1 <= TAIL_KEEP else v1 + TAIL_KEEP
+            b = max(b, min(still_end, v1 + POST))
+            # The speech wins over the near-still tail: when the voice runs into it, the picture runs on until the
+            # voice stops (at most to the clip's last usable frame) instead of cutting the word; the L-cut carries
+            # the decay.
+            b = max(b, min(hard_end, v1 + 1 / FPS))
             speed = speech_speed(lines)
         else:
             a = best_in
-            b = min(end_max, a + target)
+            b = min(still_end, a + target)
         base = {"id": sid, "clip": f"clips/{sid}.mp4", "in": a, "out": b, "speed": speed, "audio_end": round(dur - 0.02, 3), "voice": voice,
                 "music": shot.get("music", "suspense"), "qa": {"severity": qa.get("severity"), "issues": qa.get("issues")}}
         override = dict(overrides.get(sid, {}))
@@ -158,7 +167,7 @@ def build_edl(p: Project) -> dict:
         base["speed"] = round(base["speed"] * FINAL_SPEED, 4)
         pieces = [dict(base, id=f"{sid}.{k + 1}", **{"in": x, "out": y}) for k, (x, y) in enumerate(segments)] if segments else [base]
         for row in pieces:
-            row["in"], row["out"] = _q(row["in"]), _q(min(row["out"], end_max))
+            row["in"], row["out"] = _q(row["in"]), _q(min(row["out"], hard_end if lines else still_end))
             subs = []
             for l in lines:
                 text = clean_text(l["text"])
@@ -181,7 +190,9 @@ def build_edl(p: Project) -> dict:
     if creative.ENDING_LINE not in re.sub(r"[\s，。！!、]", "", last):
         print(f"warning: the cut must end on 「{creative.ENDING_LINE}」; the last shot says {last!r}")
     edl = {"shots": rows, "cover_frame": True, "tail": TAIL, "bgm": None}
-    _fit(p, edl, keep={r["id"] for r in rows if r["id"].split(".")[0] in overrides})
+    # a reviewer's speed or out-point is final; a shot whose override only moves the in-point still gets fitted
+    fixed = {sid for sid, o in overrides.items() if {"speed", "out", "segments"} & set(o)}
+    _fit(p, edl, keep={r["id"] for r in rows if r["id"].split(".")[0] in fixed})
     edl["bgm"] = plan_bgm(p, edl)
     write(p.path("edl.json"), edl)
     return edl
@@ -267,16 +278,28 @@ def _ts(t: float, end: bool = False) -> str:
     return f"{cs // 360000}:{cs // 6000 % 60:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
 
 
+MIN_SUB = 0.5          # a shorter subtitle flashes by: it is stretched into the quiet around it, inside its shot
+
+
 def subtitle_events(edl: dict) -> list[tuple[float, float, str]]:
     events = []
     t0 = 1 / FPS if edl.get("cover_frame") else 0.0
+    gap = 1.5 / FPS
     for r in edl["shots"]:
         speed = r.get("speed", 1.0)
+        hi = t0 + span(r) - gap                     # the burned-in subs run ~1 frame late: stay off the cut
+        shot = []
         for sub in r["subs"]:
             a = t0 + max(0.0, (sub["start"] - r["in"]) / speed)
-            b = t0 + min(span(r) - 1.5 / FPS, (sub["end"] - r["in"]) / speed)   # the burned-in subs run ~1 frame late: stay off the cut
+            b = min(hi, t0 + (sub["end"] - r["in"]) / speed)
             if b - a >= 0.2:
-                events.append((a, b, sub["text"]))
+                shot.append([a, b, sub["text"]])
+        for k, e in enumerate(shot):
+            nxt = shot[k + 1][0] - gap if k + 1 < len(shot) else hi
+            e[1] = max(e[1], min(nxt, e[0] + MIN_SUB))
+            prev = shot[k - 1][1] + gap if k else t0
+            e[0] = min(e[0], max(prev, e[1] - MIN_SUB))
+        events += [tuple(e) for e in shot]
         t0 += span(r)
     events.sort()
     for i in range(len(events) - 1):          # no overlaps: each subtitle ends when the next starts
@@ -366,7 +389,11 @@ def render_audio(p: Project, edl: dict) -> Path:
             gain = max(-18.0, min(gain, cap))
             inputs += ["-i", str(clip)]
             idx = len(inputs) // 2 - 1
-            fade = max(0.03, ext - d) if ext > d + 0.02 else 0.03        # the tail fades out under the next shot
+            # the tail fades out under the next shot, but only once the voice has stopped: a last word that runs past
+            # the picture is heard whole (not for a jump-cut piece, whose shot's voice goes on in a later piece)
+            v_end = (r.get("voice") or [0, 0])[1]
+            hold = max(d, min(ext - 0.06, (v_end - r["in"]) / speed + 0.02)) if v_end <= src_end else d
+            fade = max(0.03, ext - hold) if ext > d + 0.02 else 0.03
             chains.append(f"[{idx}:a]atrim=start={r['in']}:end={src_end},asetpts=PTS-STARTPTS{_tempo(speed)},"
                           f"aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={gain:.2f}dB,"
                           f"afade=t=in:d=0.015,afade=t=out:st={max(0, ext - fade):.4f}:d={fade:.4f},"
@@ -556,8 +583,18 @@ def check_speech_cuts(p: Project, edl: dict | None = None) -> list[str]:
         clip = p.path(r["clip"])
         levels = media.energy(clip)
         dur = media.duration(clip)
-        if r["out"] < dur - 0.1 and media.voiced(levels, r["out"] - 0.04, r["out"] + 0.2):
-            problems.append(f"{r['id']}: voice still going at the out-point ({r['out']:.2f}s of {dur:.2f}s) -- the line is cut")
+        if r["out"] < dur - 0.02 and media.voiced(levels, r["out"] - 0.04, min(dur, r["out"] + 0.2)):
+            # how far the voice goes on past the cut, against what the L-cut tail still lets through
+            stops = media.speech_bounds(levels, r["out"] - 0.04, r["out"])[1]
+            heard = min(r.get("audio_end", dur), r["out"] + AUDIO_TAIL * r.get("speed", 1.0))
+            if stops >= dur - 0.06:
+                pass                    # the voice runs to the clip's end: reported below
+            elif stops > heard:
+                problems.append(f"{r['id']}: voice still going at the out-point ({r['out']:.2f}s of {dur:.2f}s, voice to "
+                                f"{stops:.2f}s) -- the line is cut")
+            elif stops > r["out"] + 0.05 and r["out"] < dur - 0.1:
+                problems.append(f"{r['id']}: the picture cuts at {r['out']:.2f}s while the voice runs to {stops:.2f}s -- "
+                                f"move the out-point after the voice (cut only where nobody speaks)")
         # Also near the clip start, where a voice that opens before the default 0.25 s in-point loses its first
         # consonant. There the window is narrow and the transcribed voice must start right there, because Magi clips
         # often open on a short burst of noise that is not the line.
@@ -569,5 +606,5 @@ def check_speech_cuts(p: Project, edl: dict | None = None) -> list[str]:
         voice = r.get("voice") or [0, 0]
         if voice[1] >= dur - 0.06 and media.voiced(levels, dur - 0.15, dur):
             problems.append(f"{r['id']}: voice runs to the end of the clip ({dur:.2f}s) -- check the last word; "
-                            f"regenerate with gen_seconds +1 if it is cut")
+                            f"regenerate with gen_seconds +1 (in a clip group: give the shot a longer `window`) if it is cut")
     return problems

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import struct
 import subprocess
 from pathlib import Path
@@ -233,7 +234,7 @@ def motion(src: Path) -> list[float]:
     out = subprocess.run([FFMPEG, "-hide_banner", "-nostats", "-i", str(src), "-map", "0:v:0", "-vf",
                           "scale=320:-2,signalstats,metadata=print:key=lavfi.signalstats.YDIF:file=-", "-an", "-f", "null", "-"],
                          capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
-    return [float(v) for v in __import__("re").findall(r"YDIF=([0-9.]+)", out)]
+    return [float(v) for v in re.findall(r"YDIF=([0-9.]+)", out)]
 
 
 def moving_range(src: Path, fps: float | None = None) -> tuple[float, float]:
@@ -268,7 +269,7 @@ def corner_motion(src: Path, start: float | None = None, length: float | None = 
                               f"crop=iw/3:ih*0.3:{x}:0,scale=320:-2,signalstats,"
                               "metadata=print:key=lavfi.signalstats.YDIF:file=-", "-an", "-f", "null", "-"],
                              capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
-        values = [float(v) for v in __import__("re").findall(r"YDIF=([0-9.]+)", out)[1:]]
+        values = [float(v) for v in re.findall(r"YDIF=([0-9.]+)", out)[1:]]
         values = [v for v in values if v > 0.05]
         if values:
             best = max(best, sum(values) / len(values))

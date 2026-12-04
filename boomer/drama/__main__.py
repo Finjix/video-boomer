@@ -1,16 +1,19 @@
 """Drama-ad workflow stages (see .claude/skills/drama-ad/SKILL.md for the full procedure).
 
   python -m boomer.drama new NAME --direction D:/方向.txt [--sample-video v.mp4] [--sample-script s.txt]
-                                  --assets D:/角色 [more dirs/files] --aspect 16:9 [--max-seconds 60] [--notes "..."]
+                                  --assets D:/角色 [more dirs/files] --aspect 16:9 [--max-seconds 40] [--notes "..."]
   python -m boomer.drama analyze NAME            Gemini: sample breakdown + asset descriptions
   python -m boomer.drama concepts NAME [--n 3] [--notes-file review/concepts.md]
   python -m boomer.drama script NAME --concept C2 [--notes-file review/pick.md]
   python -m boomer.drama revise NAME --notes-file review/script_v1.md
   python -m boomer.drama check NAME              mechanical checks + script.md table for review
   python -m boomer.drama plates|keyframes|clips|qa NAME [--shots S01 S02] [--force]
+                                 clips: consecutive shots of a location are generated together (clip groups, <=15 s);
+                                 --shots regenerates the groups holding them, --solo those shots alone
+  python -m boomer.drama groups NAME             list the clip groups and their timing
   python -m boomer.drama cover NAME [--force]
   python -m boomer.drama sheet NAME              keyframe grid (review/keyframes.jpg)
-  python -m boomer.drama edl NAME                edit decision list from script + QA (edit edl.json by hand if needed)
+  python -m boomer.drama edl NAME                edit decision list from script + QA (+ review/edl_overrides.json)
   python -m boomer.drama final NAME              render final/<name>_16x9.mp4, then the review below
   python -m boomer.drama review NAME [--no-gemini]  2 fps frame sheets + pacing metrics + Gemini pass (review/final_review.md)
 """
@@ -41,8 +44,8 @@ def main() -> None:
     new.add_argument("--direction", required=True, help="file or text: outline / plan / direction")
     new.add_argument("--sample-video"); new.add_argument("--sample-script")
     new.add_argument("--assets", nargs="*", default=[]); new.add_argument("--aspect", choices=("16:9", "9:16"), default="16:9")
-    new.add_argument("--max-seconds", type=int, default=60); new.add_argument("--notes")
-    for name in ("analyze", "check", "sheet", "edl"):
+    new.add_argument("--max-seconds", type=int, default=40); new.add_argument("--notes")
+    for name in ("analyze", "check", "sheet", "edl", "groups"):
         sub.add_parser(name).add_argument("name")
     fi = sub.add_parser("final"); fi.add_argument("name"); fi.add_argument("--no-review", action="store_true")
     rw = sub.add_parser("review"); rw.add_argument("name"); rw.add_argument("--no-gemini", action="store_true")
@@ -53,6 +56,8 @@ def main() -> None:
     for name in ("plates", "keyframes", "clips", "qa"):
         g = sub.add_parser(name); g.add_argument("name"); g.add_argument("--shots", nargs="*"); g.add_argument("--force", action="store_true")
         g.add_argument("--workers", type=int, default=8)
+        if name == "clips":
+            g.add_argument("--solo", action="store_true", help="generate the --shots one by one, not with their clip group")
     cv = sub.add_parser("cover"); cv.add_argument("name"); cv.add_argument("--force", action="store_true")
     a = ap.parse_args()
     p = Project(a.name)
@@ -85,7 +90,7 @@ def main() -> None:
         print("ok" if not problems else "\n".join(problems))
     elif a.cmd in ("plates", "keyframes", "clips", "qa"):
         fn = getattr(render, a.cmd)
-        results = fn(p, only=a.shots, force=a.force, workers=a.workers)
+        results = fn(p, only=a.shots, force=a.force, workers=a.workers, **({"solo": a.solo} if a.cmd == "clips" else {}))
         failed = {k: str(v) for k, v in results.items() if isinstance(v, Exception)}
         print(json.dumps({"done": sorted(k for k in results if k not in failed), "failed": failed}, ensure_ascii=False, indent=1))
         if a.cmd == "qa":
@@ -94,6 +99,11 @@ def main() -> None:
                 print(f.stem.split(".")[0], q.get("verdict"), q.get("severity"), [l.get("text") for l in q.get("lines", [])], q.get("issues"))
         if failed:
             raise SystemExit(3)
+    elif a.cmd == "groups":
+        for g in render.clip_groups(p.script()):
+            total, spans = render.group_timing(g["shots"])
+            print(f"{g['id']:8} {g['mode']:9} {total:2d}s  " + "  ".join(
+                f"{x['id']} {a:g}-{b:g}" for x, (a, b) in zip(g["shots"], spans)))
     elif a.cmd == "cover":
         print(render.cover(p, force=a.force))
     elif a.cmd == "sheet":

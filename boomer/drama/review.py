@@ -27,7 +27,8 @@ REVIEW_PROMPT = """你是《无尽冬日》买量短剧成片终审。附件是�
    画面卡顿/静帧、跳切导致动作突变、构图与剧情不符；背景和飘雪是否真的在动（对比相邻几格，雪花位置完全不变就是静止贴图）；背景里的群演、路人、窗内人物是否全程定格不动（像照片）；
 2) 节奏与投放逻辑：前 3 秒钩子是否成立；有没有拖沓、没人说话的空镜头；说话是否够快；多人同框是否足够；
    镜头语言是否够丰富（景别变化、过肩正反打、每镜的运镜是否真的做出来了，有没有显得平）；
-   冲突链条（受罪→加码→高级去处→查验→实力太低→荒诞住所→再次受罪→主动升级→口号）是否完整、好懂；
+   剧情链条是否按方向走完、好懂（方向：{direction}）；因果是否成立：每句台词是否对得上画面里的动作，面板/屏幕状态是否
+   按动作顺序变化，数字前后是否一致，人物有没有瞬移；
 3) 声音：台词是否与字幕一致、有无被截断（重点听每个切点前的最后一个字是否说完）、BGM 是否盖住台词、音量是否突变。
 只输出 JSON：{{"issues":[{{"time":"秒或区间","shot":"镜头号","kind":"picture|pace|sound|subtitle|logic","severity":1-3,
 "what":"问题","fix":"建议"}}],"pace_verdict":"一句话评价节奏","hook_ok":true,"overall":"ok|fix"}}"""
@@ -137,7 +138,9 @@ def run(p: Project, video: Path | None = None, ask_gemini: bool = True) -> dict:
                             f"运镜{r['moves']} 同框{r['cast_in_frame']}人 "
                             + ("有台词" if r["talks"] else "无台词") for r in m["rows"])
         audio = media.audio_proxy(video, p.path("review", "final_audio.mp3"))
-        result["gemini"] = gemini.generate([REVIEW_PROMPT.format(summary=summary), *sheets, audio], json_out=True,
+        direction = " ".join(p.brief.get("direction", "").split())[:600]
+        result["gemini"] = gemini.generate([REVIEW_PROMPT.format(summary=summary, direction=direction), *sheets, audio],
+                                           json_out=True,
                                            thinking="high")
     write(p.path("review", "final_review.json"), result)
     write(p.path("review", "final_review.md"), markdown(result))

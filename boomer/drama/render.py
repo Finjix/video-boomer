@@ -7,12 +7,13 @@ from __future__ import annotations
 
 import concurrent.futures as cf
 import json
+import math
 import time
 import traceback
 from pathlib import Path
 
 from boomer import gemini, lumos, net
-from boomer.drama import media
+from boomer.drama import creative, media
 from boomer.drama.project import Project, read, write
 
 IMAGE_MODEL = "gpt-image-2.6-flare"
@@ -186,12 +187,14 @@ EXTRAS_MOVING = ("画面里的群演、路人和窗内的人也全程在动（�
 
 
 def keyframes(p: Project, only: list[str] | None = None, force: bool = False, workers: int = 8) -> dict:
+    """First frames for the shots a clip starts from (needed_keyframes); shots named in `only` are always drawn."""
     s = p.script()
+    needed = needed_keyframes(s)
     jobs = {}
     p.path("keyframes").mkdir(parents=True, exist_ok=True)
     for shot in s["shots"]:
         sid = shot["id"]
-        if only and sid not in only:
+        if (only and sid not in only) or (not only and sid not in needed):
             continue
         dst = p.path("keyframes", f"{sid}.png")
         if dst.exists() and not force:
@@ -244,7 +247,7 @@ def cover(p: Project, force: bool = False) -> Path:
 def gen_seconds(shot: dict) -> int:
     """Magi spreads the lines over the whole generation, so it gets the least time the lines need at a brisk pace
     (4 s is its minimum): <=16 chars 4 s, <=24 chars 5 s, more 6 s."""
-    chars = sum(len(d.get("line", "")) for d in shot.get("dialogue", []))
+    chars = sum(creative.chars(d.get("line", "")) for d in shot.get("dialogue", []))
     need = 4 if chars <= 16 else 5 if chars <= 24 else 6
     if shot.get("gen_seconds"):
         # +2 s at most: +1 for action, +1 more when Magi still cuts the last word at the clip end
@@ -252,24 +255,34 @@ def gen_seconds(shot: dict) -> int:
     return need
 
 
-def video_prompt(p: Project, s: dict, shot: dict) -> str:
-    talk = bool(shot.get("dialogue"))
+def _style_tail(shots: list[dict], multi: bool = False, move: str = "") -> str:
+    """What every clip prompt ends with: realism, acting, living background and extras, speech pace, sound."""
+    talk = any(x.get("dialogue") for x in shots)
+    end = "它所属的镜头" if multi else "镜头"
     pace = ("台词用中文普通话说出，口型同步；像网剧短剧吵架一样语速快、节奏紧：镜头一开始就立刻开口，"
-            "一句接一句不停顿，说完马上接动作反应；" if talk else "")
-    if len({d.get("who") for d in shot.get("dialogue", [])}) > 1:
+            f"一句接一句不停顿，说完马上接动作反应；最后一个字在{end}结束前约半秒就说完，"
+            "剩下的时间用表情或动作收住，不要一直说到最后一帧；" if talk else "")
+    if any(len({d.get("who") for d in x.get("dialogue", [])}) > 1 for x in shots):
         pace += "画面里的人按台词顺序轮流说话，说话的人嘴动，其他人不说话只做反应；"
+    if multi and talk:
+        pace += "每句台词只在它所属的镜头里说，不拖进下一个镜头；"
+    perform = ("表演像短剧喜剧演员：表情随台词实时变化、有起有落，眉毛、眼神、嘴角、头部和肩膀一直有细节动作，"
+               "说话时带手势；不要面无表情地念台词，不要僵住不动，不要一个表情从头摆到尾；不说话的人也要有明显的表情反应；"
+               if any(x.get("cast") for x in shots) else "")
+    snowy = any("雪" in x.get("video_prompt", "") + x.get("keyframe_prompt", "") or "snow" in x.get("keyframe_prompt", "")
+                for x in shots)
+    return ("写实真人电影质感，真人演员表演，表情生动夸张但真实；保持人物外观、服装与场景一致；" + perform + move
+            + (SNOW_MOVING if snowy else "") + EXTRAS_MOVING + pace + "保留环境音（风雪声等）；画面中不要出现字幕或任何新增文字。")
+
+
+def video_prompt(p: Project, s: dict, shot: dict) -> str:
+    """The prompt of a shot generated alone."""
     move = (f"镜头：{shot.get('shot', '')}，运镜只做这一个：{shot['camera']}，从首帧构图开始，不切换景别、不新增人物；"
             if shot.get("camera") else "")
-    people = bool(shot.get("cast"))
     acting = (f"表演节拍：{shot['acting']}\n" if shot.get("acting") else "")
     if shot.get("end_state"):
         acting += f"末态：这一镜结束时{shot['end_state']}；动作做完整，不提前停住。\n"
-    perform = ("表演像短剧喜剧演员：表情随台词实时变化、有起有落，眉毛、眼神、嘴角、头部和肩膀一直有细节动作，"
-               "说话时带手势；不要面无表情地念台词，不要僵住不动，不要一个表情从头摆到尾；不说话的人也要有明显的表情反应；"
-               if people else "")
-    snowy = "雪" in shot.get("video_prompt", "") + shot.get("keyframe_prompt", "") or "snow" in shot.get("keyframe_prompt", "")
-    tail = ("写实真人电影质感，真人演员表演，表情生动夸张但真实；保持人物外观、服装与场景一致；" + perform + move
-            + (SNOW_MOVING if snowy else "") + EXTRAS_MOVING + pace + "保留环境音（风雪声等）；画面中不要出现字幕或任何新增文字。")
+    tail = _style_tail([shot], move=move)
     if shot.get("mode") == "reference":
         cast = _cast_map(p, s)
         legend = "；".join(f"参考图{i + 1}是{cast[w]['look_zh']}（{cast[w]['name']}）" for i, w in enumerate(shot.get("cast", [])))
@@ -277,46 +290,269 @@ def video_prompt(p: Project, s: dict, shot: dict) -> str:
     return f"{shot['video_prompt']}\n{acting}{tail}"
 
 
-def clips(p: Project, only: list[str] | None = None, force: bool = False, workers: int = 8) -> dict:
+# A clip group is several consecutive shots of one location generated as ONE Magi clip with timed hard cuts, then split
+# at the cuts into clips/<shot>.mp4. Shots generated one by one each re-invent the room, so staging, props and faces
+# drift from cut to cut; inside one generation they stay put. Magi takes up to 30 s; past ~15 s it follows the
+# timing and the shot list less reliably.
+GROUP_MAX_SECONDS = 15
+GROUP_MAX_SHOTS = 4
+
+
+def shot_window(shot: dict) -> float:
+    """Seconds a shot gets inside a clip group: its planned length, or enough for its lines at ~4 c/s plus a beat
+    (Magi stretches lines over whatever it is given), 1.5-6 s; `window` in the script overrides."""
+    if shot.get("window"):
+        return float(shot["window"])
+    n = sum(creative.chars(d.get("line", "")) for d in shot.get("dialogue", []))
+    planned = float(shot.get("seconds", 2.5))
+    return round(min(6.0, max(1.5, planned, n / 4.0 + 0.7 if n else 0)), 2)
+
+
+def clip_groups(s: dict) -> list[dict]:
+    """[{"id", "shots": [shot dicts], "mode"}] in script order. The script may list them itself
+    ("clip_groups": [["S01", "S02"], {"shots": ["S03", "S04"], "mode": "reference"}, ...]; unlisted shots go alone);
+    otherwise consecutive shots in the same location join up to GROUP_MAX_SHOTS / GROUP_MAX_SECONDS. A shot with
+    "solo": true, or the old per-shot "mode": "reference", is generated alone."""
+    shots = s.get("shots", [])
+    by_id = {x["id"]: x for x in shots}
+    groups = []
+    if s.get("clip_groups"):
+        listed = {}
+        for g in s["clip_groups"]:
+            ids = list(g) if isinstance(g, list) else list(g.get("shots", []))
+            mode = "frames" if isinstance(g, list) else g.get("mode", "frames")
+            for sid in ids:
+                listed[sid] = (tuple(ids), mode)
+        seen = set()
+        for x in shots:
+            ids, mode = listed.get(x["id"], ((x["id"],), x.get("mode", "frames")))
+            if ids in seen:
+                continue
+            seen.add(ids)
+            groups.append({"shots": [by_id[i] for i in ids], "mode": mode})
+    else:
+        for x in shots:
+            alone = bool(x.get("solo")) or x.get("mode") == "reference"
+            g = groups[-1] if groups else None
+            if (g and not alone and not g["alone"] and x.get("location") == g["shots"][0].get("location")
+                    and len(g["shots"]) < GROUP_MAX_SHOTS
+                    and sum(map(shot_window, g["shots"])) + shot_window(x) <= GROUP_MAX_SECONDS):
+                g["shots"].append(x)
+            else:
+                groups.append({"shots": [x], "mode": x.get("mode", "frames"), "alone": alone})
+    for g in groups:
+        g.pop("alone", None)
+        ids = [x["id"] for x in g["shots"]]
+        g["id"] = ids[0] if len(ids) == 1 else f"{ids[0]}-{ids[-1]}"
+    return groups
+
+
+def group_timing(shots: list[dict]) -> tuple[int, list[tuple[float, float]]]:
+    """The generation length (whole seconds, 4-30) and each shot's (start, end) inside it."""
+    windows = [shot_window(x) for x in shots]
+    total = max(4, min(30, math.ceil(sum(windows) - 1e-6)))
+    scale = total / sum(windows)
+    spans, t = [], 0.0
+    for w in windows:
+        spans.append((round(t, 2), round(t + w * scale, 2)))
+        t += w * scale
+    return total, spans
+
+
+def group_prompt(p: Project, s: dict, g: dict) -> str:
+    """One prompt for several shots: the shared space first, then each shot with its time, size, move, action and lines."""
+    shots = g["shots"]
+    total, spans = group_timing(shots)
+    loc = next((l for l in s.get("locations", []) if l.get("id") == shots[0].get("location")), {})
+    head = [f"这是一段 {total} 秒的连续短剧片段，共 {len(shots)} 个镜头，严格按下面的时间硬切换镜头（直接硬切，"
+            "不要转场、不要淡入淡出、不要多切或少切）。所有镜头是同一场景、同一时刻、同一批人：人物的左右站位、朝向、"
+            "相对高矮、服装、发型、手里的道具和光线在镜头之间完全一致；换镜头只换机位和景别，人不瞬移，不新增人物；"
+            "每个镜头的背景都是同一个地点（近景、仰拍时背后也是这里的建筑和街景），不要变成天空、云层或空旷雪原。"]
+    if g["mode"] == "reference":
+        cast = _cast_map(p, s)
+        who = list(dict.fromkeys(w for x in shots for w in x.get("cast", [])))
+        legend = [f"参考图{i + 1}是{cast[w]['look_zh']}（{cast[w]['name']}）的定妆照" for i, w in enumerate(who)]
+        frames = [k for k, x in enumerate(shots, 1) if p.path("keyframes", f"{x['id']}.png").exists()]
+        legend += [f"参考图{len(who) + j + 1}是镜头{k}的构图" for j, k in enumerate(frames)]
+        head.append("；".join(legend) + "。")
+    else:
+        head.append("视频的第一帧就是镜头1的第一帧。")
+    if loc.get("blocking"):
+        head.append(f"固定站位：{loc['blocking']}")
+    body = []
+    for k, (x, (a, b)) in enumerate(zip(shots, spans), 1):
+        part = f"镜头{k}（{a:g}–{b:g}秒）：{x.get('shot', '')}"
+        if x.get("camera"):
+            part += f"，运镜：{x['camera']}"
+        part += f"。{x.get('video_prompt', '')}"
+        if x.get("acting"):
+            part += f" 表演：{x['acting']}"
+        if x.get("end_state"):
+            part += f" 这一镜结束时：{x['end_state']}"
+        body.append(part)
+    return "\n".join(head + body + [_style_tail(shots, multi=True)])
+
+
+def group_problems(s: dict) -> list[str]:
+    """Clip groups that cannot work: unknown or out-of-order shots, two locations, too long for one generation."""
+    problems, order = [], [x["id"] for x in s.get("shots", [])]
+    for g in s.get("clip_groups") or []:
+        ids = list(g) if isinstance(g, list) else list(g.get("shots", []))
+        if any(i not in order for i in ids):
+            problems.append(f"clip group {ids}: unknown shot")
+            continue
+        k = [order.index(i) for i in ids]
+        if k != list(range(k[0], k[0] + len(k))):
+            problems.append(f"clip group {ids}: shots must be consecutive and in script order")
+    for g in clip_groups(s) if not problems else []:
+        total = sum(map(shot_window, g["shots"]))
+        if len({x.get("location") for x in g["shots"]}) > 1:
+            problems.append(f"clip group {g['id']}: more than one location")
+        if total > GROUP_MAX_SECONDS:
+            problems.append(f"clip group {g['id']}: {total:.1f}s of shots; keep a generation to {GROUP_MAX_SECONDS}s")
+    return problems
+
+
+def needed_keyframes(s: dict) -> set:
+    """Shots whose keyframe a clip uses: the first shot of a frames group, every shot of a reference group."""
+    out = set()
+    for g in clip_groups(s):
+        out |= {x["id"] for x in (g["shots"] if g["mode"] == "reference" else g["shots"][:1])}
+    return out
+
+
+def split_group(p: Project, g: dict, src: Path) -> dict:
+    """Cut a group clip into clips/<shot>.mp4 at its hard cuts (frame-difference spikes) near the planned times.
+    Each shot gets clips/<shot>.src.json; a planned cut with no spike nearby is used as planned and reported."""
+    shots = g["shots"]
+    total, spans = group_timing(shots)
+    rate = next(x for x in media.probe(src)["streams"] if x["codec_type"] == "video")["r_frame_rate"]
+    num, den = (float(v) for v in rate.split("/"))
+    fps = num / den
+    diffs = media.motion(src)
+    n_frames = len(diffs)
+    body = sorted(diffs[1:]) or [0.0]
+    threshold = max(CUT_DIFF, 5 * body[len(body) // 2])
+    peaks = [i for i in range(1, n_frames) if diffs[i] >= threshold and diffs[i] >= max(diffs[max(1, i - 3):i + 4])]
+    cuts, report = [0], []
+    for k, (a, _) in enumerate(spans[1:], 1):
+        want = round(a * fps)
+        near = [i for i in peaks if abs(i - want) <= 1.5 * fps and i > cuts[-1] + 0.5 * fps]
+        if near:
+            i = min(near, key=lambda i: abs(i - want))
+            report.append({"cut": k, "planned": a, "found": round(i / fps, 3), "diff": round(diffs[i], 1)})
+        else:
+            i = max(cuts[-1] + 1, min(n_frames - 1, want))
+            report.append({"cut": k, "planned": a, "found": None})
+            _log(f"{g['id']}: no hard cut near {a:.2f}s (before {shots[k]['id']}); split at the planned time -- check it")
+        cuts.append(i)
+    cuts.append(n_frames)
+    extra = [round(i / fps, 2) for i in peaks if all(abs(i - c) > 2 for c in cuts[1:-1])]
+    if extra:
+        _log(f"{g['id']}: extra cuts inside the clip at {extra}s -- check the shot sheets")
+    for k, x in enumerate(shots):
+        dst = p.path("clips", f"{x['id']}.mp4")
+        a, b = cuts[k], cuts[k + 1]
+        media.run([media.FFMPEG, "-v", "error", "-y", "-i", src,
+                   "-vf", f"trim=start_frame={a}:end_frame={b},setpts=PTS-STARTPTS",
+                   "-af", f"atrim=start={a / fps:.4f}:end={b / fps:.4f},asetpts=PTS-STARTPTS",
+                   "-r", f"{fps:g}", "-c:v", "libx264", "-crf", "12", "-preset", "medium", "-pix_fmt", "yuv420p",
+                   "-c:a", "aac", "-b:a", "192k", dst])
+        write(p.path("clips", f"{x['id']}.src.json"), {"group": g["id"], "index": k, "of": len(shots),
+                                                        "start": round(a / fps, 3), "end": round(b / fps, 3)})
+        p.path("clips", f"{x['id']}.qa.json").unlink(missing_ok=True)          # the old QA is for the old clip
+    info = {"id": g["id"], "shots": [x["id"] for x in shots], "mode": g["mode"], "seconds": total, "planned": spans,
+            "cuts": report, "extra_cuts": extra}
+    write(p.path("clips", "groups", f"{g['id']}.json"), info)
+    return info
+
+
+CUT_DIFF = 12.0        # media.motion (luma difference at 320 px) of a hard cut; motion inside a shot stays far lower
+
+
+def clips(p: Project, only: list[str] | None = None, force: bool = False, workers: int = 8, solo: bool = False) -> dict:
+    """Generate the clips by clip group (see clip_groups). `only` picks the groups that hold those shots, and a group is
+    always generated whole; `solo` generates the picked shots one by one from their own keyframes instead."""
     s = p.script()
     aspect = p.brief["aspect"]
-    p.path("clips").mkdir(parents=True, exist_ok=True)
+    p.path("clips", "groups").mkdir(parents=True, exist_ok=True)
+    groups = ([{"id": x["id"], "shots": [x], "mode": x.get("mode", "frames")} for x in s["shots"] if x["id"] in only]
+              if solo and only else clip_groups(s))
     jobs = {}
-    for shot in s["shots"]:
-        sid = shot["id"]
-        if only and sid not in only:
+    for g in groups:
+        ids = [x["id"] for x in g["shots"]]
+        if only and not set(ids) & set(only):
             continue
-        dst = p.path("clips", f"{sid}.mp4")
-        if dst.exists() and not force:
+        if not force and all(p.path("clips", f"{i}.mp4").exists() for i in ids):
             continue
-        if force:
-            p.remember(f"clip:{sid}", None)
-        prompt = video_prompt(p, s, shot)
-        write(p.path("clips", f"{sid}.prompt.txt"), prompt)
-        seconds = gen_seconds(shot)
-        if shot.get("mode") == "reference":
-            cast = _cast_map(p, s)
-            refs = [cast[w]["path"] for w in shot.get("cast", [])]
-            kf = p.path("keyframes", f"{sid}.png")
-            if kf.exists():
-                refs.append(kf)
-
-            def submit(refs=refs, prompt=prompt, seconds=seconds):
-                return lumos.submit_image_to_video(prompt, [_upload(r, "image-to-video") for r in refs],
-                                                   duration=seconds, aspect_ratio=aspect)
-        else:
-            kf = p.path("keyframes", f"{sid}.png")
-            if not kf.exists():
-                raise FileNotFoundError(f"{sid}: keyframe missing, run keyframes first")
-
-            def submit(kf=kf, prompt=prompt, seconds=seconds):
-                return lumos.submit_frames_to_video(_upload(kf, "image-to-video"), None, prompt, duration=seconds,
-                                                    aspect_ratio=aspect)
-        fp = _fingerprint(prompt, seconds, shot.get("mode"), p.path("keyframes", f"{sid}.png").stat().st_mtime
-                          if p.path("keyframes", f"{sid}.png").exists() else "")
-        jobs[sid] = (lambda submit=submit, dst=dst, sid=sid, fp=fp: _wait_download(p, f"clip:{sid}", submit, dst, ".mp4",
-                                                                                   3600, fingerprint=fp))
+        jobs[g["id"]] = _solo_job(p, s, g["shots"][0], aspect, force) if len(ids) == 1 else _group_job(p, s, g, aspect, force)
     return _parallel(jobs, workers)
+
+
+def _solo_job(p: Project, s: dict, shot: dict, aspect: str, force: bool):
+    sid = shot["id"]
+    dst = p.path("clips", f"{sid}.mp4")
+    if force:
+        p.remember(f"clip:{sid}", None)
+    prompt = video_prompt(p, s, shot)
+    write(p.path("clips", f"{sid}.prompt.txt"), prompt)
+    seconds = gen_seconds(shot)
+    kf = p.path("keyframes", f"{sid}.png")
+    if shot.get("mode") == "reference":
+        cast = _cast_map(p, s)
+        refs = [cast[w]["path"] for w in shot.get("cast", [])] + ([kf] if kf.exists() else [])
+
+        def submit():
+            return lumos.submit_image_to_video(prompt, [_upload(r, "image-to-video") for r in refs],
+                                               duration=seconds, aspect_ratio=aspect)
+    else:
+        if not kf.exists():
+            raise FileNotFoundError(f"{sid}: keyframe missing, run keyframes --shots {sid} first")
+
+        def submit():
+            return lumos.submit_frames_to_video(_upload(kf, "image-to-video"), None, prompt, duration=seconds,
+                                                aspect_ratio=aspect)
+    fp = _fingerprint(prompt, seconds, shot.get("mode"), kf.stat().st_mtime if kf.exists() else "")
+
+    def job():
+        out = _wait_download(p, f"clip:{sid}", submit, dst, ".mp4", 3600, fingerprint=fp)
+        p.path("clips", f"{sid}.src.json").unlink(missing_ok=True)
+        return out
+    return job
+
+
+def _group_job(p: Project, s: dict, g: dict, aspect: str, force: bool):
+    key = f"clip:{g['id']}"
+    if force:
+        p.remember(key, None)
+    prompt = group_prompt(p, s, g)
+    write(p.path("clips", "groups", f"{g['id']}.prompt.txt"), prompt)
+    seconds, _ = group_timing(g["shots"])
+    first = p.path("keyframes", f"{g['shots'][0]['id']}.png")
+    if g["mode"] == "reference":
+        cast = _cast_map(p, s)
+        who = list(dict.fromkeys(w for x in g["shots"] for w in x.get("cast", [])))
+        frames = [kf for kf in (p.path("keyframes", f"{x['id']}.png") for x in g["shots"]) if kf.exists()]
+        refs = ([cast[w]["path"] for w in who] + frames)[:lumos.MAGI_LIMITS["images"]]
+
+        def submit():
+            return lumos.submit_image_to_video(prompt, [_upload(r, "image-to-video") for r in refs],
+                                               duration=seconds, aspect_ratio=aspect)
+    else:
+        if not first.exists():
+            raise FileNotFoundError(f"{g['shots'][0]['id']}: keyframe missing, run keyframes first")
+        refs = [first]
+
+        def submit():
+            return lumos.submit_frames_to_video(_upload(first, "image-to-video"), None, prompt, duration=seconds,
+                                                aspect_ratio=aspect)
+    fp = _fingerprint(prompt, seconds, g["mode"], *[Path(r).stat().st_mtime for r in refs])
+    dst = p.path("clips", "groups", f"{g['id']}.mp4")
+
+    def job():
+        _wait_download(p, key, submit, dst, ".mp4", 3600, fingerprint=fp)
+        return split_group(p, g, dst)
+    return job
 
 
 # ---------------------------------------------------------------- QA
