@@ -165,6 +165,11 @@ def keyframe_prompt(p: Project, s: dict, shot: dict) -> tuple[str, list[Path]]:
     if i and shots[i - 1].get("end_state") and shots[i - 1].get("location") == shot.get("location"):
         staging.append(f"Continuity: the previous shot ended like this, so props in hand, clothes and anything that "
                        f"already happened carry over: {shots[i - 1]['end_state']}")
+    behind = shot.get("background") or loc.get("background_motion")
+    if behind:
+        staging.append(f"Background of this shot (draw these elements caught mid-motion: smoke mid-drift, a flag "
+                       f"mid-flap, flames licking up, extras mid-step or mid-swing, so the video can carry the motion "
+                       f"on; the background is a real place, never plain sky or an empty snowfield): {behind}")
     prompt = "\n".join([s.get("style", ""), "Reference images:", *legend, *staging,
                         f"Shot ({shot.get('shot', '')}): {shot['keyframe_prompt']}",
                         "This is the first frame of a live-action film shot, photorealistic, natural skin texture, "
@@ -183,6 +188,11 @@ SNOW_STILL = ("Falling snow, if any, appears only as a few small sharp separate 
 SNOW_MOVING = ("背景要像真实外景一样是活的：远处的风雪雾气被风吹着缓缓翻滚流动，地面积雪被风吹起贴地飘移，天上的云在移动，"
                "空中有适量细雪随风斜着飘落（自然、不要铺满画面），人物的头发、毛领和衣角被风吹动；"
                "背景绝不能像一张静止的照片或贴图；")
+# The first frame is a still image, so Magi tends to keep everything it was not told to move frozen in place.
+# Naming each background element and how it moves (script: location background_motion, shot background) is what
+# brings the background to life; these lines make the named motion start on frame one and keep going.
+BG_MOVING = ("背景里写到的会动的东西（烟、火、旗、布帘、蒸汽、灯、群演、飘雪）从第一帧就开始动，整段一直在动，"
+             "不要等人物说完才动，也不要动一下就停；运镜要带出前景、人物和背景之间的视差；")
 EXTRAS_MOVING = ("画面里的群演、路人和窗内的人也全程在动（吃饭、说笑、举杯、转头、走动），不能像照片一样定格不动；")
 
 
@@ -272,7 +282,7 @@ def _style_tail(shots: list[dict], multi: bool = False, move: str = "") -> str:
     snowy = any("雪" in x.get("video_prompt", "") + x.get("keyframe_prompt", "") or "snow" in x.get("keyframe_prompt", "")
                 for x in shots)
     return ("写实真人电影质感，真人演员表演，表情生动夸张但真实；保持人物外观、服装与场景一致；" + perform + move
-            + (SNOW_MOVING if snowy else "") + EXTRAS_MOVING + pace + "保留环境音（风雪声等）；画面中不要出现字幕或任何新增文字。")
+            + BG_MOVING + (SNOW_MOVING if snowy else "") + EXTRAS_MOVING + pace + "保留环境音（风雪声等）；画面中不要出现字幕或任何新增文字。")
 
 
 def video_prompt(p: Project, s: dict, shot: dict) -> str:
@@ -282,6 +292,9 @@ def video_prompt(p: Project, s: dict, shot: dict) -> str:
     acting = (f"表演节拍：{shot['acting']}\n" if shot.get("acting") else "")
     if shot.get("end_state"):
         acting += f"末态：这一镜结束时{shot['end_state']}；动作做完整，不提前停住。\n"
+    loc = next((l for l in s.get("locations", []) if l.get("id") == shot.get("location")), {})
+    if shot.get("background") or loc.get("background_motion"):
+        acting += f"背景（全程在动）：{shot.get('background') or loc['background_motion']}\n"
     tail = _style_tail([shot], move=move)
     if shot.get("mode") == "reference":
         cast = _cast_map(p, s)
@@ -379,12 +392,17 @@ def group_prompt(p: Project, s: dict, g: dict) -> str:
         head.append("视频的第一帧就是镜头1的第一帧。")
     if loc.get("blocking"):
         head.append(f"固定站位：{loc['blocking']}")
+    if loc.get("background_motion"):
+        head.append("这个地点背景里一直在动的东西（每个镜头里看得见的那部分从第一帧起就在动，镜头之间不停）："
+                    + loc["background_motion"])
     body = []
     for k, (x, (a, b)) in enumerate(zip(shots, spans), 1):
         part = f"镜头{k}（{a:g}–{b:g}秒）：{x.get('shot', '')}"
         if x.get("camera"):
             part += f"，运镜：{x['camera']}"
         part += f"。{x.get('video_prompt', '')}"
+        if x.get("background"):
+            part += f" 背景（在动）：{x['background']}"
         if x.get("acting"):
             part += f" 表演：{x['acting']}"
         if x.get("end_state"):

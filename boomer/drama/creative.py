@@ -129,7 +129,10 @@ SCRIPT_SPEC = """输出完整分镜脚本 JSON（严格按此结构）：
  "locations":[{"id":"L1","name":"","plate_prompt":"英文，无主要人物的场景空镜提示词（可含群演/道具/光线），用于统一场景",
    "blocking":"中文，这个地点的站位图，同场景每一镜照它：从主机位看，门窗和关键道具在画面哪一侧；每个主要角色站或坐在哪一侧、
                脸朝谁、谁比谁高多少；背景固定 2-3 个群演各在哪、各干什么。如：主机位朝里看，门在画面左后，熔炉在右后；
-               胖叔站左、面朝右，主角站右、面朝左，主角比胖叔矮半头；背景右后两个住户在烤火、一个在铲雪"}],
+               胖叔站左、面朝右，主角站右、面朝左，主角比胖叔矮半头；背景右后两个住户在烤火、一个在铲雪",
+   "background_motion":"中文，这个地点背景里一直在动的东西，至少 3 样，写清在画面哪一侧、怎么动、往哪个方向，
+               如：右后烟囱的白烟被风吹向画左；左后营地旗子一直在抖；两个住户抬着木箱从左往右走；炉口火苗跳动、火星往上飘；
+               空中细雪斜着往画右飘（参考图是静止的，Magi 只会让写到的东西动起来）"}],
  "shots":[{"id":"S01","beat":"链条节点","seconds":成片中该镜时长(1.2-5),
    "location":"L1","cast":["出场的cast id（需要保持一致的主要角色）"],
    "shot":"景别+机位（大远景/全景/中景/中近景/近景/特写/大特写；过肩/低机位仰拍/俯拍/平视），如：过肩近景（从胖叔右肩后拍主角）",
@@ -141,6 +144,9 @@ SCRIPT_SPEC = """输出完整分镜脚本 JSON（严格按此结构）：
    "mode":"frames（默认，首帧生成）或 reference（参考图多镜头，仅用于一问一答的对话戏）",
    "music":"suspense|comedy|epic|silence（该镜头的配乐情绪）",
    "sfx":"音效建议",
+   "background":"中文，这一镜机位看过去背后是什么（按机位方向，从 blocking 和 background_motion 里挑这一镜看得见的），
+                 其中哪 2 样在动、怎么动、往哪个方向；近景、特写、仰拍也写清背后是哪里的什么，不能只写天空，
+                 如：主角背后是左后的木屋和烟囱，烟囱白烟往画左飘，屋前住户在劈柴，斧头一起一落",
    "end_state":"中文，这一镜结束时的状态：人在哪、朝哪、手里拿着什么、衣服和道具什么状态、刚发生了什么（下一镜的首帧要接得上）",
    "acting":"中文，表演节拍：这几秒里说话人和反应者的表情如何变化，分 2-3 拍写，具体到眉、眼、嘴、头、肩、手，
              如：胖叔先斜眼挑眉→说到“真讲究”嘴角一撇、鼻孔哼气、下巴一抬→说完憋笑抖肚子；主角眼角抽动、咬牙假笑"}],
@@ -172,6 +178,9 @@ SCRIPT_SPEC = """输出完整分镜脚本 JSON（严格按此结构）：
   需要出场的人前面先在背景露一下。不拍走路、起身、转身离开的过程，说完就切到下一个地方。每次被刺激（被拒、被嘲、
   看到面板）后面接一镜被刺激者约 1 秒的反应近景。全景、大远景只用来交代空间，≤2 秒且画面里必须有动作；大特写只给
   情绪最高点那一句，≤1.5 秒。推搡、抢东西这类肢体冲突，在接触前切一刀，接手部或脸的特写，不拍完整的拉扯过程。
+- 背景动态（手册第六节「动态环境」）：Magi 按静止的首帧生成，背景只会动提示词里写到的东西，没写就像一张照片。
+  每个地点写 background_motion（至少 3 样一直在动的东西：烟、火、旗、布帘、群演、飘雪、蒸汽、晃动的灯），每镜写 background
+  （这一镜背后看得见什么、哪 2 样在动、怎么动），反打时背景换成对面那一侧的东西。机位不动的镜头前景或背景至少有一样在大幅度动。
 - 逻辑（手册「逻辑」一节）：每句台词都是对画面里正在发生的事的反应（喊“别掀锅”时画面里有人在掀锅，喊“快进来”时人在门外）；
   危机的起因先拍到；面板和屏幕状态按动作顺序变（资源放进去，进度才满，才显示升级）；失败来自开场交代的主角缺点，
   结尾回收同一个缺点或道具；第二次危机在台词里说清为什么刚升的等级不够；数字前后一致；道具先出现再使用；人物不瞬移。
@@ -333,12 +342,27 @@ def staging_problems(s: dict) -> list[str]:
     missing = [x.get("id") for x in shots if not x.get("end_state")]
     if missing:
         problems.append(f"{len(missing)} shots without end_state ({', '.join(missing)})")
+    problems += background_problems(s)
     for x in shots:
         size, sec = shot_size(x), float(x.get("seconds", 0))
         if size == "大特写" and sec > 1.5:
             problems.append(f"{x['id']}: 大特写 for {sec}s; keep it to 1.5s")
         if size in ("大远景", "远景", "全景") and not x.get("dialogue") and sec > 2:
             problems.append(f"{x['id']}: silent {size} for {sec}s; a space-setting wide shot is 2s at most")
+    return problems
+
+
+def background_problems(s: dict) -> list[str]:
+    """Every location says what keeps moving behind the action, every shot what moves behind it: Magi animates a
+    still first frame and leaves unnamed background elements frozen."""
+    problems, shots = [], s.get("shots", [])
+    used = {x.get("location") for x in shots}
+    for loc in s.get("locations", []):
+        if loc.get("id") in used and not loc.get("background_motion"):
+            problems.append(f"location {loc['id']}: no background_motion (what keeps moving behind the action)")
+    missing = [x.get("id") for x in shots if not x.get("background")]
+    if missing:
+        problems.append(f"{len(missing)} shots without background ({', '.join(missing)})")
     return problems
 
 
