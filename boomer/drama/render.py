@@ -237,7 +237,8 @@ def gen_seconds(shot: dict) -> int:
     chars = sum(len(d.get("line", "")) for d in shot.get("dialogue", []))
     need = 4 if chars <= 16 else 5 if chars <= 24 else 6
     if shot.get("gen_seconds"):
-        return max(4, min(need + 1 if chars else 12, int(shot["gen_seconds"])))   # +1 s at most for action
+        # +2 s at most: +1 for action, +1 more when Magi still cuts the last word at the clip end
+        return max(4, min(need + 2 if chars else 12, int(shot["gen_seconds"])))
     return need
 
 

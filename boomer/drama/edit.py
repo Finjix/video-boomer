@@ -306,7 +306,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     events = subtitle_events(edl)
     lines = [f"Dialogue: 0,{_ts(a)},{_ts(b, end=True)},Sub,,0,0,0,,{text}" for a, b, text in events]
     srt = []
-    f = lambda t: f"{int(t // 3600):02d}:{int(t // 60 % 60):02d}:{int(t % 60):02d},{int(round(t * 1000)) % 1000:03d}"
+    def f(t: float) -> str:                   # round to whole ms first, so 17.9996 s reads 00:00:18,000 (not 17,000)
+        ms = int(round(t * 1000))
+        return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d},{ms % 1000:03d}"
     for n, (a, b, text) in enumerate(events, 1):
         srt.append(f"{n}\n{f(a)} --> {f(b)}\n{text}\n")
     ass = write(p.path("final", "subs.ass"), header + "\n".join(lines) + "\n")
@@ -320,7 +322,24 @@ def _loudness(path: Path, extra: list | None = None) -> dict:
     args = [media.FFMPEG, "-hide_banner", "-nostats", *(extra or []), "-i", str(path), "-af",
             f"loudnorm=I={TARGET_LUFS}:TP={TARGET_TP}:LRA=11:print_format=json", "-f", "null", "-"]
     out = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace").stderr
-    return json.loads(out[out.rindex("{"):out.rindex("}") + 1])
+    a, b = out.rfind("{"), out.rfind("}")
+    if a < 0 or b < a:
+        raise ValueError(f"loudnorm printed no measurement for {path} {extra or ''}")
+    return json.loads(out[a:b + 1])
+
+
+MIN_MEASURE = 3.0      # loudnorm prints no JSON for very short input (a sub-1 s jump-cut piece): measure >= 3 s around it
+
+
+def _measure_window(clip: Path, a: float, b: float) -> list[str]:
+    """-ss/-t for measuring the [a, b] part of a clip, widened to MIN_MEASURE seconds inside the clip."""
+    length = b - a
+    if length >= MIN_MEASURE:
+        return ["-ss", str(a), "-t", str(length)]
+    dur = media.duration(clip)
+    length = min(MIN_MEASURE, dur)
+    start = max(0.0, min(a - (length - (b - a)) / 2, dur - length))
+    return ["-ss", f"{start:.3f}", "-t", f"{length:.3f}"]
 
 
 def _tempo(speed: float) -> str:
@@ -341,7 +360,7 @@ def render_audio(p: Project, edl: dict) -> Path:
         src_end = min(r.get("audio_end", r["out"] + tail * speed), r["out"] + tail * speed)
         ext = round((src_end - r["in"]) / speed, 4)               # timeline length including the L-cut tail
         if media.has_audio(clip):
-            m = _loudness(clip, ["-ss", str(r["in"]), "-t", str(r["out"] - r["in"])])
+            m = _loudness(clip, _measure_window(clip, r["in"], r["out"]))
             target, cap = (DIALOGUE_LUFS, 12.0) if r["subs"] else (AMBIENT_LUFS, 3.0)
             gain = target - float(m["input_i"]) if m["input_i"] not in ("-inf", "inf") else 0.0
             gain = max(-18.0, min(gain, cap))
