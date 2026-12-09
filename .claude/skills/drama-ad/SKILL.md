@@ -21,8 +21,8 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
 
 ## 准备（一次性）
 
-- Lumos 登录：`.venv\Scripts\python -m boomer login`（飞书扫码）。
-- Gemini key：`.venv\Scripts\python -m boomer gemini-key <key>`（DPAPI 加密存储；不带参数可查看是否已存）。也可以用环境变量 `GEMINI_NEON_KEY` 覆盖。
+- Lumos 登录：`python -m boomer login`（飞书扫码）。
+- Gemini key：`python -m boomer gemini-key <key>`（DPAPI 加密存储；不带参数可查看是否已存）。也可以用环境变量 `GEMINI_NEON_KEY` 覆盖。
 - 产出目录：所有项目、成片和临时文件都放在数据目录（`%APPDATA%\video-boomer\settings.json` 的 `data_dir`，本机为 `D:\ai 成片`；环境变量 `VIDEO_BOOMER_DATA` 可覆盖），不放进仓库。自己的临时脚本和抽帧也放在 `<data_dir>\scratch` 之类的子目录。
 - 资源都在仓库里：
   - 字体 `assets/fonts/source-han-sans-sc/SourceHanSansSC-Heavy.otf`（OFL 协议）
@@ -32,7 +32,7 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
 
 ## 步骤
 
-所有命令都写作 `python -m boomer.drama <cmd> NAME`，从仓库根目录用 `.venv\Scripts\python` 运行。产出都在 `<data_dir>/NAME/` 下（下文简写为 `NAME/`）。
+所有命令都写作 `python -m boomer.drama <cmd> NAME`，从仓库根目录用系统 Python 运行（不用虚拟环境；依赖用 `python -m pip install -r requirements.txt` 装在系统级，ffmpeg / ffprobe 用系统 PATH 中的）。产出都在 `<data_dir>/NAME/` 下（下文简写为 `NAME/`）。
 
 1. **立项**：`new NAME --direction 方向.txt --aspect 16:9 [--sample-video 示例.mp4] [--sample-script 脚本.txt] --assets D:/角色 [--notes "额外要求"]`
 2. **分析**：`analyze NAME`。Gemini 看示例视频，得到 `analysis/sample.json`（结构、手法和 `do_not_copy` 禁抄清单）；看每张素材图，得到 `analysis/assets.json`（外观、声线、适合的角色）。
