@@ -12,7 +12,9 @@ import time
 import traceback
 from pathlib import Path
 
-from boomer import gemini, lumos, net
+from lumos_api import lumos, net
+
+from boomer import gemini
 from boomer.drama import creative, media
 from boomer.drama.project import Project, read, write
 

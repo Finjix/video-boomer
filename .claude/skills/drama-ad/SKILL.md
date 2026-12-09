@@ -21,8 +21,8 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
 
 ## 准备（一次性）
 
-- Lumos 登录：`python -m boomer login`（飞书扫码）。
-- Gemini key：`python -m boomer gemini-key <key>`（DPAPI 加密存储；不带参数可查看是否已存）。也可以用环境变量 `GEMINI_NEON_KEY` 覆盖。
+- Lumos 登录：`python -m boomer login`（飞书扫码）。登录和接口调用来自共用的 `lumos-api` 包（`%APPDATA%\lumos-api\`），与 video-reskin 等工作流共用一份登录和 access token，同时运行不会互相挤掉；任一工作流登录过即可。
+- Gemini key：`python -m boomer gemini-key <key>`（DPAPI 加密存在共用的 lumos-api 凭证里；不带参数可查看是否已存）。也可以用环境变量 `GEMINI_NEON_KEY` 覆盖。
 - 产出目录：所有项目、成片和临时文件都放在数据目录（`%APPDATA%\video-boomer\settings.json` 的 `data_dir`，本机为 `D:\ai 成片`；环境变量 `VIDEO_BOOMER_DATA` 可覆盖），不放进仓库。自己的临时脚本和抽帧也放在 `<data_dir>\scratch` 之类的子目录。
 - 资源都在仓库里：
   - 字体 `assets/fonts/source-han-sans-sc/SourceHanSansSC-Heavy.otf`（OFL 协议）

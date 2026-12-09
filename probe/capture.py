@@ -11,7 +11,7 @@ import sys
 import time
 
 sys.path.insert(0, __file__.rsplit("probe", 1)[0])
-from boomer import credentials, lumos
+from lumos_api import credentials, lumos
 from playwright.sync_api import sync_playwright
 
 page_path, out = sys.argv[1], sys.argv[2]

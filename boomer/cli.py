@@ -18,7 +18,8 @@ import sys
 import time
 from pathlib import Path
 
-from boomer import credentials, lumos, net
+from lumos_api import credentials, lumos, net
+
 from boomer.common import data_dir
 
 
@@ -82,7 +83,7 @@ def main() -> None:
     args = parser.parse_args()
     try:
         if args.command == "login":
-            from boomer import login as qr
+            from lumos_api import login as qr
             user = qr.run(timeout=args.timeout, open_image=not args.no_open)
             print(f"lumos: logged in as {user['name']} ({user['user_id']})")
             code = 0

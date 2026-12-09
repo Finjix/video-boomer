@@ -15,7 +15,7 @@ python -m pip install -r requirements.txt
 
 ```
 python -m boomer login          # 弹出飞书二维码，扫码登录
-python -m boomer auth           # 查看登录状态
+python -m boomer auth           # 查看登录状态（登录由 lumos-api 包管理，与 video-reskin 共用一份）
 python -m boomer v2v "提示词" --video src.mp4 --duration 5 --aspect 9:16
 python -m boomer i2v "提示词" --image a.png b.png [--audio voice.mp3]
 python -m boomer frames first.png last.png --prompt "提示词"

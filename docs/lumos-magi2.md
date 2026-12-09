@@ -4,7 +4,7 @@
 
 ## 认证
 
-- 飞书扫码登录后得到长期 Cookie `lumos_refresh_token`（`boomer/login.py`，DPAPI 加密存于 `%APPDATA%\video-boomer\credentials.json`）。
+- 飞书扫码登录后得到长期 Cookie `lumos_refresh_token`（共用包 [lumos-api](https://github.com/Finjix/lumos-api) 的 `lumos_api/login.py`，DPAPI 加密存于 `%APPDATA%\lumos-api\credentials.json`；换到的 access token 也存在那里供所有进程共用）。
 - `POST https://lumos.diandian.info/marauders-map/lumos-auth/refresh`（带 Cookie）→ `data.lumos_access_token`，约 30 分钟有效。
 - 业务请求：`Authorization: LumosBearer <access_token>`，基址 `https://lumos.diandian.info/legil/server`，回复 `{"code":0,"data":...}`。
 

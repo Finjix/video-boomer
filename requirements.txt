@@ -1,2 +1,3 @@
+lumos-api[login] @ git+https://github.com/Finjix/lumos-api.git
 playwright
 pillow

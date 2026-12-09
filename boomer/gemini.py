@@ -15,7 +15,7 @@ import re
 import time
 from pathlib import Path
 
-from boomer import credentials, net
+from lumos_api import credentials, net
 
 BASE = os.environ.get("GEMINI_NEON_BASE", "https://lumos.diandian.info/winky/gemini/v1/models")
 MODEL = os.environ.get("GEMINI_NEON_MODEL", "gemini-4-neon")
