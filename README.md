@@ -46,7 +46,7 @@ python -m boomer.drama final demo demo_v       # 渲染，并自动做成片审�
 - 完整步骤和各环节的审阅要点见 [.claude/skills/drama-ad/SKILL.md](.claude/skills/drama-ad/SKILL.md)。
 - 创作规范见 [docs/drama-playbook.md](docs/drama-playbook.md)。
 - 工作目录：没有固定位置，每次由用户指定。项目、临时文件和成片都在 `<工作目录>/<name>/` 下，不放进仓库。每条命令加 `--data <工作目录>`，或者把项目写成完整路径（`D:\工作目录\demo`，工作目录取它的上一级），也可以设环境变量 `VIDEO_BOOMER_DATA`；都没给时命令报错退出。`final` 还会把成片复制一份放在工作目录根下，方便查看。
-- 仓库是公开的：团队内部资料（飞书内部文档、组长反馈）提炼的经验只放在本机的 `%APPDATA%\video-boomer\playbook-private.md`，Gemini 会自动读到，不要写进仓库。
+- 仓库是公开的：团队内部资料（飞书内部文档、组长反馈）提炼的经验只放在本机的 `%USERPROFILE%\.video-boomer\playbook-private.md`，Gemini 会自动读到，不要写进仓库。
 
 资源：
 - 字体：思源黑体 SC Heavy（SIL OFL）。

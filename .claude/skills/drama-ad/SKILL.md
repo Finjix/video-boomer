@@ -80,7 +80,7 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
      - 不要给镜头写 `mode: reference`（`check` 会提示）：参考图模式会把这一镜拿出片段组单独生成，服装会漂，只在首帧模式反复失败时由主审决定。
    - 大改：把意见写进 `review/script_vN.md`，再跑 `revise NAME --notes-file ...`。
    - 小改：直接编辑 `script.json`（`Project.save_script` 会保留旧版本），然后跑 `check`。
-   - 镜头设计按 `docs/drama-playbook.md` 第四节「镜头语言」和第五节「表演」；团队内部范例和组长反馈在本机的 `%APPDATA%\video-boomer\playbook-private.md`（不入库，仓库是公开的；Gemini 会自动读到）。内部资料只能放在这个文件，不能写进仓库。
+   - 镜头设计按 `docs/drama-playbook.md` 第四节「镜头语言」和第五节「表演」；团队内部范例和组长反馈在本机的 `%USERPROFILE%\.video-boomer\playbook-private.md`（不入库，仓库是公开的；Gemini 会自动读到）。内部资料只能放在这个文件，不能写进仓库。
 5. **空镜 + 关键帧 + 封面**：`images NAME`（多个项目可以一起写）。一条命令画完缺的场景空镜、片段要用的首帧和封面：某地点的首帧在它的空镜画好后立刻开画（空镜是首帧的参考图），封面同时画；最后把空镜、首帧和封面拼成 `review/keyframes.jpg`（`sheet NAME` 可以单独重拼）。首帧只画片段要用的（每个片段组的第一镜，以及单独生成的镜头）；组里后面几镜由 Magi 在同一次生成里接着拍，要单独看某镜的构图就 `keyframes NAME --shots S05`。单独的 `plates`、`keyframes`、`cover` 命令仍可用来重做某一项（`keyframes` 遇到缺的空镜也会先画）。
 6. **审阅关键帧**（看 `review/keyframes.jpg`，细节看原图）：
    - 空镜里的文字是否正确；角色是否一致、构图是否符合镜头意图、屏幕文字是否正确、有无多余文字；同框镜头里每个角色都要在、站位朝向对、没有多出一个人；天空和背景里不能画满雪线和雪雾（提示词已自动要求只画少量清晰雪花），否则视频里背景会静止。背景里 `background` 写到的东西要画出来，而且画成正在动的瞬间（烟在飘、旗在扬、群演迈着步）。

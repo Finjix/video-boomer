@@ -70,7 +70,7 @@
 
 ## 三、团队内部范例
 
-团队内部资料提炼的范例和组长反馈不入库（仓库是公开的），只放在本机的 `%APPDATA%\video-boomer\playbook-private.md`。`creative.py` 存在这个文件时会自动把它接在手册后面。
+团队内部资料提炼的范例和组长反馈不入库（仓库是公开的），只放在本机的 `%USERPROFILE%\.video-boomer\playbook-private.md`。`creative.py` 存在这个文件时会自动把它接在手册后面。
 
 ## 四、镜头语言（学自参考短剧，2026-12）
 
