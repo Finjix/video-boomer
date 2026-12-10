@@ -1,14 +1,16 @@
 """Drama-ad workflow stages (see .claude/skills/drama-ad/SKILL.md for the full procedure).
 
   python -m boomer.drama new NAME --direction D:/方向.txt [--sample-video v.mp4] [--sample-script s.txt]
-                                  --assets D:/角色 [more dirs/files] --aspect 16:9 [--max-seconds 40] [--notes "..."]
+                                  --assets D:/角色 [more dirs/files] --aspect 16:9 [--max-seconds 50] [--notes "..."]
+  python -m boomer.drama variant SRC NAME --aspect 9:16   same film in the other aspect: copies brief, analysis,
+                                 script and bgm/ from SRC; plates, keyframes, clips and cover are made anew
   python -m boomer.drama analyze NAME            Gemini: sample breakdown + asset descriptions
   python -m boomer.drama concepts NAME [--n 3] [--notes-file review/concepts.md]
   python -m boomer.drama script NAME --concept C2 [--notes-file review/pick.md]
   python -m boomer.drama revise NAME --notes-file review/script_v1.md
   python -m boomer.drama check NAME              mechanical checks + script.md table for review
   python -m boomer.drama plates|keyframes|clips|qa NAME [--shots S01 S02] [--force]
-                                 clips: consecutive shots of a location are generated together (clip groups, <=15 s);
+                                 clips: consecutive shots of a location are generated together (clip groups, <=30 s, <=8 shots);
                                  --shots regenerates the groups holding them, --solo those shots alone
   python -m boomer.drama groups NAME             list the clip groups and their timing
   python -m boomer.drama cover NAME [--force]
@@ -21,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -44,7 +47,9 @@ def main() -> None:
     new.add_argument("--direction", required=True, help="file or text: outline / plan / direction")
     new.add_argument("--sample-video"); new.add_argument("--sample-script")
     new.add_argument("--assets", nargs="*", default=[]); new.add_argument("--aspect", choices=("16:9", "9:16"), default="16:9")
-    new.add_argument("--max-seconds", type=int, default=40); new.add_argument("--notes")
+    new.add_argument("--max-seconds", type=int, default=50); new.add_argument("--notes")
+    va = sub.add_parser("variant"); va.add_argument("source"); va.add_argument("name")
+    va.add_argument("--aspect", choices=("16:9", "9:16"), required=True)
     for name in ("analyze", "check", "sheet", "edl", "groups"):
         sub.add_parser(name).add_argument("name")
     fi = sub.add_parser("final"); fi.add_argument("name"); fi.add_argument("--no-review", action="store_true")
@@ -69,6 +74,23 @@ def main() -> None:
                  "assets": collect_assets(a.assets)}
         write(p.path("brief.json"), brief)
         print(f"project {p.dir} with {len(brief['assets'])} assets")
+    elif a.cmd == "variant":
+        src = Project(a.source)
+        if p.dir.exists():
+            raise SystemExit(f"{p.dir} already exists")
+        brief = dict(src.brief, aspect=a.aspect, variant_of=src.name)
+        if brief["aspect"] == src.brief["aspect"]:
+            raise SystemExit(f"{src.name} is already {a.aspect}")
+        write(p.path("brief.json"), brief)
+        for part in ("analysis", "bgm"):
+            if src.path(part).is_dir():
+                shutil.copytree(src.path(part), p.path(part))
+        for part in ("concepts.json", "concepts.md", "script.json", "script.md"):
+            if src.path(part).exists():
+                shutil.copy2(src.path(part), p.path(part))
+        if src.path("script.json").exists():
+            shutil.copy2(src.path("script.json"), p.path("source_script.json"))
+        print(f"project {p.dir}: {a.aspect} variant of {src.name}; reframe the script, then plates onwards")
     elif a.cmd == "analyze":
         r = creative.analyze(p)
         print(json.dumps({k: (len(v.get("assets", [])) if k == "assets" else list(v)) for k, v in r.items()}, ensure_ascii=False))

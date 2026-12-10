@@ -308,9 +308,9 @@ def video_prompt(p: Project, s: dict, shot: dict) -> str:
 # A clip group is several consecutive shots of one location generated as ONE Magi clip with timed hard cuts, then split
 # at the cuts into clips/<shot>.mp4. Shots generated one by one each re-invent the room, so staging, props and faces
 # drift from cut to cut; inside one generation they stay put. Magi takes up to 30 s; past ~15 s it follows the
-# timing and the shot list less reliably.
-GROUP_MAX_SECONDS = 15
-GROUP_MAX_SHOTS = 4
+# timing and the shot list less reliably, so check the cuts of long groups on their sheets.
+GROUP_MAX_SECONDS = 30
+GROUP_MAX_SHOTS = 8
 
 
 def shot_window(shot: dict) -> float:

@@ -18,7 +18,7 @@ PLAYBOOK = ROOT / "docs" / "drama-playbook.md"
 PRIVATE_PLAYBOOK = home() / "playbook-private.md"     # team-internal learnings, kept out of the (public) repository
 
 SYSTEM = """你是点点互动《无尽冬日》（Whiteout Survival）发行部的资深买量创意总监兼短剧编剧，专做"AI 真人剧情"买量视频：
-写实真人电影质感、冰雪末日背景、喜剧夸张、强反差、强钩子，每条 ≤40 秒。你的创意要大胆、新鲜、好笑、有记忆点，
+写实真人电影质感、冰雪末日背景、喜剧夸张、强反差、强钩子，每条 ≤50 秒。你的创意要大胆、新鲜、好笑、有记忆点，
 同时能被 AI 生图/生视频稳定拍出来。严格遵守下面的《创作手册》。示例视频只作结构与节奏参考，绝不照抄其桥段、场景和台词。
 所有输出为严格 JSON（不要 markdown 代码块）。
 
@@ -292,7 +292,24 @@ def check(p: Project) -> list[str]:
         for d in shot.get("dialogue", []):
             if any(w in d.get("line", "") for w in banned):
                 problems.append(f"{shot['id']}: absolute wording in line {d['line']}")
+    problems += variant_problems(p)
     return problems
+
+
+def variant_problems(p: Project) -> list[str]:
+    """An aspect variant (`variant` command) keeps the source film's story: same shots, places, cast, lines and
+    timing. Only the framing fields (keyframe_prompt, video_prompt, blocking, camera...) may change."""
+    source = p.path("source_script.json")
+    if not p.brief.get("variant_of") or not source.exists():
+        return []
+    def story(x: dict) -> tuple:
+        return (x.get("id"), x.get("location"), tuple(x.get("cast", [])), float(x.get("seconds", 0)),
+                tuple((d.get("who"), d.get("line")) for d in x.get("dialogue", [])))
+    old, new = [story(x) for x in read(source)["shots"]], [story(x) for x in p.script()["shots"]]
+    if [x[0] for x in old] != [x[0] for x in new]:
+        return [f"variant of {p.brief['variant_of']}: shots differ from the source ({[x[0] for x in old]})"]
+    return [f"{a[0]}: variant changed the story (location/cast/seconds/lines); source has {a[1:]}"
+            for a, b in zip(old, new) if a != b]
 
 
 SIZES = ("大远景", "中全景", "中近景", "大特写", "远景", "全景", "中景", "近景", "特写")

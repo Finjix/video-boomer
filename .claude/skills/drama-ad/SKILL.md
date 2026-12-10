@@ -1,6 +1,6 @@
 ---
 name: drama-ad
-description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival) from an outline, plan or direction — Gemini-neon invents and writes, the main agent reviews, GPT-Image-2.6 draws keyframes and the cover, Magi-2 shoots the clips, ffmpeg cuts the final 1080p 25fps video with subtitles, warning overlay and BGM. Use when the user gives a direction/框架/方案 for a 买量剧情视频 (optionally with a sample video, sample script and asset images) and an aspect (16:9 or 9:16).
+description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival) from an outline, plan or direction — Gemini-neon invents and writes, the main agent reviews, GPT-Image-2.6 draws keyframes and the cover, Magi-2 shoots the clips, ffmpeg cuts the final 1080p 25fps video with subtitles, warning overlay and BGM. Use when the user gives a direction/框架/方案 for a 买量剧情视频 (optionally with a sample video, sample script and asset images) and an aspect (16:9 or 9:16), or asks to turn an existing film into the other aspect (转横版/转竖版, 出横竖版).
 ---
 
 # AI 剧情买量视频工作流
@@ -15,7 +15,7 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
 
 - 方向：文本或文件。
 - 画幅：16:9 或 9:16。
-- 时长上限：默认 40 秒（`new --max-seconds`）。剧情多长就多长，不凑时长。
+- 时长上限：默认 50 秒（`new --max-seconds`）。剧情多长就多长，不凑时长。
 - 可选：示例视频、示例脚本、素材图（文件夹或文件，多为角色三视图定妆照）。
 - 示例和素材都只作参考：示例不能照抄，素材按需挑选，不必全用。
 
@@ -69,9 +69,9 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
    - 低机位仰拍的全身或膝上镜头，不要把裆部放在画面正中（有低俗风险），改成腰上中景起推。
    - **换参考图 / 换角**（用户中途换了素材图，或文件改名）：先停掉正在跑的生成；把旧的 `keyframes/`、`clips/`、`cover.png` 移进 `NAME/v1_oldcast/`（没有人物的空镜可以留着）；改 `brief.json` 的 assets 并重跑 `analyze`；更新 `script.json` 的 cast，再把所有 `keyframe_prompt`、`video_prompt`、`acting` 和台词里描写旧外貌的字句换掉（用 `revise` 加审阅意见，再逐镜核对），然后从关键帧开始重做。
 7. **视频片段**：`clips NAME`。Magi-2 首帧模式，台词写在提示词里，会生成同期声；并发提交。生成 id 存在 `state.json`，中断后重跑会续接，不会重复计费。
-   - **片段组（默认）**：同一地点连续的镜头合成一次生成，每组最多 4 镜、≤15 秒（`groups NAME` 列出分组和每镜时间）。一个个镜头单独生成时，每次都重新发明一遍场景，镜头之间人物站位、道具、服装会明显跳；放在一次生成里就稳定得多。提示词先写共同的空间和站位，再按“镜头1（0–2.5秒）…镜头2（2.5–5秒）…”写每镜的景别、运镜、动作、台词和末态，要求按时间硬切。生成后按帧差找到硬切，切成 `clips/Sxx.mp4`（同时写 `clips/Sxx.src.json`），组片段原件和切点报告在 `clips/groups/`。没在计划时间附近找到硬切、或多出硬切时会打印警告，要看 sheet 核实。9 秒 3 镜实测约 2.5 分钟，切点和计划时间差 0.02 秒，台词都落在各自镜头里。
+   - **片段组（默认）**：同一地点连续的镜头合成一次生成，每组最多 8 镜、≤30 秒（`groups NAME` 列出分组和每镜时间）。一个个镜头单独生成时，每次都重新发明一遍场景，镜头之间人物站位、道具、服装会明显跳；放在一次生成里就稳定得多。提示词先写共同的空间和站位，再按“镜头1（0–2.5秒）…镜头2（2.5–5秒）…”写每镜的景别、运镜、动作、台词和末态，要求按时间硬切。生成后按帧差找到硬切，切成 `clips/Sxx.mp4`（同时写 `clips/Sxx.src.json`），组片段原件和切点报告在 `clips/groups/`。没在计划时间附近找到硬切、或多出硬切时会打印警告，要看 sheet 核实。9 秒 3 镜实测约 2.5 分钟，切点和计划时间差 0.02 秒，台词都落在各自镜头里。
    - 每镜在组里的时长：脚本的 `seconds`，或按台词 4 字/秒 +0.7 秒，取大者，1.5–6 秒；某镜台词说不完就在脚本里给它写 `window`（秒）再重拍这一组。
-   - 想自己分组就在 `script.json` 写 `"clip_groups": [["S01", "S02", "S03"], {"shots": ["S05", "S06"], "mode": "reference"}]`（没列到的镜头单独生成），某镜写 `"solo": true` 则总是单独生成。`check` 会检查分组：镜头要连续、同一地点、≤15 秒。
+   - 想自己分组就在 `script.json` 写 `"clip_groups": [["S01", "S02", "S03"], {"shots": ["S05", "S06"], "mode": "reference"}]`（没列到的镜头单独生成），某镜写 `"solo": true` 则总是单独生成。`check` 会检查分组：镜头要连续、同一地点、≤8 镜、≤30 秒。
    - 首帧模式（默认）：组的第一镜用关键帧当首帧，后面几镜接着拍，服装、道具最稳。参考图模式（`mode: reference`）把定妆照和组里每镜的关键帧都当参考，背景和构图更贴关键帧，但服装会漂（实测胖叔的衣服换了），开头还会多出闪切，只在首帧模式背景跑偏时试。
    - 重拍：`clips NAME --shots S02 --force` 重拍 S02 所在的整组（组内镜头互相接得上，所以不单换一镜），之后对组里每镜跑 `qa --force`（切分时旧的 qa.json 会被删掉，直接 `qa NAME` 也会补上）。实在只想换一镜，用 `clips NAME --shots S02 --force --solo`，它按这镜自己的关键帧单独生成（没有关键帧先画）。
 8. **质检**：`qa NAME`。Gemini 转写每段台词并给出时间，用音频能量校准到实际发声位置；同时检查崩坏和口型，结果写入 `clips/Sxx.qa.json`，并生成 `clips/Sxx.sheet.jpg`。
@@ -117,9 +117,19 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
     - 抽帧密度：全片每秒 2 帧；要细看的地方（切点、卡点特效、花字动画、结尾）最多每秒 6 帧，不要按 25 帧/秒逐帧看。静帧/卡顿交给帧差检查（`cuts: clean`），不靠肉眼逐帧找。
     - 不达标（超时、无台词镜头 >2、同框 <40%、偏慢镜头多、切点不干净、任何画面问题）就回到对应步骤修，再 `final` 重出，直到审核通过。审核记录写进 `review/final_check.md`。
 
+## 横竖版转换
+
+“转横版/转竖版”不是对成片裁切或加模糊边，而是按原片的内容和脚本，用另一画幅重新跑一遍：
+
+- **不变**：剧情、镜头顺序、地点、人物、台词、每镜时长、BGM（同一批曲目，同一个 `bgm/library.json`）。
+- **只改构图**：`keyframe_prompt`、`video_prompt`、站位、景别和运镜，按新画幅重新安排（竖版规则见“经验”里的竖版 9:16 一条）；空镜、关键帧、封面、片段都用新画幅重新生成。
+- **原片是我们的项目**：`variant SRC NAME --aspect 9:16`（或 `16:9`）。它会复制 brief（改画幅，记下 `variant_of`）、`analysis/`、`concepts.*`、`script.json`、`bgm/`，并把原脚本存成 `source_script.json`。不复制空镜、关键帧、片段、剪辑表和 `state.json`。然后直接改脚本里的构图字段（不走 `concepts`/`script`，不用 `revise` 让 Gemini 重写），再从第 5 步 `plates` 往下走。`check` 会对照 `source_script.json`：镜头、地点、人物、时长或台词变了就报错。
+- **原片不是我们的项目**（只有一个成片）：用它立项，按原片逐镜还原出脚本（这时它不是“只作参考、不能照抄”的示例，而是要照着还原）。BGM 用原片的曲目，没有曲目文件就向用户要。
+- **一批片同时要横竖版**：先把每条的脚本定稿，再横版和竖版两个项目并发跑，不用等一个出完再做另一个。命名如 `NAME` / `NAME_v`，交付文件按用户习惯加 `_横版` / `_竖版`。
+
 ## 经验（实测）
 
-- Magi-2 首帧模式下构图最稳、人物还原最好。一次生成可以按时间切出多个镜头（“镜头1（0–3秒）…”），首帧模式和参考图模式都行；参考图模式服装颜色会轻微漂移。最长 30 秒，但超过约 15 秒就不太按时间和镜头表走。
+- Magi-2 首帧模式下构图最稳、人物还原最好。一次生成可以按时间切出多个镜头（“镜头1（0–3秒）…”），首帧模式和参考图模式都行；参考图模式服装颜色会轻微漂移。最长 30 秒（现在分组上限就是 30 秒、8 镜），但超过约 15 秒就不太按时间和镜头表走，长组要逐个核对切点。
 - Magi 会把台词铺满生成时长：单独生成时一镜台词 ≤16 字生成 4 秒（最短 4 秒），≤24 字生成 5 秒，有大动作的再加 1 秒；片段组里每镜只给它需要的时间，不受 4 秒下限限制。即使提示词写了“语速快”，实际也只有 3–4 字/秒，两人对话之间还会空 0.5–1.3 秒，所以剪辑按“首字到末字”整段提速（最多 1.4 倍，再乘 1.1），听感约 5.5–6 字/秒。
 - Magi 经常一直说到最后一帧，尾字被截断：视频提示词已自动要求最后一个字在结束前约半秒说完。单人短句的 4 秒镜头仍常截断，可直接给 5 秒；5 秒片段的音轨在 5.0 秒截止，单人长喊或两人合计约 20 字的镜头给 6 秒。核对尾字时切出该镜最后约 1.6 秒音频单独听，只切本镜，不要带上下一镜的首字。
 - GPT-Image-2.6 能准确渲染中文屏幕文字和灯牌（2K，quality high，约 20–30 秒一张）。参考图超过 3MB 会自动转成 JPEG，否则服务端拉取会超时。
