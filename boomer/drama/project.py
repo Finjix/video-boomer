@@ -3,11 +3,13 @@ r"""A drama-ad project folder: the brief, the creative files, generated media an
 <work folder>/<name>/   (the work folder is named for each job: --data DIR / VIDEO_BOOMER_DATA, or a project
                          given as a full path; see boomer.common.data_dir)
   brief.json                 inputs: direction text, aspect, length limit, sample video/script, asset images
-  analysis/sample.json       Gemini breakdown of the sample video (reference only, never copied)
-  analysis/assets.json       Gemini description of every asset image (who/what it is, how it can be used)
-  concepts.json / .md        divergent concepts from Gemini
-  review/*.md                the main agent's review notes (fed back to Gemini)
-  script.json                current shot script (older versions: script.v<N>.json)
+  analysis/sample_sheets/    the sample video at 2 fps on labelled sheets, sample_transcript.json its dialogue (Gemini ASR)
+  analysis/sample.json       the main agent's breakdown of the sample video (reference only, never copied)
+  analysis/assets.json       the main agent's description of every asset image (who/what it is, how it can be used)
+  concepts.md                divergent concepts (the main agent)
+  review/*.md                the main agent's review notes and logic chain
+  script.json                current shot script, written by the main agent (docs/drama-script-spec.md); every
+                             checked version is kept as script.v<N>.json
   plates/<location>.png      location plates (Codex image_gen), reused as references for keyframes
   keyframes/<shot>.png       first frames (Codex image_gen, character sheets + plate as references)
   clips/<shot>.mp4           Magi-2 clips (+ <shot>.qa.json speech timing and checks, <shot>.src.json when cut out
@@ -124,15 +126,19 @@ class Project:
     def script(self) -> dict:
         return read(self.path("script.json"))
 
-    def save_script(self, script: dict, note: str = "") -> Path:
-        """Keep every version: the current one is script.json, earlier ones script.v<N>.json."""
+    def snapshot_script(self) -> Path | None:
+        """Keep the current script.json as the next script.v<N>.json unless the newest version already holds it
+        (the main agent edits script.json in place; `check` calls this, so every checked version can be looked up)."""
         current = self.path("script.json")
-        if current.exists():
-            n = 1 + max([int(p.stem.split(".v")[1]) for p in self.dir.glob("script.v*.json")] or [0])
-            os.replace(current, self.path(f"script.v{n}.json"))
-        if note:
-            script = {**script, "_note": note}
-        return write(current, script)
+        if not current.exists():
+            return None
+        versions = sorted(self.dir.glob("script.v*.json"), key=lambda p: int(p.stem.split(".v")[1]))
+        if versions and versions[-1].read_bytes() == current.read_bytes():
+            return versions[-1]
+        n = 1 + (int(versions[-1].stem.split(".v")[1]) if versions else 0)
+        target = self.path(f"script.v{n}.json")
+        target.write_bytes(current.read_bytes())
+        return target
 
     def state(self) -> dict:
         return read(self.path("state.json"), {})

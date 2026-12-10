@@ -1,4 +1,4 @@
-"""ffmpeg helpers: probing, proxies for Gemini, contact sheets and speech-energy spans."""
+"""ffmpeg helpers: probing, audio proxies for Gemini transcription, contact sheets and speech-energy spans."""
 from __future__ import annotations
 
 import json
@@ -36,13 +36,6 @@ def duration(path: Path) -> float:
 
 def has_audio(path: Path) -> bool:
     return any(s.get("codec_type") == "audio" for s in probe(path)["streams"])
-
-
-def proxy(src: Path, dst: Path, height: int = 360, fps: int = 12) -> Path:
-    """Small H.264 copy for Gemini (a few MB)."""
-    run([FFMPEG, "-v", "error", "-y", "-i", src, "-vf", f"scale=-2:{height},fps={fps}", "-c:v", "libx264", "-crf", "32",
-         "-preset", "veryfast", "-c:a", "aac", "-b:a", "64k", "-ac", "1", dst])
-    return dst
 
 
 def audio_proxy(src: Path, dst: Path, start: float | None = None, length: float | None = None) -> Path:
@@ -105,7 +98,7 @@ def energy(src: Path, frame: float = 0.02) -> list[float]:
 
 def snap_speech(levels: list[float], start: float, end: float, frame: float = 0.02, limit: float = 0.6,
                 lo_bound: float = 0.0, hi_bound: float = 1e9) -> tuple[float, float]:
-    """Fine-tune a rough speech span (e.g. from Gemini) to the loud run of audio around it.
+    """Fine-tune a rough speech span (e.g. from a transcript) to the loud run of audio around it.
 
     Runs of frames above max(noise floor + 9 dB, local peak - 24 dB), with gaps up to 0.15 s bridged, that overlap the
     rough span are taken as the speech. Each edge moves at most `limit` seconds and never past the neighbouring lines

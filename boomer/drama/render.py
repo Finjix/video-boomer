@@ -1,4 +1,5 @@
-"""Generation stages: location plates and keyframes (Codex image_gen), the cover, Magi-2 clips, and clip QA (Gemini).
+"""Generation stages: location plates and keyframes (Codex image_gen), the cover, Magi-2 clips, and clip QA (a contact
+sheet for the main agent to look at, and a Gemini transcript of the clip's audio).
 
 Every Magi submission's generation id is written to state.json before waiting, so a rerun resumes the wait instead
 of paying for a new generation (also a rerun of a `--force` command: force only replaces a generation that already
@@ -618,7 +619,7 @@ def clips(p: Project, only: list[str] | None = None, force: bool = False, worker
     """Generate the clips by clip group (see clip_groups). `only` picks the groups that hold those shots, and a group is
     always generated whole; `solo` generates the picked shots one by one instead (see _solo_job for its first frame).
     A missing first keyframe (and its plate) is drawn inside the clip's own job, so one gap never stops the others.
-    With `check` every new clip gets its QA (Gemini) as soon as it is cut, while the other groups are still being
+    With `check` every new clip gets its QA (sheet + transcript) as soon as it is cut, while the other groups are still being
     generated; existing clips without a qa.json get theirs too. Results: {group id: ..., "qa:Sxx": ...}."""
     s = p.script()
     aspect = p.brief["aspect"]
@@ -745,28 +746,28 @@ def _group_job(p: Project, s: dict, g: dict, aspect: str, force: bool, then=None
 
 # ---------------------------------------------------------------- QA
 
-QA_PROMPT = """你是 AI 视频质检。这是一个买量短剧镜头的生成结果（附音频）。
-镜头意图：{intent}
+# Gemini only listens: the clip's audio goes alone, and the picture (people, faces, hands, lip sync, who speaks, camera
+# move, background motion) is judged by the main agent on the contact sheet.
+QA_PROMPT = """你是 AI 视频的台词质检，只听声音。这是一个买量短剧镜头生成结果的音频。
 预期台词：{lines}
-请：1) 逐字转写实际说出的中文台词，给出每句开始/结束秒数（精确到0.05秒）和说话人外观；若与预期台词读音一致，用预期台词的写法（避免同音错字）；
-2) 检查问题：人物外观是否与首帧一致、口型是否对上、有无肢体/手/脸崩坏、动作是否符合意图、是否有明显 AI 感；
-   台词是否完整说完（结尾被截断要指出）。只有当你确实在画面中看到额外生成的字幕/乱码文字时才报告文字问题，
-   画面设计中本来就有的灯牌、屏幕、面板文字不算问题；不确定就不要报。
-3) best_in/best_out：能剪进成片的最紧凑区间，必须包含该镜头的关键动作（如砸、掀、转身、指向）和完整台词，
-   去掉开头静止帧、结尾多余停顿与崩坏段。
-只输出 JSON：{{"lines":[{{"text":"","start":0,"end":0,"speaker":""}}],"matches_script":true,
-"issues":["问题"],"severity":0-3（0无问题，3必须重做）,"best_in":秒,"best_out":秒,"verdict":"ok|regen","regen_hint":"若需重做，如何改提示词"}}"""
+请：1) 逐字转写实际说出的中文台词，给出每句开始/结束秒数（精确到 0.05 秒）和说话人的声音（如：中年男声、年轻女声）；
+   若与预期台词读音一致，用预期台词的写法（避免同音错字）；读音不一致就按听到的写（如把「领主」读成「领祖」），不要照抄预期台词。
+2) 检查声音问题：有没有漏说或多说的句子、读错的字、最后一个字有没有被截断、是不是两句该由不同的人说却是同一个声音。
+   背景人声、喘气、欢呼不算台词。没有问题就给空列表。
+只输出 JSON：{{"lines":[{{"text":"","start":0,"end":0,"voice":""}}],"matches_script":true,"audio_issues":["问题"]}}"""
 
 
 def qa_one(p: Project, shot: dict) -> dict:
-    """QA of one clip: contact sheet, Gemini transcript with times (snapped to the audio) and checks -> <shot>.qa.json."""
+    """QA of one clip -> <shot>.qa.json and <shot>.sheet.jpg: the contact sheet the main agent judges the picture on,
+    and Gemini's transcript of the audio with times (snapped to the audio) and the problems it hears."""
     sid = shot["id"]
     clip = p.path("clips", f"{sid}.mp4")
-    proxy = media.proxy(clip, p.path("clips", f"{sid}.proxy.mp4"), height=480, fps=12)
     media.sheet(clip, p.path("clips", f"{sid}.sheet.jpg"), fps=2, columns=6, width=320)
-    lines = "；".join(f"“{d['line']}”" for d in shot.get("dialogue", [])) or "（无台词）"
-    result = gemini.generate([QA_PROMPT.format(intent=shot.get("video_prompt", ""), lines=lines), proxy],
-                             json_out=True, thinking="high")
+    result = {"lines": [], "matches_script": True, "audio_issues": []}
+    if shot.get("dialogue"):
+        audio = media.audio_proxy(clip, p.path("clips", f"{sid}.audio.mp3"))
+        lines = "；".join(f"“{d['line']}”" for d in shot["dialogue"])
+        result = gemini.generate([QA_PROMPT.format(lines=lines), audio], json_out=True, thinking="high")
     rows = [l for l in result.get("lines", []) if isinstance(l, dict) and _number(l.get("start")) is not None
             and _number(l.get("end")) is not None]
     if len(rows) < len(result.get("lines", [])):
@@ -775,7 +776,8 @@ def qa_one(p: Project, shot: dict) -> dict:
         {**l, "rough": [_number(l["start"]), _number(l["end"])]} for l in rows])
     result["clip_seconds"] = media.duration(clip)
     write(p.path("clips", f"{sid}.qa.json"), result)
-    _log(f"{sid}: QA severity {result.get('severity')} {result.get('verdict')} {result.get('issues')}")
+    _log(f"{sid}: QA {'matches' if result.get('matches_script', True) else 'DIFFERS from'} the script "
+         f"{[l.get('text') for l in result['lines']]} {result.get('audio_issues') or ''}")
     return result
 
 

@@ -2,7 +2,7 @@
 
   python -m boomer login                       Feishu QR login (opens the QR image; scan with Feishu)
   python -m boomer auth                        show the stored login
-  python -m boomer gemini-key KEY              store the Gemini-neon service key (DPAPI-encrypted; --forget removes it)
+  python -m boomer gemini-key KEY              store the Gemini key, used only for speech transcription (DPAPI-encrypted; --forget removes it)
   python -m boomer v2v  "prompt" --video v.mp4 [--image a.png] [--audio a.mp3]
   python -m boomer i2v  "prompt" --image a.png [b.png ...] [--audio a.mp3]
   python -m boomer frames first.png [last.png] [--prompt "..."]
@@ -96,12 +96,12 @@ def main() -> None:
         elif args.command == "gemini-key":
             if args.forget:
                 credentials.save_secret("gemini_neon_key", None)
-                print("gemini-neon key removed")
+                print("gemini key removed")
             elif args.key:
                 credentials.save_secret("gemini_neon_key", args.key.strip())
-                print("gemini-neon key stored")
+                print("gemini key stored")
             else:
-                print("gemini-neon key:", "stored" if credentials.get_secret("gemini_neon_key") else "missing")
+                print("gemini key:", "stored" if credentials.get_secret("gemini_neon_key") else "missing")
             code = 0
         elif args.command == "status":
             print(json.dumps(lumos.generation(args.generation_id), ensure_ascii=False, indent=1))

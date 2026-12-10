@@ -85,9 +85,9 @@
 **提示词**
 - “憋红了脸”这类颜色描述会把整张脸染成不自然的颜色。
 
-**Gemini-neon**（`https://lumos.diandian.info/winky/gemini/v1/models/gemini-4-neon:generateContent`）
+**Gemini**（`https://lumos.diandian.info/winky/gemini/v1/models/gemini-4-neon:generateContent`）：工作流里只用来做语音转写，只发音频，不发图片和视频。
 - 鉴权：请求头 `x-goog-api-key`。
 - `generationConfig.thinkingConfig.thinkingLevel = "high"` 有效。
-- 支持在 `inlineData` 里直接放图片、音频和视频（360–480p 的代理文件，几 MB 以内）。
+- 支持在 `inlineData` 里直接放音频（16 kHz 单声道 MP3，几 MB 以内）。
 - 转写中文台词准确，时间戳大致可用，再用音频能量校准。
-- 质检时偶尔误报“画面有多余字幕”，需要人工核实。
+- 给了预期台词它会照抄，所以成片逐镜听台词时不给字幕（盲转写）。

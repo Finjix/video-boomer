@@ -1,26 +1,27 @@
 """Drama-ad workflow stages (see .claude/skills/drama-ad/SKILL.md for the full procedure).
 
+The main agent writes every creative file itself (analysis/*.json, concepts.md, script.json; see
+docs/drama-script-spec.md) and judges every picture; Gemini only transcribes audio (sample, clips, final cut).
+
   python -m boomer.drama new NAME --direction D:/方向.txt [--sample-video v.mp4] [--sample-script s.txt]
                                   --assets D:/角色 [more dirs/files] --aspect 16:9 [--max-seconds 60] [--notes "..."]
   python -m boomer.drama variant SRC NAME --aspect 9:16   the same film in the other aspect: copies brief, analysis,
-                                 script and bgm/ from SRC, then Gemini re-frames it (reframe); --no-reframe to do it by hand
-  python -m boomer.drama reframe NAME [--notes-file f.md]  re-stage a variant's framing fields only (story untouched)
-  python -m boomer.drama analyze NAME            Gemini: sample breakdown + asset descriptions
-  python -m boomer.drama concepts NAME [--n 3] [--notes-file review/concepts.md]
-  python -m boomer.drama script NAME --concept C2 [--notes-file review/pick.md]
-  python -m boomer.drama revise NAME --notes-file review/script_v1.md
-  python -m boomer.drama check NAME...           mechanical checks + script.md table for review
+                                 script and bgm/ from SRC (and the script as source_script.json); the main agent then
+                                 re-frames the framing fields by hand, and check keeps the story as it was
+  python -m boomer.drama analyze NAME            the sample video as 2 fps frame sheets + its dialogue (Gemini ASR),
+                                 and the asset list, for the main agent to write analysis/sample.json and assets.json
+  python -m boomer.drama check NAME...           mechanical checks + script.md table for review (keeps script.v<N>.json)
   python -m boomer.drama images NAME...          every missing plate, keyframe and the cover, then review/keyframes.jpg
   python -m boomer.drama plates|keyframes|clips|qa NAME... [--shots S01 S02] [--force] [--workers 8]
                                  clips: consecutive shots of a location are generated together (clip groups, <=30 s, any number of shots);
                                  --shots regenerates the groups holding them, --solo those shots alone; QA runs as each
-                                 group lands (--no-qa to skip)
+                                 group lands (--no-qa to skip): contact sheet + Gemini transcript of the audio
   python -m boomer.drama groups NAME             list the clip groups and their timing
   python -m boomer.drama cover NAME... [--force]
   python -m boomer.drama sheet NAME...           plates + keyframes + cover on one sheet (review/keyframes.jpg)
   python -m boomer.drama edl NAME...             edit decision list from script + QA (+ review/edl_overrides.json)
   python -m boomer.drama final NAME...           render final/<name>_16x9.mp4, then the review below
-  python -m boomer.drama review NAME... [--no-gemini]  2 fps frame sheets + pacing metrics + per-shot listening + Gemini pass
+  python -m boomer.drama review NAME... [--no-listen]  2 fps frame sheets + pacing metrics + per-shot listening (Gemini ASR)
 
 Every command takes --data DIR, this job's work folder (projects are DIR/NAME). There is no fixed default: name
 it each time, or give the projects as full paths (D:/folder/NAME), whose folder is then used.
@@ -70,6 +71,7 @@ def _text(path_or_text: str | None) -> str:
 
 
 def _print_check(p: Project) -> None:
+    p.snapshot_script()
     write(p.path("script.md"), creative.script_markdown(p.script()))
     problems = creative.check(p)
     print("CHECK:", "ok" if not problems else "\n  " + "\n  ".join(problems))
@@ -91,8 +93,8 @@ def _generate(a, p: Project, workers: int) -> bool:
     if a.cmd in ("qa", "clips"):
         for f in sorted(p.path("clips").glob("*.qa.json")):
             q = json.loads(f.read_text(encoding="utf-8"))
-            print(f.stem.split(".")[0], q.get("verdict"), q.get("severity"), [l.get("text") for l in q.get("lines", [])],
-                  q.get("issues"))
+            print(f.stem.split(".")[0], "matches" if q.get("matches_script") else "DIFFERS",
+                  [l.get("text") for l in q.get("lines", [])], q.get("audio_issues") or "")
     if a.cmd == "images" and "sheet" in results and not isinstance(results["sheet"], Exception):
         print("sheet:", results["sheet"])
     return not failed
@@ -135,7 +137,7 @@ def _one(a, p: Project, workers: int) -> bool:
     elif a.cmd == "final":
         return _final(a, p)
     elif a.cmd == "review":
-        review.run(p, ask_gemini=not a.no_gemini)
+        review.run(p, listen=not a.no_listen)
         print(p.path("review", "final_review.md").read_text(encoding="utf-8"))
     return True
 
@@ -145,7 +147,7 @@ def _options(a, workers: int) -> list[str]:
     out = []
     if getattr(a, "shots", None):
         out += ["--shots", *a.shots]
-    for flag in ("force", "solo", "no_qa", "no_review", "no_gemini"):
+    for flag in ("force", "solo", "no_qa", "no_review", "no_listen"):
         if getattr(a, flag, False):
             out.append("--" + flag.replace("_", "-"))
     if hasattr(a, "workers"):
@@ -212,18 +214,13 @@ def main() -> None:
     new.add_argument("--max-seconds", type=int, default=60); new.add_argument("--notes")
     va = add("variant"); va.add_argument("source"); va.add_argument("name")
     va.add_argument("--aspect", choices=("16:9", "9:16"), required=True)
-    va.add_argument("--no-reframe", action="store_true", help="copy only; re-frame the script by hand")
-    rf = add("reframe"); rf.add_argument("name"); rf.add_argument("--notes-file")
     for name in ("analyze", "groups"):
         add(name).add_argument("name")
     for name in ("check", "sheet", "edl"):
         add(name).add_argument("names", nargs="+")
     fi = add("final"); fi.add_argument("names", nargs="+"); fi.add_argument("--no-review", action="store_true")
-    rw = add("review"); rw.add_argument("names", nargs="+"); rw.add_argument("--no-gemini", action="store_true")
-    c = add("concepts"); c.add_argument("name"); c.add_argument("--n", type=int, default=3)
-    c.add_argument("--notes-file")
-    sc = add("script"); sc.add_argument("name"); sc.add_argument("--concept"); sc.add_argument("--notes-file")
-    rv = add("revise"); rv.add_argument("name"); rv.add_argument("--notes-file", required=True)
+    rw = add("review"); rw.add_argument("names", nargs="+")
+    rw.add_argument("--no-listen", action="store_true", help="skip the per-shot Gemini transcription")
     for name in ("plates", "keyframes", "clips", "qa"):
         g = add(name); g.add_argument("names", nargs="+"); g.add_argument("--shots", nargs="*")
         g.add_argument("--force", action="store_true")
@@ -264,29 +261,12 @@ def main() -> None:
                 shutil.copy2(src.path(part), p.path(part))
         shutil.copy2(src.path("script.json"), p.path("source_script.json"))
         print(f"project {p.dir}: {a.aspect} variant of {src.name}")
-        if a.no_reframe:
-            print("re-frame the script by hand (framing fields only), then check and images")
-        else:
-            creative.reframe(p)
-            _print_check(p)
-    elif a.cmd == "reframe":
-        creative.reframe(p, _text(a.notes_file))
-        _print_check(p)
+        print("re-frame script.json for the new aspect by hand (framing fields only; docs/drama-script-spec.md, "
+              "横竖版), then check and images")
     elif a.cmd == "analyze":
-        r = creative.analyze(p)
-        print(json.dumps({k: (len(v.get("assets", [])) if k == "assets" else list(v)) for k, v in r.items()}, ensure_ascii=False))
-    elif a.cmd == "concepts":
-        creative.concepts(p, a.n, _text(a.notes_file))
-        print(p.path("concepts.md").read_text(encoding="utf-8"))
-    elif a.cmd in ("script", "revise"):
-        if a.cmd == "script":
-            creative.script(p, a.concept, _text(a.notes_file))
-        else:
-            creative.revise(p, _text(a.notes_file))
-        write(p.path("script.md"), creative.script_markdown(p.script()))
-        print(p.path("script.md").read_text(encoding="utf-8"))
-        problems = creative.check(p)
-        print("\nCHECK:", "ok" if not problems else "\n  " + "\n  ".join(problems))
+        print(json.dumps(creative.prepare_analysis(p), ensure_ascii=False, indent=1))
+        print("now look at the sheets and asset images and write analysis/sample.json and analysis/assets.json "
+              "(docs/drama-script-spec.md)")
     elif a.cmd == "groups":
         for g in render.clip_groups(p.script()):
             total, spans = render.group_timing(g["shots"])

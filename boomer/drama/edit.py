@@ -107,7 +107,7 @@ def speech_speed(lines: list[dict]) -> float:
 def build_edl(p: Project) -> dict:
     """Cut each shot to its essentials.
 
-    Silent shots keep the script's planned length, starting at the QA's best_in. Dialogue shots are not cut unless they
+    Silent shots keep the script's planned length, from their first moving frame (or an override's in). Dialogue shots are not cut unless they
     have to be: the clip is kept from its first moving frame to its last, and only dead air longer than HEAD_KEEP
     (MOVE_ROOM with a camera move) before the first word or TAIL_KEEP after the last is trimmed. The voice span comes
     from the audio (media.speech_bounds), not only from the transcript, so a held last word is never clipped; when the
@@ -134,7 +134,7 @@ def build_edl(p: Project) -> dict:
         hard_end = dur - 0.08                                # the last frames a cut may use
         still_end = min(hard_end, move_b - 1 / FPS)          # Magi clips may end on ~0.2 s of near-still frames
         target = float(shot.get("seconds", 2.5))
-        # qa already snapped Gemini's times to the audio; a hand fix in qa.json (start/end) is used as written
+        # qa already snapped the transcript's times to the audio; a hand fix in qa.json (start/end) is used as written
         lines = [dict(l) for l in qa.get("lines", []) if l.get("text")]
         levels = media.energy(clip) if lines else []
         best_in = min(max(first, _num(qa.get("best_in"), first)), still_end - 1.0)
@@ -161,7 +161,8 @@ def build_edl(p: Project) -> dict:
             a = best_in
             b = min(still_end, a + target)
         base = {"id": sid, "clip": f"clips/{sid}.mp4", "in": a, "out": b, "speed": speed, "audio_end": round(dur - 0.02, 3), "voice": voice,
-                "music": shot.get("music", "suspense"), "qa": {"severity": qa.get("severity"), "issues": qa.get("issues")}}
+                "music": shot.get("music", "suspense"),
+                "qa": {"matches_script": qa.get("matches_script"), "audio_issues": qa.get("audio_issues")}}
         override = dict(overrides.get(sid, {}))
         segments = override.pop("segments", None)          # [[in, out], ...]: jump cuts inside one clip
         base.update(override)
