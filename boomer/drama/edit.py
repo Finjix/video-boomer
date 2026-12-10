@@ -187,9 +187,9 @@ def build_edl(p: Project) -> dict:
                     subs.append({"text": part, "start": round(cuts[k], 2), "end": round(max(cuts[k + 1], cuts[k] + 0.3), 2)})
             row["subs"] = subs
             rows.append(row)
-    last = "".join(x["text"] for x in (rows[-1]["subs"] if rows else []))
-    if creative.ENDING_LINE not in re.sub(r"[\s，。！!、]", "", last):
-        print(f"warning: the cut must end on 「{creative.ENDING_LINE}」; the last shot says {last!r}")
+    said = "".join(x["text"] for r in rows for x in r["subs"])
+    if creative.GAME_NAME not in re.sub(r"[\s，。！!、]", "", said):
+        print(f"warning: no subtitle says the game name 「{creative.GAME_NAME}」")
     edl = {"shots": rows, "cover_frame": True, "tail": TAIL, "bgm": None}
     # a reviewer's speed or out-point is final; a shot whose override only moves the in-point still gets fitted
     fixed = {sid for sid, o in overrides.items() if {"speed", "out", "segments"} & set(o)}

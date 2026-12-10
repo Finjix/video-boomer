@@ -98,7 +98,7 @@ def concepts(p: Project, n: int = 3, notes: str = "") -> dict:
  "high_place":"高级去处","low_place":"荒诞低配住所（越荒诞越好但要一眼看懂）",
  "beats":[{{"beat":"链条节点","story":"1-2句"}}],
  "cast":[{{"asset":"素材id","role":"角色定位/人设"}}],
- "gags":["主要笑点"],"ending":"结尾升级宣言；最后一镜是主角一个人喊「无尽冬日启动」","why_it_works":"跑量逻辑","ai_risk":"AI 拍摄风险及规避"}}]}}"""
+ "gags":["主要笑点"],"ending":"结尾升级宣言","why_it_works":"跑量逻辑","ai_risk":"AI 拍摄风险及规避"}}]}}"""
     if notes:
         prompt += "\n\n【审阅意见，务必采纳】\n" + notes
     out = gemini.generate(prompt, system=SYSTEM, json_out=True, temperature=1.0)
@@ -160,9 +160,8 @@ SCRIPT_SPEC = """输出完整分镜脚本 JSON（严格按此结构）：
 - 多人同框：至少 40% 的镜头是 2-3 个主要角色同框（双人中景、过肩、三人全景、一人说一人反应），冲突、嘲讽、查验、
   安排住所这类互动戏优先同框拍；同框镜头的 cast 列出全部在画面里的角色，keyframe_prompt 写清每个人的站位、朝向和动作。
   同框镜头里可以一问一答（同一镜最多 2 句、两人各一句，合计 ≤24 字），dialogue 按说话顺序写，video_prompt 写清谁先说谁后说。
-- 前 3 秒必须是钩子；第 15 秒前出现查验数值面板；结尾必须有升级宣言；全片最后一镜单独给主角：一个人、近景低机位急推，
-  扛着上一镜的同一件道具，台词只有一句，一字不差是「无尽冬日启动」，gen_seconds 4，video_prompt 写“镜头一开始立刻开口，
-  一口气喊完‘无尽冬日启动’，中间不停顿，喊完闭嘴笑”；台词约 14-20 句。
+- 前 3 秒必须是钩子；第 15 秒前出现查验数值面板；结尾必须有升级宣言；全片台词里至少有一句说出游戏名「无尽冬日」，
+  放在哪一镜都行，要自然融进台词（如升级宣言里），不用单独加口号镜头；台词约 14-20 句。
 - 台词要大白话、直接：像普通人吵架一样说，观众听一遍就懂；查验指标直接说出来（如“一个都没有？要三百人才能进！”），
   不用成语、书面语和绕弯子的俏皮话（如“光杆司令”“敞亮通风”“欺人太甚”）。acting 里引用的台词片段必须与 dialogue 一字不差。
 - gen_seconds：台词合计 ≤16 字用 4，≤24 字用 5（Magi 会把台词铺满生成时长，生成越长说得越慢）。
@@ -190,7 +189,7 @@ SCRIPT_SPEC = """输出完整分镜脚本 JSON（严格按此结构）：
   说话带手势和头肩动作。不写“表情僵硬/面无表情”以外的抽象词（如“很生气”），要写成具体的五官动作。"""
 
 
-ENDING_LINE = "无尽冬日启动"     # every cut ends on the lead shouting this, alone in the last shot
+GAME_NAME = "无尽冬日"     # every cut says the game name at least once, in any line
 
 
 def chars(line: str) -> int:
@@ -283,10 +282,8 @@ def check(p: Project) -> list[str]:
     group = [x for x in shots if len(set(x.get("cast", []))) >= 2]
     if shots and len(group) < 0.4 * len(shots):
         problems.append(f"only {len(group)}/{len(shots)} shots have two or more characters in frame; want 40%+")
-    if shots:
-        end = [d.get("line", "").strip(" ，。！!") for d in shots[-1].get("dialogue", [])]
-        if end != [ENDING_LINE]:
-            problems.append(f"{shots[-1]['id']}: the last shot must hold one line, 「{ENDING_LINE}」, got {end}")
+    if shots and not any(GAME_NAME in d.get("line", "") for x in shots for d in x.get("dialogue", [])):
+        problems.append(f"no line says the game name 「{GAME_NAME}」; work it into one line")
     banned = ("最强", "第一", "顶级", "最好")
     for shot in s.get("shots", []):
         for d in shot.get("dialogue", []):
