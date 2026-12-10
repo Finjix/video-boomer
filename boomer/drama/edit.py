@@ -114,7 +114,8 @@ def build_edl(p: Project) -> dict:
     voice runs into the clip's near-still tail, the out-point follows the voice, not the motion. The shot is then sped
     up until its speech runs at TARGET_CPS, and every shot plays at FINAL_SPEED. review/edl_overrides.json
     ({"S01": {"in": 0.3, "out": 4.1, "speed": 1.0}, ...}; speed is the shot's own, before FINAL_SPEED) is applied
-    last, so the reviewer's choices survive rebuilding."""
+    last, so the reviewer's choices survive rebuilding; {"keep": [a, b]} widens the cut to hold a..b whole (the plot
+    action before the first word or after the last), and the length fit never shortens into it."""
     s = p.script()
     style = SUB_STYLE[p.brief["aspect"]]
     overrides = read(p.path("review", "edl_overrides.json"), {})
@@ -166,6 +167,16 @@ def build_edl(p: Project) -> dict:
         override = dict(overrides.get(sid, {}))
         segments = override.pop("segments", None)          # [[in, out], ...]: jump cuts inside one clip
         base.update(override)
+        keep = override.get("keep")     # [a, b] source seconds the cut holds whole: the shot's plot action (must_show)
+        if keep and segments:
+            print(f"warning: {sid}: keep is ignored with segments; put the action inside one of the segments")
+        elif keep:
+            lo, hi = max(float(keep[0]), first), min(float(keep[1]), hard_end if lines else still_end)
+            if (lo, hi) != (float(keep[0]), float(keep[1])):
+                print(f"warning: {sid}: keep {keep} trimmed to {lo:.2f}-{hi:.2f} (the held first frame and the still "
+                      f"tail stay out)")
+            base["in"], base["out"] = min(base["in"], lo), max(base["out"], hi)
+            base["keep"] = [round(lo, 3), round(hi, 3)]
         base["shot_speed"] = base["speed"]
         base["speed"] = round(base["speed"] * FINAL_SPEED, 4)
         pieces = [dict(base, id=f"{sid}.{k + 1}", **{"in": x, "out": y}) for k, (x, y) in enumerate(segments)] if segments else [base]
@@ -227,7 +238,7 @@ def _fit(p: Project, edl: dict, keep: set = frozenset()) -> None:
             if r["id"] in keep or (silent_first and r["subs"]):
                 continue
             last_word = max([x["end"] for x in r["subs"]] + [(r.get("voice") or [0, 0])[1]] or [r["in"]])
-            floor = max(r["in"] + 1.0, last_word + POST)
+            floor = max(r["in"] + 1.0, last_word + POST, float((r.get("keep") or [0, 0])[1]))
             new_out = max(floor, r["out"] - over * r.get("speed", 1.0))
             if new_out < r["out"]:          # only ever shorten: a floor past the current out-point must not lengthen it
                 r["out"] = _q(new_out)

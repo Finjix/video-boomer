@@ -28,13 +28,14 @@ python -m boomer status <generation_id>
 
 ## AI 剧情买量视频工作流
 
-流程：给出方向 → 主 agent 拆解示例、发散创意、写分镜并自审（创作文件规范见 [docs/drama-script-spec.md](docs/drama-script-spec.md)）→ Codex image_gen 生成场景空镜、站位母版（每个地点一张主机位全景，人物按站位图站好，同地点首帧都参考它）、首帧关键帧和封面 → Magi-2 首帧生视频（含同期声；同一地点连续的镜头合成一次生成，再按硬切切开）→ 逐镜质检：主 agent 看抽帧联系表，Gemini 只转写台词并给出时间（每组生成完就质检）→ ffmpeg 合成成片 → 每秒 2 帧抽帧终审（主 agent 逐张看，Gemini 逐镜盲转写台词）。Gemini 只做语音转写，创意和画面判断都由主 agent 完成。成片规格：≤60 秒（剧情多长就多长），整体 1.2 倍速，1080p，25fps，CRF 22，AAC 192kbps 44.1kHz，-12 LUFS；带字幕、警示语贴片和 BGM，封面内嵌。转横竖版按原脚本用另一画幅重新生成（`variant` 命令复制脚本，主 agent 只改构图字段），剧情、台词和 BGM 不变；横竖版可以并发出。
+流程：给出方向 → 主 agent 拆解示例、发散创意、先用大白话写通故事再写分镜并自审（创作文件规范见 [docs/drama-script-spec.md](docs/drama-script-spec.md)）→ 盲读：不带上下文的子代理只读观众能看到的画面和台词，复述故事，通过了才开始生成 → Codex image_gen 生成场景空镜、站位母版（每个地点一张主机位全景，人物按站位图站好，同地点首帧都参考它）、首帧关键帧和封面 → Magi-2 首帧生视频（含同期声；同一地点连续的镜头合成一次生成，再按硬切切开）→ 逐镜质检：主 agent 看抽帧联系表，Gemini 只转写台词并给出时间（每组生成完就质检）→ ffmpeg 合成成片 → 每秒 2 帧抽帧终审（主 agent 逐张看，Gemini 逐镜盲转写台词，再开一个新子代理只看联系表和字幕做成片盲看）。Gemini 只做语音转写，创意和画面判断都由主 agent 完成。成片规格：≤60 秒（剧情多长就多长），整体 1.2 倍速，1080p，25fps，CRF 22，AAC 192kbps 44.1kHz，-12 LUFS；带字幕、警示语贴片和 BGM，封面内嵌。转横竖版按原脚本用另一画幅重新生成（`variant` 命令复制脚本，主 agent 只改构图字段），剧情、台词和 BGM 不变；横竖版可以并发出。
 
 ```
 python -m boomer.drama new demo --direction D:\方向.txt --sample-video D:\示例视频.mp4 --assets D:\角色 --aspect 16:9
 python -m boomer.drama analyze demo           # 示例视频抽帧联系表 + 台词转写；主 agent 据此写 analysis/*.json
                                                # 主 agent 写 concepts.md、script.json
-python -m boomer.drama check demo              # 机械检查 + script.md 审阅表，每次存一版 script.v<N>.json
+python -m boomer.drama check demo              # 机械检查 + script.md 审阅表 + review/viewer.md 盲读材料，每次存一版 script.v<N>.json
+# 开一个新子代理盲读 review/viewer.md，结果记进 review/blind_script.md（结论：通过）后 images 才会跑
 python -m boomer.drama variant demo demo_v --aspect 9:16   # 要竖版时：复制脚本，主 agent 按 9:16 改构图后再 check
 python -m boomer.drama images demo demo_v      # 空镜、站位母版、首帧、封面一次画完，生成 review/keyframes.jpg
 python -m boomer.drama clips demo demo_v       # 片段组生成、切开，并逐镜质检

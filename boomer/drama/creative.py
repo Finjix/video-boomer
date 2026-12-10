@@ -6,6 +6,7 @@ Gemini only transcribes audio (here the sample's dialogue; the clips and the fin
 """
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -108,10 +109,16 @@ def check(p: Project) -> list[str]:
             problems.append(f"{x['id']}: {n} chars over {x.get('seconds')}s plans slow speech; shorten the shot")
         if len(x.get("dialogue", [])) > 1 and len(set(x.get("cast", []))) < 2:
             problems.append(f"{x['id']}: several lines but only one person in frame")
+    problems += story_problems(s)
+    problems += plain_problems(shots)
     problems += staging_problems(s)
     problems += quote_problems(shots)
     from boomer.drama import render          # render imports this module
     problems += render.group_problems(s)
+    try:
+        problems += screen_text_problems(s, render.clip_groups(s))
+    except KeyError:                         # a clip_groups entry names an unknown shot (reported above)
+        pass
     group = [x for x in shots if len(set(x.get("cast", []))) >= 2]
     if shots and len(group) < 0.4 * len(shots):
         problems.append(f"only {len(group)}/{len(shots)} shots have two or more characters in frame; want 40%+")
@@ -162,7 +169,7 @@ def quote_problems(shots: list[dict]) -> list[str]:
             if spoken(d.get("line", "")) and spoken(d["line"]) not in prompt:
                 problems.append(f"{x['id']}: video_prompt does not quote the line “{d['line']}” word for word "
                                 f"(Magi only speaks what the prompt says)")
-        for field in ("video_prompt", "acting"):
+        for field in ("video_prompt", "acting", "must_show"):
             text = x.get(field, "")
             for m in QUOTED.finditer(text):
                 said = spoken(m.group(1))
@@ -172,6 +179,257 @@ def quote_problems(shots: list[dict]) -> list[str]:
                 problems.append(f"{x['id']}: {field} quotes “{m.group(1)}”, which is not in its dialogue -- an old "
                                 f"line? Magi speaks quoted lines (ignore if it is screen text)")
     return problems
+
+
+def _ids(value) -> list[str]:
+    return [value] if isinstance(value, str) else list(value or [])
+
+
+def story_problems(s: dict) -> list[str]:
+    """The plain story the shots are cut from, what the viewer must know (and where they learn it), one name per
+    thing, and every shot's 因为…所以… link. Without them the logic is only ever checked shot by shot, by the author
+    who already knows the story."""
+    problems, shots = [], s.get("shots", [])
+    order = {x.get("id"): k for k, x in enumerate(shots)}
+    story = s.get("story")
+    beats = ([str(x) for x in story if str(x).strip()] if isinstance(story, list)
+             else [x for x in re.split(r"[。！？\n]", str(story or "")) if x.strip()])
+    if len(beats) < 3:
+        problems.append("no story (or under 3 sentences; aim for 5-8): write the plain story first, one sentence per "
+                        "beat of the direction, so it holds together without the pictures")
+    know = s.get("must_know")
+    if not know:
+        problems.append("no must_know: list what the viewer must know to follow the film (e.g. the situation and its "
+                        "rule, who is who to whom, where the trouble comes from) and the shot that tells each")
+    elif not isinstance(know, list) or not all(isinstance(x, dict) for x in know):
+        problems.append('must_know must be a list of {"fact", "shot", "by", "words", "used_by"} objects')
+        know = []
+    for k, item in enumerate(know or [], 1):
+        fact, sid, by = item.get("fact", f"must_know {k}"), item.get("shot"), item.get("by", "line")
+        if sid not in order:
+            problems.append(f"must_know “{fact}”: shot {sid!r} not in the script")
+            continue
+        used = _ids(item.get("used_by"))
+        unknown = [u for u in used if u not in order]
+        if unknown:
+            problems.append(f"must_know “{fact}”: used_by names unknown shots {', '.join(map(str, unknown))}")
+        late = [u for u in used if u in order and order[u] < order[sid]]
+        if late:
+            problems.append(f"must_know “{fact}”: told in {sid}, but {', '.join(late)} already needs it -- tell it earlier")
+        if by not in ("line", "picture", "both"):
+            problems.append(f"must_know “{fact}”: by {by!r}; use line, picture or both")
+        elif by in ("line", "both"):
+            said = spoken("".join(d.get("line", "") for d in shots[order[sid]].get("dialogue", [])))
+            words = str(item.get("words") or "")
+            if not words:
+                problems.append(f"must_know “{fact}”: by {by} but no words (what the line says)")
+            elif spoken(words) not in said:
+                problems.append(f"must_know “{fact}”: {sid}'s lines do not say “{words}”")
+    terms = s.get("terms") or {}
+    if not isinstance(terms, dict):
+        problems.append('terms must be {"the name used": ["names not to use"]}')
+        terms = {}
+    for name, aliases in terms.items():
+        for x in shots:
+            for d in x.get("dialogue", []):
+                raw = d.get("line", "")
+                rest = raw.replace(name, "")             # an alias inside the name itself is the name
+                hit = [a for a in _ids(aliases) if a and a in (raw if name in a else rest)]
+                if hit:
+                    problems.append(f"{x['id']}: “{raw}” calls {name} {'/'.join(hit)}: one name per thing (terms)")
+    missing = [x.get("id") for x in shots if not x.get("logic")]
+    if missing:
+        problems.append(f"{len(missing)} shots without logic ({', '.join(map(str, missing))}): 因为…所以… -- what "
+                        f"causes this shot, and where the viewer saw or heard that cause")
+    return problems
+
+
+# Literary function words a 12-year-old stumbles on when hearing a line once (idioms, puns and memes need a reader,
+# so the blind read catches those)
+LITERARY = ("岂", "乃", "亦", "矣", "焉", "毋", "勿", "尚未", "何以", "倘若", "甚是", "颇为", "莫非", "犹如", "宛如",
+            "抑或", "未曾", "之所以")
+
+
+def plain_problems(shots: list[dict]) -> list[str]:
+    """Lines heard once must be plain: no Latin letters (English, abbreviations: viewers and Magi both stumble), no
+    written-style words, and not three scraps in a row (“够了” “升级” “快”: who, what, of what?)."""
+    problems, scraps = [], []
+    for x in shots:
+        for d in x.get("dialogue", []):
+            line = d.get("line", "")
+            if re.search(r"[A-Za-z]", line):
+                problems.append(f"{x['id']}: line has Latin letters “{line}”: say it in plain Chinese (a 12-year-old "
+                                f"hears it once; Magi misreads letters)")
+            hit = [w for w in LITERARY if w in line]
+            if hit:
+                problems.append(f"{x['id']}: written-style wording {'/'.join(hit)} in “{line}”: say it the way people "
+                                f"talk")
+            pieces = [q for q in re.split(r"[，。！？、；：,.!?;:~…\s]+", line) if spoken(q)]
+            if pieces and all(len(spoken(q)) <= 3 for q in pieces):
+                scraps.append((x["id"], line))
+                if len(scraps) == 3:
+                    problems.append(f"{scraps[0][0]}-{x['id']}: three scrap lines in a row ("
+                                    + " / ".join(l for _, l in scraps) + "): say who or what, and what happened")
+            else:
+                scraps = []
+    return problems
+
+
+KF_QUOTED = re.compile(r"(?<!\w)'([^'\n]{2,40})'(?!\w)")     # English keyframe prompts quote screen text '...'
+
+
+def screen_texts(x: dict) -> list[str]:
+    """Text a shot asks to be drawn on a screen, panel, sign or body: Chinese or digits quoted in the English
+    keyframe prompt, and quotes in the video prompt / must_show next to a screen word (显示/面板/牌…, 写…, …字)."""
+    texts = [m.group(1) for q in (QUOTED, KF_QUOTED) for m in q.finditer(x.get("keyframe_prompt", ""))
+             if re.search(r"[\u4e00-\u9fff\d]", m.group(1))]
+    for field in ("video_prompt", "must_show"):
+        text = x.get(field, "")
+        texts += [m.group(1) for m in QUOTED.finditer(text)
+                  if any(w in text[max(0, m.start() - 8):m.start()] for w in SCREEN_WORDS)
+                  or "写" in text[max(0, m.start() - 4):m.start()] or "字" in text[m.end():m.end() + 6]]
+    said = [spoken(d.get("line", "")) for d in x.get("dialogue", [])]
+    return list(dict.fromkeys(q for q in texts if spoken(q) and not any(spoken(q) in l for l in said if l)))
+
+
+def screen_text_problems(s: dict, groups: list[dict]) -> list[str]:
+    """Screen or sign text that carries the plot must be drawn on a keyframe: inside a clip group only the first shot
+    has one, and Magi paints the later shots' text itself, often garbled or with the wrong number."""
+    problems = []
+    for g in groups:
+        for x in g["shots"][1:]:
+            texts = screen_texts(x)
+            if texts:
+                problems.append(f"{x['id']}: screen text “{texts[0]}” mid clip group {g['id']} has no first frame of "
+                                f"its own, so Magi draws it (often garbled): start a group with this shot or make it solo")
+    return problems
+
+
+BLIND_SCRIPT = """# 盲读材料（给不带上下文的子代理）
+
+你是第一次在手机上刷到这条短视频的普通观众，理解水平按 12 岁小孩算。你只知道一件事：这是冰雪末日生存经营游戏《无尽冬日》的真人短剧广告。
+下面按时间顺序写了每个镜头画面里看得到的东西和听到的台词，这就是观众能得到的全部信息。只读这个文件，不要打开项目里的任何其他文件。
+“画面”是写给拍摄的人看的：里面写到的身份（谁是什么人、谁和谁什么关系）、前情、心思和拍摄要求，只有画面里看得出来、或者台词里说出来的才算你知道；看不出来的，就当不知道，写进疑问。
+
+请回答（用中文，诚实，不要替片子圆）：
+1. 用 3–6 句大白话复述故事：谁、想要什么、遇到什么麻烦、做了什么、结果怎样。
+2. 逐镜一句：这里发生了什么、为什么会这样；答不上来就写“不知道为什么”。
+3. 让你疑惑的地方，写镜头号：这是谁、和谁什么关系、为什么这样、刚才怎么了、东西从哪来的、前后对不上、和后面有什么关系。
+4. 12 岁小孩听不懂或要想一下才懂的台词，写原因（成语、书面语、谐音、网络梗、反话、省略太多、指代不清、术语、数字不知道指什么）。
+5. 看懂程度 1–5 分（5 = 每一步都知道为什么）。
+"""
+
+
+def _unnamed(s: dict):
+    """A function that writes each character's look in place of their name (longest names first; looks that
+    contain a name are protected), so the blind reader is not told who anyone is."""
+    cast = [c for c in s.get("cast", []) if c.get("name")]
+    looks = {c["name"]: c.get("look_zh") or "某人" for c in cast}
+
+    def swap(text: str) -> str:
+        keep = {f"\x00{k}\x00": look for k, look in enumerate(dict.fromkeys(looks.values()))}
+        for mark, look in keep.items():
+            text = text.replace(look, mark)
+        for name in sorted(looks, key=len, reverse=True):
+            text = text.replace(name, next(m for m, l in keep.items() if l == looks[name]))
+        for mark, look in keep.items():
+            text = text.replace(mark, look)
+        return text
+    return swap
+
+
+def viewer_shots(s: dict) -> list[dict]:
+    """Per shot what a first-time viewer gets: the action on screen (must_show first, then video_prompt, names
+    swapped for looks) and the lines with their speakers by look."""
+    swap = _unnamed(s)
+    looks = {c["id"]: c.get("look_zh") or "某人" for c in s.get("cast", [])}
+    out = []
+    for x in s.get("shots", []):
+        action = (str(x["must_show"]).rstrip("。") + "。" if x.get("must_show") else "") + x.get("video_prompt", "")
+        lines = [(looks.get(d.get("who"), "群演" if d.get("who") == "extra" else "某人"), d.get("line", ""))
+                 for d in x.get("dialogue", [])]
+        out.append({"id": x.get("id"), "seconds": float(x.get("seconds", 0)), "shot": swap(x.get("shot", "")),
+                    "action": swap(action), "lines": lines})
+    return out
+
+
+def viewer_version(s: dict) -> str:
+    """The blind read is recorded against this: the cover text, and per shot its action and lines. Timing and shot
+    sizes are left out, so pacing tweaks do not call for a new read."""
+    import hashlib
+    c = s.get("cover", {})
+    parts = [c.get("title", ""), c.get("subtitle", "")]
+    parts += [json.dumps([x["id"], x["action"], x["lines"]], ensure_ascii=False) for x in viewer_shots(s)]
+    return hashlib.sha1("\n".join(map(str, parts)).encode("utf-8")).hexdigest()[:8]
+
+
+def viewer_markdown(p: Project, s: dict) -> str:
+    """review/viewer.md: what a first-time viewer gets from the script -- the cover, then per shot its time, size,
+    the action on screen and the lines, everyone named by their looks. No title, logline, beats, personas, names,
+    story, must_know or logic: a fresh reader who retells the film from this alone shows where the story does not
+    come across. Its first line carries the version the blind read is recorded against (blind_problem)."""
+    c = s.get("cover", {})
+    out = [f"<!-- viewer {viewer_version(s)} -->", BLIND_SCRIPT,
+           f"封面（成片第一帧）：大字「{c.get('title', '')}」" + (f"，小字「{c['subtitle']}」" if c.get("subtitle") else ""), ""]
+    t = 0.0
+    for x in viewer_shots(s):
+        out.append(f"## {x['id']}（{t:.1f}–{t + x['seconds']:.1f} 秒，{x['shot']}）")
+        out.append(f"画面：{x['action']}")
+        out += [f"- {who}：“{line}”" for who, line in x["lines"]] or ["- （无台词）"]
+        out.append("")
+        t += x["seconds"]
+    return "\n".join(out)
+
+
+BLIND_RECORD = "review/blind_script.md"
+SECTION = re.compile(r"^#{2,3}\s*viewer\s+([0-9a-f]{8})\b.*$", re.M)
+VERDICT_LINE = re.compile(r"^[\s>*_-]*结论\s*[：:]\s*(.*)$", re.M)
+
+
+def blind_sections(p: Project) -> dict[str, str]:
+    """{version: verdict} from review/blind_script.md: one '## viewer <version>' section per blind read; its last
+    结论 line is its verdict, '通过' when it passed."""
+    path = p.path(*BLIND_RECORD.split("/"))
+    text = path.read_text(encoding="utf-8-sig") if path.exists() else ""
+    marks = list(SECTION.finditer(text))
+    out = {}
+    for k, m in enumerate(marks):
+        part = text[m.end():marks[k + 1].start() if k + 1 < len(marks) else len(text)]
+        said = [re.sub(r"[*_`。.!！\s]+", "", v) for v in VERDICT_LINE.findall(part)]
+        out[m.group(1)] = said[-1] if said else ""
+    return out
+
+
+def blind_problem(p: Project, strict: bool = True) -> str | None:
+    """Why generation may not start: no blind read passed the current script (strict: images), or none ever did
+    before anything was generated (the other generation commands; once keyframes or clips exist, a missing or stale
+    pass only warns, so re-shoots and old projects are not blocked). An aspect variant tells its source's story, so
+    the source's pass of the version the variant was copied from counts while the story is unchanged."""
+    s = p.script()
+    version = viewer_version(s)
+    note = ""
+    if p.brief.get("variant_of") and p.path("source_script.json").exists() and not variant_problems(p):
+        src = Project(p.brief["variant_of"])
+        if src.path("brief.json").exists():
+            if blind_sections(src).get(viewer_version(read(p.path("source_script.json")))) == "通过":
+                return None
+            note = f" (its source {src.name} has no pass for the version it was copied from)"
+        else:
+            note = f" (its source {p.brief['variant_of']} was not found)"
+    done = blind_sections(p)
+    if done.get(version) == "通过":
+        return None
+    how = (f"run check, have a fresh subagent (no context) read review/viewer.md and answer it, then record its "
+           f"answers and your decision on each point under '## viewer {version}' in {BLIND_RECORD}, ending with "
+           f"'结论：通过' or '结论：不通过'; any change to the script makes a new version that needs a new read "
+           f"(SKILL step 4)")
+    found = (f"; {BLIND_RECORD} has " + ", ".join(f"{v}: {r or 'no 结论 line'}" for v, r in done.items())) if done else ""
+    started = any(p.path("clips").glob("*.mp4")) or any(p.path("keyframes").glob("*.png"))
+    if not strict and (started or "通过" in done.values()):
+        print(f"warning: {p.name}: no blind read passed for the current script (viewer {version}){note}{found}; if the "
+              f"story, lines or on-screen action changed, have a fresh subagent read review/viewer.md again")
+        return None
+    return f"{p.name}: no blind read passed for the current script (viewer {version}){note}{found}: {how}"
 
 
 SIZES = ("大远景", "中全景", "中近景", "大特写", "远景", "全景", "中景", "近景", "特写")
@@ -224,12 +482,20 @@ def background_problems(s: dict) -> list[str]:
 
 def script_markdown(s: dict) -> str:
     """Readable table of the script for review."""
+    story = s.get("story")
+    story = story if isinstance(story, list) else [story] if story else []
     rows = [f"# {s.get('title')}（{s.get('total_seconds')}s）", s.get("logline", ""), "",
-            "| 镜 | 秒 | 节拍 | 景别/运镜 | 画面 | 台词 | 生成 | 配乐 |", "|---|---|---|---|---|---|---|---|"]
+            "**故事**：", *[f"{k}. {x}" for k, x in enumerate(story, 1)], "",
+            "**观众必知**：", *[f"- {x.get('fact')}（{x.get('shot')}，{x.get('by', 'line')}" + (f"：“{x['words']}”" if x.get("words") else "")
+                                 + (f"；{'/'.join(x['used_by'])} 要用" if x.get("used_by") else "") + "）" for x in s.get("must_know") or []], "",
+            "**叫法**：" + ("；".join(f"{k}（不叫{'/'.join(v)}）" for k, v in (s.get("terms") or {}).items()) or "—"), "",
+            "| 镜 | 秒 | 节拍 | 逻辑 | 景别/运镜 | 画面 | 台词 | 生成 | 配乐 |", "|---|---|---|---|---|---|---|---|---|"]
     for sh in s.get("shots", []):
         lines = " / ".join(f"{d.get('who')}：{d.get('line')}" for d in sh.get("dialogue", []))
-        rows.append(f"| {sh.get('id')} | {sh.get('seconds')} | {sh.get('beat')} | {sh.get('shot')}/{sh.get('camera')} | "
-                    f"{sh.get('video_prompt', '').replace('|', '/')} | {lines} | {sh.get('mode', 'frames')} {sh.get('gen_seconds')}s | {sh.get('music')} |")
+        logic = sh.get("logic", "") + (f"；必须拍到：{sh['must_show']}" if sh.get("must_show") else "")
+        rows.append(f"| {sh.get('id')} | {sh.get('seconds')} | {sh.get('beat')} | {logic.replace('|', '/')} | "
+                    f"{sh.get('shot')}/{sh.get('camera')} | {sh.get('video_prompt', '').replace('|', '/')} | {lines} | "
+                    f"{sh.get('mode', 'frames')} {sh.get('gen_seconds')}s | {sh.get('music')} |")
     c = s.get("cover", {})
     rows += ["", f"**封面**：{c.get('title')} / {c.get('subtitle')}", "", f"**自检**：{s.get('review_notes')}"]
     return "\n".join(rows)

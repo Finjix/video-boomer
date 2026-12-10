@@ -7,7 +7,11 @@ r"""A drama-ad project folder: the brief, the creative files, generated media an
   analysis/sample.json       the main agent's breakdown of the sample video (reference only, never copied)
   analysis/assets.json       the main agent's description of every asset image (who/what it is, how it can be used)
   concepts.md                divergent concepts (the main agent)
-  review/*.md                the main agent's review notes and logic chain
+  review/*.md                the main agent's review notes; review/viewer.md (written by check) is the script as a
+                             first-time viewer gets it, for a blind read by a fresh subagent, recorded in
+                             review/blind_script.md (images runs only once the current version passed);
+                             review/viewer_final.md (written by review) the same for the cut, recorded in
+                             review/blind_final.md
   script.json                current shot script, written by the main agent (docs/drama-script-spec.md); every
                              checked version is kept as script.v<N>.json
   plates/<location>.png      location plates (Codex image_gen), reused as references for keyframes

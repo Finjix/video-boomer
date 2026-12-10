@@ -11,6 +11,7 @@ docs/drama-script-spec.md) and judges every picture; Gemini only transcribes aud
   python -m boomer.drama analyze NAME            the sample video as 2 fps frame sheets + its dialogue (Gemini ASR),
                                  and the asset list, for the main agent to write analysis/sample.json and assets.json
   python -m boomer.drama check NAME...           mechanical checks + script.md table for review (keeps script.v<N>.json)
+                                 + review/viewer.md, the film as a first-time viewer gets it, for a blind read
   python -m boomer.drama images NAME...          every missing plate, staging master, keyframe and the cover, then
                                  review/keyframes.jpg
   python -m boomer.drama plates|masters|keyframes|clips|qa NAME... [--shots S01 S02] [--force] [--workers 8]
@@ -76,12 +77,18 @@ def _text(path_or_text: str | None) -> str:
 def _print_check(p: Project) -> None:
     p.snapshot_script()
     write(p.path("script.md"), creative.script_markdown(p.script()))
+    write(p.path("review", "viewer.md"), creative.viewer_markdown(p, p.script()))
     problems = creative.check(p)
     print("CHECK:", "ok" if not problems else "\n  " + "\n  ".join(problems))
 
 
 def _generate(a, p: Project, workers: int) -> bool:
     """plates/masters/keyframes/clips/qa/images/cover for one project; prints its results; True when all succeeded."""
+    if a.cmd in ("images", "plates", "masters", "keyframes", "clips", "cover"):
+        problem = creative.blind_problem(p, strict=a.cmd == "images")
+        if problem:
+            print("refused:", problem)
+            return False
     if a.cmd == "cover":
         print(render.cover(p, force=a.force))
         return True

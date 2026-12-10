@@ -17,6 +17,8 @@ from boomer.drama import creative, edit, media
 from boomer.drama.project import Project, read, write
 
 FPS = 2                # frames per second pulled from the cut
+FAST_CPS = 7.0         # heard speech above this is too fast to follow on one hearing (the target is ~5.8-6.5)
+FAST_SUB_CPS = 8.0     # a subtitle shown for less than its length at this reading speed flashes by
 PER_SHEET = 12         # 4 x 3 frames, 6 s of film per sheet
 
 
@@ -63,6 +65,9 @@ def metrics(p: Project, edl: dict, video: Path) -> dict:
             "group_shots": f"{len(group)}/{len(rows)}",
             "heard_cps_median": sorted(rates)[len(rates) // 2] if rates else None,
             "slow_shots": [x["id"] for x in rows if x["heard_cps"] and x["heard_cps"] < 4.5],
+            "fast_shots": [x["id"] for x in rows if x["heard_cps"] and x["heard_cps"] > FAST_CPS],
+            "fast_subs": [f"{a:.1f}s「{text}」{creative.chars(text) / (b - a):.1f} 字/秒" for a, b, text in edit.subtitle_events(edl)
+                          if b > a and creative.chars(text) / (b - a) > FAST_SUB_CPS],
             "sizes": sorted({x["size"] for x in rows}), "ots_shots": [x["id"] for x in rows if x["ots"]],
             "rows": rows}
 
@@ -121,8 +126,34 @@ CHECKLIST = """## 主审逐张看联系表（必做）
    卡顿、静帧；跳切导致动作突变；构图和剧情不符；背景和飘雪真的在动（相邻几格雪花位置完全不变就是静止）；背景群演、
    路人、窗内人物没有全程定格；每镜的运镜真的拍出来了（做完整、方向对）；画面抖动、闪烁、突然跳变、运动中变形、穿模（2 帧看不清的地方按每秒 4–6 帧细看，有 bug 就回片段重拍）；过肩镜头前景肩背虚化、没挡住说话人的脸；封面帧。
 2. 节奏和投放逻辑：前 3 秒钩子成立；没有拖沓、没人说话的空镜头；多人同框够多；景别、机位、运镜和衔接每一处都有动机、看得出设计，不乱用也不平；有示例视频时，拍法对照示例的镜头语言（analysis/sample.json）；
-   剧情链条按方向走完、好懂；因果成立：每句台词对得上画面里的动作，面板和屏幕状态按动作顺序变，数字前后一致，人物不瞬移。
-3. 声音：下面逐镜听台词列出的疑点逐条核实（台词和字幕一致、首字和尾字完整）；BGM 不盖台词，音量没有突变。"""
+   剧情链条按方向走完；因果成立：每句台词对得上画面里的动作，面板和屏幕状态按动作顺序变，数字前后一致，人物不瞬移。
+3. 剧情看得懂（按 12 岁小孩的标准）：每镜 `logic` 和 `must_show` 要交代的那件事在成片里真的拍到了、留住了、2 帧/秒看得清（没拍到就回片段重拍，剪掉了就用 override 的 `keep` 保住）；
+   `must_know` 每一条都在成片里交代了（台词那条在字幕里，画面那条在联系表里）；屏幕和面板上推动剧情的字读得清、数字对；结尾回应了开头的麻烦。
+   以成片盲看的复述为准，不以自己读着顺为准。
+4. 声音：下面逐镜听台词列出的疑点逐条核实（台词和字幕一致、首字和尾字完整）；BGM 不盖台词，音量没有突变。"""
+
+
+BLIND_FINAL = """# 成片盲看材料（给不带上下文的子代理）
+
+你是第一次在手机上刷到这条短视频的普通观众，理解水平按 12 岁小孩算。你只知道一件事：这是冰雪末日生存经营游戏《无尽冬日》的真人短剧广告。
+你能看的只有两样东西，这就是观众得到的全部信息：
+1. 成片联系表（下面按顺序列出，每秒 2 帧，每张 12 格 = 6 秒，每格角上标了成片时间和镜头号）：用 Read 逐张看完。
+2. 字幕文件（台词和出现时间）。
+不要打开项目里的任何其他文件（脚本、方案、审阅记录都不许看，也不要列目录），看了这次盲看就作废。
+
+请回答（用中文，诚实，不要替片子圆）：
+1. 用 3–6 句大白话复述故事：谁、想要什么、遇到什么麻烦、做了什么、结果怎样。
+2. 让你疑惑的地方，写成片时间和镜头号：这是谁、和谁什么关系、为什么这样、刚才怎么了、东西从哪来的、台词说的和画面对不上、前后对不上、结尾和开头的麻烦有什么关系。
+3. 12 岁小孩听不懂或要想一下才懂的台词，写原因（成语、书面语、谐音、网络梗、反话、省略太多、指代不清、术语、数字不知道指什么）。
+4. 看懂程度 1–5 分（5 = 每一步都知道为什么）。
+"""
+
+
+def viewer_final(p: Project, sheets: list[Path]) -> Path:
+    """review/viewer_final.md: the brief for a blind view of the cut -- only its frame sheets and subtitles."""
+    srt = p.path("final", f"{p.name}.srt")
+    return write(p.path("review", "viewer_final.md"), BLIND_FINAL + "\n联系表：\n" + "\n".join(f"- {s}" for s in sheets)
+                 + f"\n\n字幕：{srt}\n")
 
 
 def listen_shots(p: Project, video: Path, edl: dict, workers: int = 8) -> list[dict]:
@@ -161,7 +192,7 @@ def run(p: Project, video: Path | None = None, listen: bool = True) -> dict:
     video = video or p.path("final", f"{p.name}_{p.brief['aspect'].replace(':', 'x')}.mp4")
     timeline = _timeline(edl)
     sheets = frames_and_sheets(p, video, timeline)
-    result = {"video": str(video), "sheets": [str(s) for s in sheets]}
+    result = {"video": str(video), "sheets": [str(s) for s in sheets], "viewer": str(viewer_final(p, sheets))}
     with ThreadPoolExecutor(max_workers=1) as pool:
         heard = pool.submit(listen_shots, p, video, edl) if listen else None
         result["metrics"] = metrics(p, edl, video)
@@ -180,11 +211,15 @@ def markdown(r: dict) -> str:
            f"- 时长 {m['duration']}s / 上限 {m['limit']}s：{'OK' if m['within_limit'] else '超时'}",
            f"- 镜头 {m['shots']} 个，平均 {m['avg_shot']}s；多人同框 {m['group_shots']}",
            f"- 无台词镜头 {len(m['silent_shots'])} 个（{', '.join(m['silent_shots']) or '无'}），共 {m['silent_seconds']}s",
-           f"- 听感语速中位数 {m['heard_cps_median']} 字/秒；偏慢（<4.5）：{', '.join(m['slow_shots']) or '无'}",
+           f"- 听感语速中位数 {m['heard_cps_median']} 字/秒；偏慢（<4.5）：{', '.join(m['slow_shots']) or '无'}；"
+           f"偏快（>{FAST_CPS:g}，听一遍跟不上）：{', '.join(m.get('fast_shots', [])) or '无'}",
+           f"- 字幕一闪而过（>{FAST_SUB_CPS:g} 字/秒）：{'；'.join(m.get('fast_subs', [])) or '无'}",
            f"- 景别 {len(m['sizes'])} 种（{'、'.join(m['sizes'])}）；过肩 {len(m['ots_shots'])} 镜",
            f"- 切点：{'clean' if not r['cuts'] else '; '.join(r['cuts'])}",
            f"- 台词完整（切点不压在人声上）：{'clean' if not r.get('speech_cuts') else '; '.join(r['speech_cuts'])}",
-           f"- 抽帧（每秒 2 帧）联系表：{len(r['sheets'])} 张，review/final_sheet_*.jpg（主审须逐张看完）", "",
+           f"- 抽帧（每秒 2 帧）联系表：{len(r['sheets'])} 张，review/final_sheet_*.jpg（主审须逐张看完）",
+           f"- 成片盲看（必做，交付前）：开一个不带上下文的新子代理，只让它读 review/viewer_final.md 并按里面的说明作答；"
+           f"复述和 story、must_know 对不上的地方都要改，记进 review/blind_final.md", "",
            CHECKLIST, ""]
     heard = r.get("listen") or []
     if heard:

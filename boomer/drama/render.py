@@ -451,6 +451,12 @@ def _style_tail(shots: list[dict], multi: bool = False, move: str = "") -> str:
             + BG_MOVING + (SNOW_MOVING if snowy else "") + EXTRAS_MOVING + pace + "保留环境音（风雪声等）；画面中不要出现字幕或任何新增文字。")
 
 
+def must_show(shot: dict) -> str:
+    """The plot event a shot exists for (a cause, a change, a reveal), stated first so Magi does not lose it among the
+    background, acting and staging notes: in the long prompts it is the action that went missing or half-done."""
+    return f"本镜必须拍清楚：{shot['must_show']}（动作完整做完、幅度大、一眼看得清）。"
+
+
 def video_prompt(p: Project, s: dict, shot: dict) -> str:
     """The prompt of a shot generated alone."""
     move = (f"镜头：{shot.get('shot', '')}，运镜：{shot['camera']}，从首帧构图开始，按写的顺序做完整，运动平稳连贯、不抖、"
@@ -462,11 +468,12 @@ def video_prompt(p: Project, s: dict, shot: dict) -> str:
     if shot.get("background") or loc.get("background_motion"):
         acting += f"背景（全程在动）：{shot.get('background') or loc['background_motion']}\n"
     tail = _style_tail([shot], move=move)
+    first = must_show(shot) + "\n" if shot.get("must_show") else ""
     if shot.get("mode") == "reference":
         cast = _cast_map(p, s)
         legend = "；".join(f"参考图{i + 1}是{cast[w]['look_zh']}（{cast[w]['name']}）" for i, w in enumerate(shot.get("cast", [])))
-        return f"{legend}。\n{shot['video_prompt']}\n{acting}{tail}"
-    return f"{shot['video_prompt']}\n{acting}{tail}"
+        return f"{legend}。\n{first}{shot['video_prompt']}\n{acting}{tail}"
+    return f"{first}{shot['video_prompt']}\n{acting}{tail}"
 
 
 # A clip group is several consecutive shots of one location generated as ONE Magi clip with timed hard cuts, then split
@@ -573,7 +580,7 @@ def group_prompt(p: Project, s: dict, g: dict) -> str:
         part = f"镜头{k}（{a:g}–{b:g}秒）：{x.get('shot', '')}"
         if x.get("camera"):
             part += f"，运镜：{x['camera']}"
-        part += f"。{x.get('video_prompt', '')}"
+        part += "。" + (must_show(x) if x.get("must_show") else "") + x.get("video_prompt", "")
         if x.get("background"):
             part += f" 背景（在动）：{x['background']}"
         if x.get("acting"):
