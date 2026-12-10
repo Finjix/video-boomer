@@ -16,10 +16,11 @@ import json
 import re
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from boomer.drama import creative, media
-from boomer.drama.project import ASSETS, PROJECTS, Project, read, write
+from boomer.drama.project import ASSETS, Project, cache_dir, read, write
 
 FPS = 25
 SAMPLE_RATE = 44100
@@ -216,6 +217,7 @@ def _fit(p: Project, edl: dict, keep: set = frozenset()) -> None:
         factor = talk_len / max(talk_len - over, 0.1)          # scale every dialogue shot alike, each capped
         for r in talk:
             r["speed"] = round(min(MAX_SPEED, max(r.get("speed", 1.0), r.get("speed", 1.0) * factor)), 4)
+            r["shot_speed"] = round(r["speed"] / FINAL_SPEED, 4)
     for silent_first in (True, False):
         for r in sorted(edl["shots"], key=lambda r: -span(r)):
             over = total_seconds(edl) - limit
@@ -375,6 +377,12 @@ def render_audio(p: Project, edl: dict) -> Path:
     head = 1 / FPS if edl.get("cover_frame") else 0.0
     inputs, chains, labels = [], [], []
     t0 = head
+
+    def measure(r: dict) -> dict | None:              # every shot's loudness, measured side by side
+        clip = p.path(r["clip"])
+        return _loudness(clip, _measure_window(clip, r["in"], r["out"])) if media.has_audio(clip) else None
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        loudness = list(pool.map(measure, shots))
     for i, r in enumerate(shots):
         clip = p.path(r["clip"])
         d = span(r)
@@ -383,8 +391,8 @@ def render_audio(p: Project, edl: dict) -> Path:
         tail = 0.0 if last and not edl.get("tail") else AUDIO_TAIL
         src_end = min(r.get("audio_end", r["out"] + tail * speed), r["out"] + tail * speed)
         ext = round((src_end - r["in"]) / speed, 4)               # timeline length including the L-cut tail
-        if media.has_audio(clip):
-            m = _loudness(clip, _measure_window(clip, r["in"], r["out"]))
+        m = loudness[i]
+        if m is not None:
             target, cap = (DIALOGUE_LUFS, 12.0) if r["subs"] else (AMBIENT_LUFS, 3.0)
             gain = target - float(m["input_i"]) if m["input_i"] not in ("-inf", "inf") else 0.0
             gain = max(-18.0, min(gain, cap))
@@ -446,6 +454,9 @@ def render(p: Project, out_name: str | None = None) -> Path:
     edl = read(p.path("edl.json"))
     w, h = p.size
     aspect = p.brief["aspect"]
+    if edl.get("cover_frame") and not p.path("cover.png").exists():
+        # the sound and subtitles start one frame in for the cover frame; without it they would run a frame late
+        raise FileNotFoundError(f"{p.path('cover.png')} missing: run `cover {p.name}` first")
     p.path("final").mkdir(parents=True, exist_ok=True)
     ass, _ = write_subs(p, edl)
     mix = render_audio(p, edl)
@@ -480,7 +491,7 @@ def render(p: Project, out_name: str | None = None) -> Path:
         labels.append(f"[v{i}]")
     snow_windows = _snow_windows(p, edl)
     if snow_windows:
-        inputs += ["-stream_loop", "-1", "-i", str(media.snow_layer(SNOW_CACHE / f"snow_{w}x{h}.mp4", (w, h)))]
+        inputs += ["-stream_loop", "-1", "-i", str(media.snow_layer(cache_dir() / f"snow_{w}x{h}.mp4", (w, h)))]
         snow_idx = n_in() - 1
     inputs += ["-i", str(WARNING[aspect])]
     warn_idx = n_in() - 1
@@ -522,7 +533,6 @@ def render(p: Project, out_name: str | None = None) -> Path:
     return dst
 
 
-SNOW_CACHE = PROJECTS / "_cache"     # the generated snow matte is reused by every project
 
 
 def is_snowy(p: Project, shot: dict) -> bool:
@@ -535,7 +545,6 @@ def is_snowy(p: Project, shot: dict) -> bool:
 def _snow_windows(p: Project, edl: dict) -> list[tuple[float, float]]:
     """Timeline spans that get the composited snow: only rows (or overrides) with "snow_fx": true. It is a last resort
     for a shot whose snow Magi left frozen; a film-wide snow layer reads as overdone (user feedback). Neighbouring spans merge; the last one runs through the end hold."""
-    script = {s["id"]: s for s in p.script()["shots"]}
     t = 1 / FPS if edl.get("cover_frame") else 0.0
     spans = []
     for k, r in enumerate(edl["shots"]):
@@ -569,13 +578,14 @@ def check_speech_cuts(p: Project, edl: dict | None = None) -> list[str]:
     """Dialogue clipped at a cut: voice still going at a shot's out-point (or already going at its in-point), and voice
     that runs to the very end of the generated clip (the generation itself cut the word: regenerate with +1 s)."""
     edl = edl or read(p.path("edl.json"))
-    problems = []
+    problems, decoded = [], {}
     for r in edl["shots"]:
         if not r.get("subs"):
             continue
         clip = p.path(r["clip"])
-        levels = media.energy(clip)
-        dur = media.duration(clip)
+        if clip not in decoded:                     # jump-cut pieces share a clip
+            decoded[clip] = media.energy(clip), media.duration(clip)
+        levels, dur = decoded[clip]
         if r["out"] < dur - 0.02 and media.voiced(levels, r["out"] - 0.04, min(dur, r["out"] + 0.2)):
             # how far the voice goes on past the cut, against what the L-cut tail still lets through
             stops = media.speech_bounds(levels, r["out"] - 0.04, r["out"])[1]

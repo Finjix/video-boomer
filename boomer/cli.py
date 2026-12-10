@@ -8,7 +8,7 @@
   python -m boomer frames first.png [last.png] [--prompt "..."]
   python -m boomer image "prompt" [--image ref.png ...] [--aspect 9:16]   (Codex image_gen, ChatGPT login)
 Video: --duration 4-30 --aspect 16:9 --no-audio --enhance (prompt enhancement is off by default)
-Video: --out DIR --no-wait; image: --out FILE.png or DIR
+Video: --out DIR --no-wait; image: --out FILE.png or DIR (without --out: --data DIR or VIDEO_BOOMER_DATA, + /output)
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from pathlib import Path
 from lumos_api import credentials, lumos, net
 
 from boomer import codex_image
-from boomer.common import data_dir
+from boomer.common import data_dir, use_data_dir
 
 
 def _uploads(paths, kind):
@@ -60,7 +60,8 @@ def main() -> None:
         p.add_argument("--aspect", default="16:9", choices=lumos.MAGI_ASPECTS)
         p.add_argument("--no-audio", action="store_true", help="do not generate audio")
         p.add_argument("--enhance", action="store_true", help="turn on Lumos prompt enhancement (off by default)")
-        p.add_argument("--out", default=str(data_dir() / "output")); p.add_argument("--timeout", type=float, default=3600)
+        p.add_argument("--out", help="download folder (default: DATA/output)"); p.add_argument("--data")
+        p.add_argument("--timeout", type=float, default=3600)
         p.add_argument("--no-wait", action="store_true")
         return p
 
@@ -69,12 +70,17 @@ def main() -> None:
     image = sub.add_parser("image", help="Codex image_gen text/image to image")
     image.add_argument("prompt"); image.add_argument("--image", nargs="*")
     image.add_argument("--aspect", default="1:1", choices=codex_image.ASPECTS)
-    image.add_argument("--out", default=str(data_dir() / "output")); image.add_argument("--timeout", type=float, default=1200)
+    image.add_argument("--out", help="FILE.png or folder (default: DATA/output)"); image.add_argument("--data")
+    image.add_argument("--timeout", type=float, default=1200)
     i2v = generation("i2v"); i2v.add_argument("prompt"); i2v.add_argument("--image", nargs="+", required=True)
     i2v.add_argument("--audio", nargs="*")
     frames = generation("frames"); frames.add_argument("first"); frames.add_argument("last", nargs="?")
     frames.add_argument("--prompt", default="")
     args = parser.parse_args()
+    if getattr(args, "data", None):
+        use_data_dir(args.data)
+    if hasattr(args, "out") and not args.out:
+        args.out = str(data_dir() / "output")      # no fixed default: --out, --data or VIDEO_BOOMER_DATA
     try:
         if args.command == "login":
             from lumos_api import login as qr

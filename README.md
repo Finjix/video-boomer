@@ -19,35 +19,38 @@ python -m boomer auth           # 查看登录状态（登录由 lumos-api 包�
 python -m boomer v2v "提示词" --video src.mp4 --duration 5 --aspect 9:16
 python -m boomer i2v "提示词" --image a.png b.png [--audio voice.mp3]
 python -m boomer frames first.png last.png --prompt "提示词"
-python -m boomer image "提示词" [--image ref.png] --aspect 9:16 [--out out.png]
+python -m boomer image "提示词" [--image ref.png] --aspect 9:16 --data D:\工作目录 [--out out.png]
 python -m boomer status <generation_id>
 ```
-生成命令会上传素材、提交、轮询并把结果下载到数据目录的 `output/`（见下文“数据目录”）；`--no-wait` 只提交。视频选项：`--no-audio`、`--enhance`（提示词优化默认关闭）。`image` 调用 Codex 生图（约 1 分钟一张），输出按画幅居中裁成精确比例；找不到 Codex 时用环境变量 `CODEX_EXE` 指向 `codex.exe`（默认用 PATH 上的 `codex`，或已安装的 Codex 应用里最新版本自带的那个）。
+生成命令会上传素材、提交、轮询并把结果下载到工作目录的 `output/`（工作目录用 `--data DIR` 指定，`--out` 可改输出路径）；`--no-wait` 只提交。视频选项：`--no-audio`、`--enhance`（提示词优化默认关闭）。`image` 调用 Codex 生图（约 1 分钟一张），输出按画幅居中裁成精确比例；找不到 Codex 时用环境变量 `CODEX_EXE` 指向 `codex.exe`（默认用 PATH 上的 `codex`，或已安装的 Codex 应用里最新版本自带的那个）。
 
 接口细节和实测特性（同期声、25fps 重复帧、片尾静止帧等）见 [docs/lumos-magi2.md](docs/lumos-magi2.md)。`probe/` 中是探测脚本：`drive.py` 驱动页面并拦截提交请求（不消耗额度），`capture.py` 记录页面接口调用。
 
 ## AI 剧情买量视频工作流
 
-流程：给出方向 → Gemini-neon 发散创意并写分镜，主 agent 审阅 → Codex image_gen 生成场景空镜、首帧关键帧和封面 → Magi-2 首帧生视频（含同期声；同一地点连续的镜头合成一次生成，再按硬切切开）→ Gemini 质检和对齐台词 → ffmpeg 合成成片 → 每秒 2 帧抽帧终审。成片规格：≤50 秒（剧情多长就多长），整体 1.1 倍速，1080p，25fps，CRF 22，AAC 192kbps 44.1kHz，-12 LUFS；带字幕、警示语贴片和 BGM，封面内嵌。转横竖版按原脚本用另一画幅重新生成（`variant` 命令），剧情、台词和 BGM 不变；横竖版可以并发出。
+流程：给出方向 → Gemini-neon 发散创意并写分镜，主 agent 审阅 → Codex image_gen 生成场景空镜、首帧关键帧和封面 → Magi-2 首帧生视频（含同期声；同一地点连续的镜头合成一次生成，再按硬切切开）→ Gemini 质检和对齐台词（每组生成完就质检）→ ffmpeg 合成成片 → 每秒 2 帧抽帧终审（含逐镜听台词）。成片规格：≤50 秒（剧情多长就多长），整体 1.1 倍速，1080p，25fps，CRF 22，AAC 192kbps 44.1kHz，-12 LUFS；带字幕、警示语贴片和 BGM，封面内嵌。转横竖版按原脚本用另一画幅重新生成（`variant` 命令，Gemini 只改构图字段），剧情、台词和 BGM 不变；横竖版可以并发出。
 
 ```
 python -m boomer.drama new demo --direction D:\方向.txt --sample-video D:\示例视频.mp4 --assets D:\角色 --aspect 16:9
 python -m boomer.drama analyze demo
 python -m boomer.drama concepts demo
-python -m boomer.drama script demo --concept C1 --notes-file <data_dir>\demo\review\concepts.md
-python -m boomer.drama plates demo && python -m boomer.drama keyframes demo && python -m boomer.drama cover demo
-python -m boomer.drama clips demo && python -m boomer.drama qa demo
-python -m boomer.drama edl demo && python -m boomer.drama final demo   # final 之后自动做每秒 2 帧的成片审核（review）
+python -m boomer.drama script demo --concept C1 --notes-file D:\工作目录\demo\review\concepts.md
+python -m boomer.drama variant demo demo_v --aspect 9:16   # 要竖版时：复制脚本并按 9:16 改构图
+python -m boomer.drama images demo demo_v      # 空镜、首帧、封面一次画完，生成 review/keyframes.jpg
+python -m boomer.drama clips demo demo_v       # 片段组生成、切开，并逐镜质检
+python -m boomer.drama edl demo demo_v
+python -m boomer.drama final demo demo_v       # 渲染，并自动做成片审核（review）
 ```
+每条命令都要加 `--data D:\工作目录`（上面为简洁省略了），或者把项目写成完整路径。生成和剪辑命令可以一次写多个项目（一条片的两个画幅、或一批片），它们并发运行、共用 `--workers`。
 
 - 完整步骤和各环节的审阅要点见 [.claude/skills/drama-ad/SKILL.md](.claude/skills/drama-ad/SKILL.md)。
 - 创作规范见 [docs/drama-playbook.md](docs/drama-playbook.md)。
-- 数据目录：项目、临时文件和成片都在 `<data_dir>/<name>/` 下（`%APPDATA%\video-boomer\settings.json` 的 `data_dir`，本机为 `D:\ai 成片`；环境变量 `VIDEO_BOOMER_DATA` 可覆盖），不放进仓库。`final` 还会把成片复制一份放在数据目录根下，方便查看。
+- 工作目录：没有固定位置，每次由用户指定。项目、临时文件和成片都在 `<工作目录>/<name>/` 下，不放进仓库。每条命令加 `--data <工作目录>`，或者把项目写成完整路径（`D:\工作目录\demo`，工作目录取它的上一级），也可以设环境变量 `VIDEO_BOOMER_DATA`；都没给时命令报错退出。`final` 还会把成片复制一份放在工作目录根下，方便查看。
 - 仓库是公开的：团队内部资料（飞书内部文档、组长反馈）提炼的经验只放在本机的 `%APPDATA%\video-boomer\playbook-private.md`，Gemini 会自动读到，不要写进仓库。
 
 资源：
 - 字体：思源黑体 SC Heavy（SIL OFL）。
 - 警示语贴片：`assets/overlay/`。
-- BGM：仓库不带曲库。每个项目用用户提供的曲目，或现找免费开源曲目（CC0 优先，CC BY 需署名），放在 `<data_dir>/<name>/bgm/`，授权记录在同目录 `library.json`。
+- BGM：仓库不带曲库。每个项目用用户提供的曲目，或现找免费开源曲目（CC0 优先，CC BY 需署名），放在 `<工作目录>/<name>/bgm/`，授权记录在同目录 `library.json`。
 - 成片台词里至少提到一次「无尽冬日」（哪一镜都行），结尾不固定口号镜头。
 - Gemini-neon key：`python -m boomer gemini-key <key>`（DPAPI 加密存储），也可以用环境变量 `GEMINI_NEON_KEY` 提供。

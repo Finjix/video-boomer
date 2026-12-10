@@ -16,21 +16,30 @@ def home() -> Path:
     return (Path(base) if base else Path.home() / ".config") / "video-boomer"
 
 
-def settings() -> dict:
-    """Per-user settings in <home>/settings.json (e.g. {"data_dir": "D:\test"})."""
-    try:
-        return read(home() / "settings.json")
-    except FileNotFoundError:
-        return {}
+DATA_ENV = "VIDEO_BOOMER_DATA"
+
+
+class NoDataDir(SystemExit):
+    pass
 
 
 def data_dir() -> Path:
-    """Where generated media lives (drama projects, downloads, scratch files): never inside the repository.
+    """The work folder of this run (drama projects, downloads, scratch files), never inside the repository.
 
-    VIDEO_BOOMER_DATA overrides the `data_dir` setting; without either it falls back to the repository's
-    ignored folders, so a fresh checkout still works."""
-    configured = os.environ.get("VIDEO_BOOMER_DATA") or settings().get("data_dir")
-    return Path(configured).resolve() if configured else Path(__file__).resolve().parents[1] / "projects"
+    There is no fixed default: the user names it for every job. The commands take it as `--data DIR` (which sets
+    VIDEO_BOOMER_DATA for this process and its children), or from a project given as a full path (its parent)."""
+    configured = os.environ.get(DATA_ENV)
+    if not configured:
+        raise NoDataDir("no work folder: pass --data D:\\folder (or set VIDEO_BOOMER_DATA, or give the project "
+                        "as a full path such as D:\\folder\\NAME)")
+    return Path(configured).resolve()
+
+
+def use_data_dir(folder: str | Path) -> Path:
+    """Make `folder` this run's work folder (inherited by child processes)."""
+    path = Path(folder).resolve()
+    os.environ[DATA_ENV] = str(path)
+    return path
 
 
 def read(path: Path):

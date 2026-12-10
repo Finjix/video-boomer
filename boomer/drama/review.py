@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from boomer import gemini
@@ -126,26 +127,84 @@ def frames_and_sheets(p: Project, video: Path, timeline) -> list[Path]:
     return sheets
 
 
+# Gemini is not told the expected line: given it, it writes the line back whether or not it was said (it did so for a
+# clip of pure test tones). It transcribes blind; the comparison with the subtitles is done here.
+LISTEN_PROMPT = """这是《无尽冬日》（冰雪末日生存游戏：熔炉、幸存者、领主、营地）买量短剧成片里一个镜头的音频，只有这一个镜头，
+从它的第一帧到切走的那一帧。逐字转写听到的中文台词（只写真的听到的字，听不清的字用 ? 代替，没有人说话就写空字符串），
+并判断：第一个字是否完整（声母没被切掉）、最后一个字是否说完（没有被切掉半个字、没有戛然而止）。背景人声、喘气、欢呼不算台词。
+只输出 JSON：{"heard":"","first_word_ok":true,"last_word_ok":true,"note":""}"""
+MATCH = 0.75           # heard vs subtitle similarity (characters) below this is flagged
+
+
+def listen(p: Project, video: Path, edl: dict, workers: int = 8) -> list[dict]:
+    """Each dialogue shot's own stretch of the final mix, transcribed blind on its own (several clips in one Gemini
+    request get mixed up) and compared with its subtitles: is every line there, the first and the last word whole?
+    Leads to verify by ear, like Gemini's other findings."""
+    from difflib import SequenceMatcher
+    folder = p.path("review", "final_audio")
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(parents=True)
+    todo = [(a, b, r) for a, b, r in _timeline(edl) if r.get("subs")]
+
+    def one(item) -> dict:
+        a, b, r = item
+        clip = media.audio_proxy(video, folder / f"{r['id']}.mp3", start=a, length=b - a + 0.08)
+        expect = " ".join(x["text"] for x in r["subs"])
+        row = {"id": r["id"], "start": round(a, 2), "expect": expect}
+        try:
+            row.update(gemini.generate([LISTEN_PROMPT, clip], json_out=True, thinking="low"))
+        except Exception as error:        # one failed request should not cost the whole review
+            row["error"] = str(error)[:200]
+            return row
+        said, want = creative.spoken(str(row.get("heard", ""))), creative.spoken(expect)
+        row["match"] = round(SequenceMatcher(None, want, said).ratio(), 2) if want else 1.0
+        row["suspect"] = (row["match"] < MATCH or row.get("first_word_ok") is False
+                          or row.get("last_word_ok") is False or (want[-1:] not in said[-2:] if said else True))
+        return row
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(one, todo))
+
+
 def run(p: Project, video: Path | None = None, ask_gemini: bool = True) -> dict:
+    """The review of a final cut. The Gemini requests (the whole-film pass and one per dialogue shot) are sent first and
+    run while the local checks (metrics, cut and speech checks) are computed."""
     edl = read(p.path("edl.json"))
     video = video or p.path("final", f"{p.name}_{p.brief['aspect'].replace(':', 'x')}.mp4")
     timeline = _timeline(edl)
-    m = metrics(p, edl, video)
     sheets = frames_and_sheets(p, video, timeline)
-    result = {"video": str(video), "metrics": m, "sheets": [str(s) for s in sheets],
-              "cuts": edit.check_cuts(p, video), "speech_cuts": edit.check_speech_cuts(p, edl)}
-    if ask_gemini:
-        summary = "\n".join(f"{r['id']} {r['start']:.1f}s 起 {r['seconds']:.1f}s {r['size']}{'过肩' if r['ots'] else ''} "
-                            f"运镜{r['moves']} 同框{r['cast_in_frame']}人 "
-                            + ("有台词" if r["talks"] else "无台词") for r in m["rows"])
-        audio = media.audio_proxy(video, p.path("review", "final_audio.mp3"))
-        direction = " ".join(p.brief.get("direction", "").split())[:600]
-        result["gemini"] = gemini.generate([REVIEW_PROMPT.format(summary=summary, direction=direction), *sheets, audio],
-                                           json_out=True,
-                                           thinking="high")
+    result = {"video": str(video), "sheets": [str(s) for s in sheets]}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        if ask_gemini:
+            audio = media.audio_proxy(video, p.path("review", "final_audio.mp3"))
+            direction = " ".join(p.brief.get("direction", "").split())[:600]
+            whole = pool.submit(lambda: gemini.generate(
+                [REVIEW_PROMPT.format(summary=_summary(p, edl), direction=direction), *sheets, audio],
+                json_out=True, thinking="high"))
+            heard = pool.submit(listen, p, video, edl)
+        result["metrics"] = metrics(p, edl, video)
+        result["cuts"] = edit.check_cuts(p, video)
+        result["speech_cuts"] = edit.check_speech_cuts(p, edl)
+        if ask_gemini:
+            result["listen"] = heard.result()
+            try:
+                result["gemini"] = whole.result()
+            except Exception as error:
+                result["gemini_error"] = str(error)[:300]
     write(p.path("review", "final_review.json"), result)
     write(p.path("review", "final_review.md"), markdown(result))
     return result
+
+
+def _summary(p: Project, edl: dict) -> str:
+    """The cut, shot by shot, for Gemini's whole-film pass (from the script and the EDL; no video analysis)."""
+    script = {s["id"]: s for s in p.script()["shots"]}
+    out = []
+    for a, b, r in _timeline(edl):
+        shot = script.get(r["id"].split(".")[0], {})
+        out.append(f"{r['id']} {a:.1f}s 起 {b - a:.1f}s {creative.shot_size(shot)}{'过肩' if '过肩' in shot.get('shot', '') else ''} "
+                   f"运镜{'/'.join(sorted(creative.camera_moves(shot))) or '固定'} 同框{len(set(shot.get('cast', [])))}人 "
+                   + ("有台词" if r["subs"] else "无台词"))
+    return "\n".join(out)
 
 
 def markdown(r: dict) -> str:
@@ -162,11 +221,26 @@ def markdown(r: dict) -> str:
            f"- 切点：{'clean' if not r['cuts'] else '; '.join(r['cuts'])}",
            f"- 台词完整（切点不压在人声上）：{'clean' if not r.get('speech_cuts') else '; '.join(r['speech_cuts'])}",
            f"- 抽帧（每秒 2 帧）联系表：{len(r['sheets'])} 张，review/final_sheet_*.jpg（主审须逐张看完）", ""]
+    heard = r.get("listen") or []
+    if heard:
+        flagged = [x for x in heard if x.get("error") or x.get("suspect")]
+        out += [f"## 逐镜听台词（成片按镜头切出音频，不给字幕单独转写，再和字幕对比；review/final_audio/*.mp3）："
+                f"{len(flagged)}/{len(heard)} 镜有疑点",
+                "疑点要自己听那一段核实（同音字、背景人声、拖长的尾音常被误报）。", ""]
+        out += [f"- {x['id']}（{x['start']}s）字幕「{x['expect']}」听到「{x.get('heard', '')}」"
+                + (f" 相似度 {x['match']}" if "match" in x else "")
+                + ("" if x.get("first_word_ok", True) else "；首字不完整")
+                + ("" if x.get("last_word_ok", True) else "；尾字被切")
+                + (f"；{x['note']}" if x.get("note") else "") + (f"；请求失败 {x['error']}" if x.get("error") else "")
+                for x in flagged]
+        out.append("")
     g = r.get("gemini") or {}
     if g:
         out += [f"## Gemini 意见（逐条核实后再改）", f"节奏：{g.get('pace_verdict')}；钩子：{g.get('hook_ok')}；总评：{g.get('overall')}", ""]
         out += [f"- [{i.get('severity')}] {i.get('time')} {i.get('shot')} {i.get('kind')}：{i.get('what')} → {i.get('fix')}"
                 for i in g.get("issues", [])]
+    if r.get("gemini_error"):
+        out += ["", f"Gemini 整片审核失败：{r['gemini_error']}（重跑 review）"]
     out += ["", "| 镜 | 起 | 秒 | 速度 | 景别 | 运镜 | 同框 | 台词 | 语速 |", "|---|---|---|---|---|---|---|---|---|"]
     out += [f"| {x['id']} | {x['start']} | {x['seconds']} | {x['speed']} | {x['size']}{'(过肩)' if x['ots'] else ''} | "
             f"{x['moves']} | {x['cast_in_frame']} | {'有' if x['talks'] else '—'} | {x['heard_cps'] or ''} |" for x in m["rows"]]

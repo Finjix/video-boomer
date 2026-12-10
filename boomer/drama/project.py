@@ -1,6 +1,7 @@
 r"""A drama-ad project folder: the brief, the creative files, generated media and the final cut.
 
-<data_dir>/<name>/   (data_dir: VIDEO_BOOMER_DATA or %APPDATA%\video-boomer\settings.json)
+<work folder>/<name>/   (the work folder is named for each job: --data DIR / VIDEO_BOOMER_DATA, or a project
+                         given as a full path; see boomer.common.data_dir)
   brief.json                 inputs: direction text, aspect, length limit, sample video/script, asset images
   analysis/sample.json       Gemini breakdown of the sample video (reference only, never copied)
   analysis/assets.json       Gemini description of every asset image (who/what it is, how it can be used)
@@ -9,8 +10,11 @@ r"""A drama-ad project folder: the brief, the creative files, generated media an
   script.json                current shot script (older versions: script.v<N>.json)
   plates/<location>.png      location plates (Codex image_gen), reused as references for keyframes
   keyframes/<shot>.png       first frames (Codex image_gen, character sheets + plate as references)
-  clips/<shot>.mp4           Magi-2 clips (+ <shot>.qa.json speech timing and checks)
+  clips/<shot>.mp4           Magi-2 clips (+ <shot>.qa.json speech timing and checks, <shot>.src.json when cut out
+                             of a clip group, <shot>.first.png when a solo re-shoot starts from the old clip's opening)
+  clips/groups/              clip-group generations, their prompts and cut reports
   cover.png                  cover (Codex image_gen)
+  review/keyframes.jpg       plates, keyframes and cover on one sheet
   edl.json                   edit decision list: trims and subtitles per shot (editable)
   final/                     the deliverables
   state.json                 generation ids, so an interrupted run can pick up its submissions
@@ -21,24 +25,66 @@ import json
 import os
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from boomer.common import data_dir
 
 ROOT = Path(__file__).resolve().parents[2]
-PROJECTS = data_dir()             # VIDEO_BOOMER_DATA or settings.json "data_dir", never the repository
 ASSETS = ROOT / "assets"
 ASPECTS = {"16:9": (1920, 1080), "9:16": (1080, 1920)}
 _STATE_LOCK = threading.Lock()
 
 
+def cache_dir() -> Path:
+    """Shared by the work folder's projects: snow matte, light copies of big reference images."""
+    return data_dir() / "_cache"
+
+
+@contextmanager
+def file_lock(path: Path, timeout: float = 120):
+    """Exclusive across processes (e.g. `keyframes` and `cover` running side by side on one project); the OS drops
+    it if the process dies. Not re-entrant: callers also hold a thread lock."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as stream:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                stream.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"another process holds {path}") from None
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            stream.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(stream, fcntl.LOCK_UN)
+
+
 def read(path: Path, default=None):
-    try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        if default is not None:
-            return default
-        raise
+    for attempt in range(20):       # Windows briefly refuses the open while another process replaces the file
+        try:
+            return json.loads(Path(path).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            if default is not None:
+                return default
+            raise
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.05)
 
 
 def write(path: Path, value) -> Path:
@@ -61,7 +107,7 @@ def write(path: Path, value) -> Path:
 class Project:
     def __init__(self, name_or_path: str | Path):
         path = Path(name_or_path)
-        self.dir = path if path.is_absolute() or path.exists() else PROJECTS / str(name_or_path)
+        self.dir = path.resolve() if path.is_absolute() or path.exists() else data_dir() / str(name_or_path)
         self.name = self.dir.name
 
     def path(self, *parts) -> Path:
@@ -92,7 +138,9 @@ class Project:
         return read(self.path("state.json"), {})
 
     def remember(self, key: str, value) -> None:
-        with _STATE_LOCK:
+        """Read-modify-write of one state.json key, locked across threads and processes: two commands on one
+        project (keyframes + cover, clips + a keyframe fix) must not drop each other's generation ids."""
+        with _STATE_LOCK, file_lock(self.path("state.json.lock")):
             state = self.state()
             state[key] = value
             write(self.path("state.json"), state)

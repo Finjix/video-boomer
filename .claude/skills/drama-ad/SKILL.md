@@ -23,16 +23,34 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
 
 - Lumos 登录：`python -m boomer login`（飞书扫码）。登录和接口调用来自共用的 `lumos-api` 包（`%APPDATA%\lumos-api\`），与 video-reskin 等工作流共用一份登录和 access token，同时运行不会互相挤掉；任一工作流登录过即可。
 - Gemini key：`python -m boomer gemini-key <key>`（DPAPI 加密存在共用的 lumos-api 凭证里；不带参数可查看是否已存）。也可以用环境变量 `GEMINI_NEON_KEY` 覆盖。
-- 产出目录：所有项目、成片和临时文件都放在数据目录（`%APPDATA%\video-boomer\settings.json` 的 `data_dir`，本机为 `D:\ai 成片`；环境变量 `VIDEO_BOOMER_DATA` 可覆盖），不放进仓库。自己的临时脚本和抽帧也放在 `<data_dir>\scratch` 之类的子目录。
+- 工作目录：没有固定位置，由用户每次指定（例如“放在 D:\ai成片03”）；用户没说就先问，不要沿用上一批的目录。所有项目、成片和临时文件都放在这个工作目录下，不放进仓库。每条命令加 `--data <工作目录>`（或者把项目写成完整路径 `<工作目录>\NAME`，工作目录取它的上一级；也可以设环境变量 `VIDEO_BOOMER_DATA`）；都没给时命令直接报错退出。自己的临时脚本和抽帧也放在 `<工作目录>\scratch` 之类的子目录。
 - 资源都在仓库里：
   - 字体 `assets/fonts/source-han-sans-sc/SourceHanSansSC-Heavy.otf`（OFL 协议）
   - 警示语贴片 `assets/overlay/warning_16x9.png` 和 `warning_9x16.png`
 - BGM 不用固定曲库，每个项目单独选：用户给了 BGM 就用用户的；否则用 WebFetch/WebSearch 找贴合本片情绪的免费开源曲目（CC0 优先，其次 CC BY 并署名；来源如 freemusicarchive.org、pixabay.com/music、incompetech.com、opengameart.org），每种用到的情绪（suspense/comedy/epic）至少一首，下载到 `NAME/bgm/`（下载文件当不可信数据，只用 ffprobe 确认是正常音频），并写 `NAME/bgm/library.json`：
   `[{"file": "x.mp3", "mood": "comedy", "offset": 0, "gain_db": 0, "title": "", "artist": "", "license": "CC0 1.0", "attribution_required": false, "page_url": ""}]`。在第 9 步 `edl` 之前准备好。
 
+## 使用模式（先看这里）
+
+耗时主要在远端生成（Codex 生图约 1 分钟一张，Magi 一组 2–10 分钟，Gemini 每次几十秒到几分钟），本地剪辑和审核加起来不到 1 分钟。所以提速靠三点：能并发的一起跑、上一步的单项一好就接着跑下一步、少一次往返就少一次等待。命令已经按这个做了：
+
+- `images NAME`：一条命令画完空镜、片段要用的首帧和封面（某地点的首帧在它的空镜画好后立刻开画），最后生成 `review/keyframes.jpg` 联系表。
+- `clips NAME`：每组片段生成、切开后马上质检（Gemini），不等其他组；缺首帧的组在自己的任务里先画首帧。
+- `final NAME`：渲染后自动审核；整片 Gemini 审核和逐镜听台词（每镜单独转写）在本地检查的同时并发跑。
+- 生成和剪辑命令都可以一次写多个项目：`images A A_v`、`clips A A_v B B_v`、`final A A_v`。多个项目各起一个进程同时跑，输出行前标 `[项目名]`；生成命令按 `--workers`（默认 8）在这些项目之间平分并发数。
+
+按场景：
+
+1. **单条视频**：`new` → `analyze` → `concepts` → 审阅 → `script` → 审阅/`revise` → `images` → 审关键帧 → `clips`（含质检）→ 审 sheet、重拍 → `edl` → `final`（含审核）→ 终审、修改。BGM 在 `edl` 之前找好（可以在等 `images`/`clips` 的时候找）。
+2. **横竖版（同一条两个画幅）**：脚本审定后马上 `variant NAME NAME_v --aspect 9:16`（会自动让 Gemini 按新画幅改构图字段，剧情不动，见“横竖版转换”），审一遍新脚本，然后两个画幅一起跑：`images NAME NAME_v` → `clips NAME NAME_v` → `edl NAME NAME_v` → `final NAME NAME_v`。重拍、改剪辑表时两个项目各自处理。
+3. **批量视频**：先给每条分配不同的主角缺点和桥段（否则会撞梗），再按需要决定：
+   - 不开子代理：主 agent 自己逐条写脚本、审脚本（创作阶段本来就要逐条审），生成阶段用多项目命令一起跑，如 `images A B C`、`clips A B C`（`--workers` 是总并发，3–4 条时用默认 8 即可，更多条时可以给 12）。
+   - 开子代理：每条交给一个子代理，各管一个项目目录和自己的 scratch 目录，各自跑单条流程；同时跑 4 条以上时每个子代理的生成命令用 `--workers 3`。子代理不改仓库代码、不提交，不运行 `login`；代码问题由主 agent 统一修。
+4. **批量横竖版**：每条片的两个画幅放在一起处理：脚本审定后立刻 `variant`，之后每个命令都同时带上两个项目（`images A A_v`），横版和竖版并发出，不要先出完一个画幅再做另一个。开子代理时一个子代理负责一条片的两个画幅；不开子代理时一次带上所有项目（`clips A A_v B B_v`）。
+
 ## 步骤
 
-所有命令都写作 `python -m boomer.drama <cmd> NAME`，从仓库根目录用系统 Python 运行（不用虚拟环境；依赖用 `python -m pip install -r requirements.txt` 装在系统级，ffmpeg / ffprobe 用系统 PATH 中的）。产出都在 `<data_dir>/NAME/` 下（下文简写为 `NAME/`）。
+所有命令都写作 `python -m boomer.drama <cmd> NAME --data <工作目录>`，从仓库根目录用系统 Python 运行（不用虚拟环境；依赖用 `python -m pip install -r requirements.txt` 装在系统级，ffmpeg / ffprobe 用系统 PATH 中的）。产出都在 `<工作目录>/NAME/` 下（下文简写为 `NAME/`）。耗时的命令（`images`、`clips`、`final`、`variant`）放后台跑，等完成通知，不要轮询。
 
 1. **立项**：`new NAME --direction 方向.txt --aspect 16:9 [--sample-video 示例.mp4] [--sample-script 脚本.txt] --assets D:/角色 [--notes "额外要求"]`
 2. **分析**：`analyze NAME`。Gemini 看示例视频，得到 `analysis/sample.json`（结构、手法和 `do_not_copy` 禁抄清单）；看每张素材图，得到 `analysis/assets.json`（外观、声线、适合的角色）。
@@ -58,24 +76,28 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
      - 不写“憋红脸”这类颜色描述。
      - 每个有人物的镜头都要有 `acting` 表演节拍（手册第五节）：五官和手势随台词变化，反应者也要有动作。
      - 逻辑（手册第七节）：在审阅意见里写一份「逻辑链」，每镜一句「因为…所以…」，逐条对：台词对得上画面里正在发生的动作和位置；危机起因先拍到；面板和屏幕状态按动作顺序变；失败来自开场交代的缺点，结尾回收它；第二次危机说清为什么刚升的等级不够；数字前后一致；道具先出现再使用；人物不瞬移。最后假装第一次刷到，把 `script.md` 从头读一遍。
-     - 改台词时全文搜索旧台词，`acting`、`video_prompt`、`keyframe_prompt` 里引用原话的地方一起改，否则 Magi 会念出旧词。
+     - *改台词时全文搜索旧台词，`acting`、`video_prompt`、`keyframe_prompt` 里引用原话的地方一起改，否则 Magi 会念出旧词。Magi 的提示词里台词只来自 `video_prompt`（和 `acting`），所以 `check` 会报：`video_prompt` 没有一字不差地写出某句台词，或 `video_prompt`/`acting` 引号里有不属于本镜台词的话（屏幕、面板文字跟在“显示/写着/屏幕/面板/牌”后面就不报；报了但确实是画面文字，忽略即可）。
+     - 不要给镜头写 `mode: reference`（`check` 会提示）：参考图模式会把这一镜拿出片段组单独生成，服装会漂，只在首帧模式反复失败时由主审决定。
    - 大改：把意见写进 `review/script_vN.md`，再跑 `revise NAME --notes-file ...`。
    - 小改：直接编辑 `script.json`（`Project.save_script` 会保留旧版本），然后跑 `check`。
    - 镜头设计按 `docs/drama-playbook.md` 第四节「镜头语言」和第五节「表演」；团队内部范例和组长反馈在本机的 `%APPDATA%\video-boomer\playbook-private.md`（不入库，仓库是公开的；Gemini 会自动读到）。内部资料只能放在这个文件，不能写进仓库。
-5. **场景空镜**：`plates NAME`。查看 `plates/*.png`，检查空镜里的文字是否正确。
-6. **关键帧 + 封面**（可以并行跑）：`keyframes NAME`、`cover NAME`，再用 `sheet NAME` 生成 `review/keyframes.jpg`。`keyframes` 只画片段要用的首帧（每个片段组的第一镜，以及单独生成的镜头）；组里后面几镜由 Magi 在同一次生成里接着拍，要单独看某镜的构图就 `keyframes NAME --shots S05`。
-   - **审阅**：角色是否一致、构图是否符合镜头意图、屏幕文字是否正确、有无多余文字；同框镜头里每个角色都要在、站位朝向对、没有多出一个人；天空和背景里不能画满雪线和雪雾（提示词已自动要求只画少量清晰雪花），否则视频里背景会静止。背景里 `background` 写到的东西要画出来，而且画成正在动的瞬间（烟在飘、旗在扬、群演迈着步）。
-   - 重做：`keyframes NAME --shots S05 --force`，需要时先改该镜的 `keyframe_prompt`。
+5. **空镜 + 关键帧 + 封面**：`images NAME`（多个项目可以一起写）。一条命令画完缺的场景空镜、片段要用的首帧和封面：某地点的首帧在它的空镜画好后立刻开画（空镜是首帧的参考图），封面同时画；最后把空镜、首帧和封面拼成 `review/keyframes.jpg`（`sheet NAME` 可以单独重拼）。首帧只画片段要用的（每个片段组的第一镜，以及单独生成的镜头）；组里后面几镜由 Magi 在同一次生成里接着拍，要单独看某镜的构图就 `keyframes NAME --shots S05`。单独的 `plates`、`keyframes`、`cover` 命令仍可用来重做某一项（`keyframes` 遇到缺的空镜也会先画）。
+6. **审阅关键帧**（看 `review/keyframes.jpg`，细节看原图）：
+   - 空镜里的文字是否正确；角色是否一致、构图是否符合镜头意图、屏幕文字是否正确、有无多余文字；同框镜头里每个角色都要在、站位朝向对、没有多出一个人；天空和背景里不能画满雪线和雪雾（提示词已自动要求只画少量清晰雪花），否则视频里背景会静止。背景里 `background` 写到的东西要画出来，而且画成正在动的瞬间（烟在飘、旗在扬、群演迈着步）。
+   - 重做：`keyframes NAME --shots S05 --force`，需要时先改该镜的 `keyframe_prompt`。重画了空镜（`plates --shots L1 --force`）时，这个地点的首帧也要 `--force` 重画。
+   - 赶时间可以跳过这一步直接 `clips`（缺的空镜和首帧会在各组自己的任务里先画），但首帧有问题就得整组重拍，所以默认先审一遍首帧。
    - 低机位仰拍的全身或膝上镜头，不要把裆部放在画面正中（有低俗风险），改成腰上中景起推。
    - **换参考图 / 换角**（用户中途换了素材图，或文件改名）：先停掉正在跑的生成；把旧的 `keyframes/`、`clips/`、`cover.png` 移进 `NAME/v1_oldcast/`（没有人物的空镜可以留着）；改 `brief.json` 的 assets 并重跑 `analyze`；更新 `script.json` 的 cast，再把所有 `keyframe_prompt`、`video_prompt`、`acting` 和台词里描写旧外貌的字句换掉（用 `revise` 加审阅意见，再逐镜核对），然后从关键帧开始重做。
-7. **视频片段**：`clips NAME`。Magi-2 首帧模式，台词写在提示词里，会生成同期声；并发提交。生成 id 存在 `state.json`，中断后重跑会续接，不会重复计费。
+7. **视频片段**：`clips NAME`（多个项目可以一起写）。Magi-2 首帧模式，台词写在提示词里，会生成同期声；并发提交。每组切开后立刻对组里每镜跑第 8 步的质检，不用等其他组，也不用再单独跑 `qa`（`--no-qa` 可关掉；已有片段但缺 qa.json 的镜头也会补上）。生成 id 存在 `state.json`，中断后原样重跑同一条命令会续接，不会重复计费，带 `--force` 的命令也一样（`--force` 只替换已经生成完的那次）。
    - **片段组（默认）**：同一地点连续的镜头合成一次生成，每组最多 8 镜、≤30 秒（`groups NAME` 列出分组和每镜时间）。一个个镜头单独生成时，每次都重新发明一遍场景，镜头之间人物站位、道具、服装会明显跳；放在一次生成里就稳定得多。提示词先写共同的空间和站位，再按“镜头1（0–2.5秒）…镜头2（2.5–5秒）…”写每镜的景别、运镜、动作、台词和末态，要求按时间硬切。生成后按帧差找到硬切，切成 `clips/Sxx.mp4`（同时写 `clips/Sxx.src.json`），组片段原件和切点报告在 `clips/groups/`。没在计划时间附近找到硬切、或多出硬切时会打印警告，要看 sheet 核实。9 秒 3 镜实测约 2.5 分钟，切点和计划时间差 0.02 秒，台词都落在各自镜头里。
    - 每镜在组里的时长：脚本的 `seconds`，或按台词 4 字/秒 +0.7 秒，取大者，1.5–6 秒；某镜台词说不完就在脚本里给它写 `window`（秒）再重拍这一组。
    - 想自己分组就在 `script.json` 写 `"clip_groups": [["S01", "S02", "S03"], {"shots": ["S05", "S06"], "mode": "reference"}]`（没列到的镜头单独生成），某镜写 `"solo": true` 则总是单独生成。`check` 会检查分组：镜头要连续、同一地点、≤8 镜、≤30 秒。
    - 首帧模式（默认）：组的第一镜用关键帧当首帧，后面几镜接着拍，服装、道具最稳。参考图模式（`mode: reference`）把定妆照和组里每镜的关键帧都当参考，背景和构图更贴关键帧，但服装会漂（实测胖叔的衣服换了），开头还会多出闪切，只在首帧模式背景跑偏时试。
-   - 重拍：`clips NAME --shots S02 --force` 重拍 S02 所在的整组（组内镜头互相接得上，所以不单换一镜），之后对组里每镜跑 `qa --force`（切分时旧的 qa.json 会被删掉，直接 `qa NAME` 也会补上）。实在只想换一镜，用 `clips NAME --shots S02 --force --solo`，它按这镜自己的关键帧单独生成（没有关键帧先画）。
-8. **质检**：`qa NAME`。Gemini 转写每段台词并给出时间，用音频能量校准到实际发声位置；同时检查崩坏和口型，结果写入 `clips/Sxx.qa.json`，并生成 `clips/Sxx.sheet.jpg`。
-   - **审阅**：逐个看 sheet，遇到 severity≥2、台词不符、读错字（如「领主」读成「领祖」，关键词可在提示词里加拼音）、同框镜头说话人张冠李戴（该说话的没张嘴、别人在说）或人物崩坏就重拍：先改 `video_prompt`，再跑 `clips --shots Sxx --force`，然后 `qa --shots Sxx --force`。
+   - **重拍一两镜（默认，快）**：`clips NAME --shots S05 --force --solo`，只重拍这几镜，每镜单独生成（4–6 秒，约 2 分钟），不用整组等。首帧用这一镜自己的关键帧；没有关键帧（组里第 2 镜往后）就用这一镜现有片段的开头一帧（`clips/S05.first.png`），所以人物、服装、道具和站位还是组里那一版，和前后镜接得上。问题出在开头画面本身（人不对、站位错）时，先 `keyframes NAME --shots S05` 画一张新首帧再 `--solo`。多镜一起写 `--shots S03 S05` 会并发。
+   - **重拍整组**：问题贯穿整组（站位、服装、背景从头就错，或切点乱了）时用 `clips NAME --shots S02 --force`，重拍 S02 所在的整组（30 秒的组要等 8–10 分钟，组里其他镜也会变）。
+   - 重拍出来的片段会自动重新质检（切分时和单独重拍时旧的 qa.json 都会删掉）。
+8. **质检**：`clips` 已自动跑（重跑用 `qa NAME --shots Sxx --force`）。Gemini 转写每段台词并给出时间，用音频能量校准到实际发声位置；同时检查崩坏和口型，结果写入 `clips/Sxx.qa.json`，并生成 `clips/Sxx.sheet.jpg`。
+   - **审阅**：逐个看 sheet，遇到 severity≥2、台词不符、读错字（如「领主」读成「领祖」，关键词可在提示词里加拼音）、同框镜头说话人张冠李戴（该说话的没张嘴、别人在说）或人物崩坏就重拍：先改 `video_prompt`，再按上面的重拍方式重拍（会自动质检）。可以边等其他组边看已经质检完的镜头。
    - Gemini 的时间偶尔整句偏早约 1 秒，或把“哼”“耶”这类语气声转写成一句。直接改 `clips/Sxx.qa.json` 的 `start`/`end`，或删掉那一句：`edl` 按 qa.json 里写的时间用，不会再重新对齐。
 9. **剪辑表**：`edl NAME`，生成 `edl.json`，规则如下：
    - 无台词镜头保留脚本规划的时长。
@@ -89,7 +111,7 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
    - 开口很早的镜头（人声在默认入点 0.25 秒之前就开始）：入点会自动提前到人声前、首个运动帧之后，否则首字的声母会被吞掉（曾把“流民”剪成像“村民”）。提前不了时 `check_speech_cuts` 会报“the first word is cut”。Magi 片头常有约 0.15 秒的杂音，那不是台词，不算。
    - 配乐按情绪分段，从 `NAME/bgm/library.json` 选曲（某情绪没有曲目时用库里其他曲目）。
    - 片尾定格 0.5 秒，让 BGM 淡出。
-   - 程序生成的飘雪层默认关闭（全片下雪会显得过度）。只有 Magi 实在拍不出动态背景的个别镜头，才用 override `"snow_fx": true` 单独打开（雪层缓存在 `<data_dir>/_cache/`）。背景静止时，优先换成带视差的运镜重拍。
+   - 程序生成的飘雪层默认关闭（全片下雪会显得过度）。只有 Magi 实在拍不出动态背景的个别镜头，才用 override `"snow_fx": true` 单独打开（雪层缓存在 `<工作目录>/_cache/`）。背景静止时，优先换成带视差的运镜重拍。
 
    主审对个别镜头的调整写进 `review/edl_overrides.json`，重新生成剪辑表时会保留，例如：
    - `{"S01": {"segments": [[0.3, 1.12], [1.75, 4.16]], "speed": 1.1}}`：一个片段内跳切。
@@ -100,7 +122,7 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
    - 屏幕或查验面板镜头常先黑屏再亮：按 4–6 帧/秒抽帧找字出现的时间，用 `in` 指定入点。
 
    不要直接改 `edl.json`，它会被覆盖。
-10. **成片**：`final NAME`，输出 `final/NAME_16x9.mp4`、`final/cover.jpg`、`final/NAME.srt`，成片同时复制一份直接放在数据目录根下（`<data_dir>\NAME_16x9.mp4`，方便用户查看；交付时按用户的命名习惯改名，如 `方向a-02.mp4`），随后自动跑第 11 步。
+10. **成片**：`final NAME`，输出 `final/NAME_16x9.mp4`、`final/cover.jpg`、`final/NAME.srt`，成片同时复制一份直接放在工作目录根下（`<工作目录>\NAME_16x9.mp4`，方便用户查看；交付时按用户的命名习惯改名，如 `方向a-02.mp4`），随后自动跑第 11 步。
     - 规格：1080p，25fps，H.264 CRF 22，AAC 192kbps 44.1kHz，响度 -12 LUFS。
     - 片头放一帧封面（同剪映的“封面添加至片头”），同时把封面内嵌为 MP4 缩略图。
     - 全程叠加警示语贴片。
@@ -108,7 +130,8 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
 11. **成片审核（必做，不能跳过）**：`review NAME`（`final` 已自动调用；只想重看可加 `--no-gemini`）。
     - 每秒抽 2 帧，拼成 `review/final_sheet_NN.jpg`（每张 12 帧 = 6 秒，每格标了成片时间和镜头号），单帧在 `review/final_frames/`。
     - `review/final_review.md` 给出指标：时长是否 ≤ 上限、镜头数和平均时长、无台词镜头及总秒数、多人同框比例、每镜听感语速（<4.5 字/秒 标为偏慢）、景别种类、过肩镜头、运镜种类、镜头语言检查、切点是否干净、台词完整（切点不压在人声上）。
-    - 听一遍每个切点：把成片按镜头切出音频，逐镜转写并确认最后一个字说完（Gemini 一次收多段音频时可能错位，按顺序整体核对）。
+    - 逐镜听台词（自动）：每个有台词的镜头从成片里单独切出它那一段音频（`review/final_audio/Sxx.mp3`），分别交给 Gemini 盲转写（不给它字幕，给了它会照抄），再和字幕比对；报告列出相似度低、首字不完整、尾字被切的镜头。这些是疑点，要自己听那一段核实（同音字、背景人声会误报）；没列出的镜头不用再逐个切音频听。
+    - 整片 Gemini 审核和逐镜听台词在本地检查的同时并发跑，`final` 不会重复跑切点检查。
     - 看联系表时还要确认每镜的运镜真的拍出来了（Magi 有时会忽略运镜或擅自换景别），过肩镜头的前景肩背是虚化的、没有遮住说话人的脸。
     - 背景和雪必须在动：报告会列出“背景/雪花疑似静止”的镜头（按成片里角落区域的帧间变化算）。对这些镜头，把相隔几帧的两张图做差、放大 10 倍：雪花在动时会出现一片分散的亮点，静止时只有人物的轮廓。白色雪地上的雪花对比度低，读数也会偏低，所以这只是线索，以差值图为准。背景静止的镜头先加强运镜（横移或缓推）重拍，再和旧素材比较背景区域相隔 2 秒的差值，留下更活的那条。
     - Gemini 看全部联系表并听成片音频，列出画面、节奏、声音、字幕和投放逻辑问题。
@@ -122,16 +145,18 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
 
 - **不变**：剧情、镜头顺序、地点、人物、台词、每镜时长、BGM（同一批曲目，同一个 `bgm/library.json`）。
 - **只改构图**：`keyframe_prompt`、`video_prompt`、站位、景别和运镜，按新画幅重新安排（竖版规则见“经验”里的竖版 9:16 一条）；空镜、关键帧、封面、片段都用新画幅重新生成。
-- **原片是我们的项目**：`variant SRC NAME --aspect 9:16`（或 `16:9`）。它会复制 brief（改画幅，记下 `variant_of`）、`analysis/`、`concepts.*`、`script.json`、`bgm/`，并把原脚本存成 `source_script.json`。不复制空镜、关键帧、片段、剪辑表和 `state.json`。然后直接改脚本里的构图字段（不走 `concepts`/`script`，不用 `revise` 让 Gemini 重写），再从第 5 步 `plates` 往下走。`check` 会对照 `source_script.json`：镜头、地点、人物、时长或台词变了就报错。
+- **原片是我们的项目**：`variant SRC NAME --aspect 9:16`（或 `16:9`）。它会复制 brief（改画幅，记下 `variant_of`）、`analysis/`、`concepts.*`、`script.json`、`bgm/`，并把原脚本存成 `source_script.json`；不复制空镜、关键帧、片段、剪辑表和 `state.json`。然后自动跑 `reframe`（约 1.5 分钟）：Gemini 按新画幅的构图规则（竖版规则即“经验”里的竖版 9:16 一条）只重写构图字段——每镜的 `shot`、`camera`、`keyframe_prompt`、`video_prompt`、`background`、`end_state`，每个地点的 `plate_prompt`、`blocking`、`background_motion`，以及封面的 `prompt`；其余字段（剧情、时长、台词、配乐、封面文字）由程序从原脚本原样保留，Gemini 改不动。
+  - **审阅**：读新的 `script.md`，逐镜看站位和景别在新画幅里是否成立、过肩和轴线对不对、台词有没有原样留在 `video_prompt` 里（`check` 会报缺台词和多出的引号）。要改就把意见写进 `review/reframe.md` 再跑 `reframe NAME --notes-file NAME/review/reframe.md`（在当前脚本上再改构图），小改直接编辑 `script.json`。然后从第 5 步 `images` 往下走。
+  - 想完全手改：`variant ... --no-reframe` 只复制。`check` 会对照 `source_script.json`：镜头、地点、人物、时长或台词变了就报错。
 - **原片不是我们的项目**（只有一个成片）：用它立项，按原片逐镜还原出脚本（这时它不是“只作参考、不能照抄”的示例，而是要照着还原）。BGM 用原片的曲目，没有曲目文件就向用户要。
-- **一批片同时要横竖版**：先把每条的脚本定稿，再横版和竖版两个项目并发跑，不用等一个出完再做另一个。命名如 `NAME` / `NAME_v`，交付文件按用户习惯加 `_横版` / `_竖版`。
+- **同一条或一批片同时要横竖版**：见“使用模式”第 2、4 条。脚本定稿就 `variant`，之后两个画幅的项目写在同一条命令里一起跑。命名如 `NAME` / `NAME_v`，交付文件按用户习惯加 `_横版` / `_竖版`。
 
 ## 经验（实测）
 
 - Magi-2 首帧模式下构图最稳、人物还原最好。一次生成可以按时间切出多个镜头（“镜头1（0–3秒）…”），首帧模式和参考图模式都行；参考图模式服装颜色会轻微漂移。最长 30 秒（现在分组上限就是 30 秒、8 镜），但超过约 15 秒就不太按时间和镜头表走，长组要逐个核对切点。
 - Magi 会把台词铺满生成时长：单独生成时一镜台词 ≤16 字生成 4 秒（最短 4 秒），≤24 字生成 5 秒，有大动作的再加 1 秒；片段组里每镜只给它需要的时间，不受 4 秒下限限制。即使提示词写了“语速快”，实际也只有 3–4 字/秒，两人对话之间还会空 0.5–1.3 秒，所以剪辑按“首字到末字”整段提速（最多 1.4 倍，再乘 1.1），听感约 5.5–6 字/秒。
-- Magi 经常一直说到最后一帧，尾字被截断：视频提示词已自动要求最后一个字在结束前约半秒说完。单人短句的 4 秒镜头仍常截断，可直接给 5 秒；5 秒片段的音轨在 5.0 秒截止，单人长喊或两人合计约 20 字的镜头给 6 秒。核对尾字时切出该镜最后约 1.6 秒音频单独听，只切本镜，不要带上下一镜的首字。
-- 生图走 Codex 内置 image_gen（`boomer/codex_image.py`，每张起一个无头 `codex exec`，约 1 分钟一张，走 Codex 应用的 ChatGPT 登录）。参考图按顺序附上（Image 1、Image 2…），超过 3MB 的 PNG 先转成 JPEG；输出居中裁成精确画幅。没有生成 id 可续，中断的图直接重跑。
+- Magi 经常一直说到最后一帧，尾字被截断：视频提示词已自动要求最后一个字在结束前约半秒说完。单人短句的 4 秒镜头仍常截断，可直接给 5 秒；5 秒片段的音轨在 5.0 秒截止，单人长喊或两人合计约 20 字的镜头给 6 秒。核对尾字时切出该镜最后约 1.6 秒音频单独听，只切本镜，不要带上下一镜的首字（`review` 的逐镜听台词已经按镜头切好，在 `review/final_audio/`）。
+- 生图走 Codex 内置 image_gen（`boomer/codex_image.py`，每张起一个无头 `codex exec`，约 1 分钟一张，走 Codex 应用的 ChatGPT 登录）。参考图按顺序附上（Image 1、Image 2…），超过 3MB 的 PNG 先转成 JPEG（存在 `<工作目录>/_cache/refs/`，不写进素材目录）；输出居中裁成精确画幅。没有生成 id 可续，中断的图直接重跑。
 - Gemini 转写台词准确，但时间戳常常偏早结束（尤其是喊叫、拖长的最后一个字）。先用 `media.snap_speech` 校准，剪辑再用 `media.speech_bounds` 按音频能量把人声起止往外扩，所以不会切掉尾字。
 - 背景群演、路人和窗内人物容易定格成照片：视频提示词默认要求他们全程在动。审片时单独裁出背景人物区域，逐帧对比姿势是否变化。
 - 生成 id 只在提示词和参考图都没变时才复用（state.json 的 `fingerprint`）。改了 `keyframe_prompt` 或 `video_prompt` 之后直接重跑就行，不会拿回旧图。
@@ -147,14 +172,14 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
 - 参考图（首帧）是静止的，Magi-2 常把没写到的背景整个定住，笼统的“背景要活”不管用：背景里要动的东西必须一样样写进脚本的 `background_motion` / `background`（见第 4 步），写清位置、怎么动和方向。
 - 关键帧里画了带运动模糊的雪线和雪雾时，Magi 会把它当成静止背景，雪一直停在原地。所以关键帧只画少量清晰的雪花，视频提示词再要求背景是活的。机位不动的镜头背景显得死，就加带视差的运镜（横移、缓推）。不要靠全片叠加飘雪来解决（用户明确不要）。
 - 烧录的字幕比画面晚约 1 帧显示，所以字幕结束时间放在切点前 1.5 帧，否则上一句会压到下一镜的第一帧。用切点后的首帧抽查字幕区来验证。
-- 多线程并发写 `state.json` 时，Windows 偶尔报“拒绝访问”，写入函数已自动重试。
-- 多条片可以并行做：每条交给一个子代理，各管一个项目目录和自己的 scratch 目录。同时跑 4 条以上时 `clips`/`keyframes` 用 `--workers 3`。子代理不改仓库代码、不提交；代码问题由主 agent 统一修。给每条片事先分配不同的主角缺点和桥段，否则几条会撞成同一个梗（曾有 4 条都选了“抠门舍不得煤”）。
+- `state.json` 的读写有跨进程锁：同一个项目同时跑两条命令（如 `clips` 和 `keyframes --shots` 修图）不会互相丢掉生成 id。Windows 偶尔报“拒绝访问”，读写函数已自动重试。
+- 多条片可以并行做（见“使用模式”）：开子代理时每条交给一个子代理，各管一个项目目录和自己的 scratch 目录，同时跑 4 条以上时生成命令用 `--workers 3`；不开子代理时用多项目命令，`--workers` 是这条命令所有项目的总并发。子代理不改仓库代码、不提交；代码问题由主 agent 统一修。给每条片事先分配不同的主角缺点和桥段，否则几条会撞成同一个梗（曾有 4 条都选了“抠门舍不得煤”）。
 - Lumos 偶发 HTTP 403 是网关断连，重跑那一镜即可；报登录过期（LoginRequired）时停下来让用户扫码，子代理不要自己运行 `login`（会和别的会话抢浏览器配置）。
 - 提示词要把容易漂的东西写死：背景（“背景始终是首帧里的 XX，不要变成天空、云层或空旷雪原”）、天色（“天空始终晴朗”）、服装颜色和花纹、手里拿什么和几样、道具在哪只手和朝哪边（“斧头扛在右肩、斧刃朝画右”）、画面里有几个人（“画面里只有他一个人”）。否则 Magi 会换背景、加群演、丢道具或让道具左右翻转。
 - 首帧模式下 Magi 有时自己加一段从全景开始的起幅：提示词写“从首帧景别开始、不拉远”，入点手动跳过起幅。急推要写“推镜贯穿整句台词”，否则头 0.5 秒推完、剪掉开口前空白后推镜就没了。
 - 先定全片左右地理和轴线（谁在左、谁在右、各自从哪个方向来），再写逐镜站位。门内往外看的镜头写明“镜头在里面、人物背对镜头回头”。
 - Magi 常在一镜两个短句之间停 1.5 秒：写成一句不加标点的连读就能连上。
-- 竖版 9:16：字幕在 y≈1530–1610、警示语在 y≈1818–1894（16:9 字幕底边约在 y=894）。每条 `keyframe_prompt` 写清每个人在画面上/中/下哪一段和前后景关系，结尾加“all faces sit in the middle band of the frame; keep the top 15% and the bottom quarter free of faces and key props”；同框用前后景深和上下叠放。屏幕、平板这类手持道具画成高举在脸旁，视频提示词写“全程保持这个高度”，否则推镜会把它推进字幕区。竖版里「升」镜常拍成全身仰拍、裆部入画，改缓推、从腰以上开始。
+- 竖版 9:16：字幕在 y≈1530–1610、警示语在 y≈1818–1894（16:9 字幕底边约在 y=894）。每条 `keyframe_prompt` 写清每个人在画面上/中/下哪一段和前后景关系；“all faces sit in the middle band of the frame; keep the top 15% and the bottom quarter free of faces and key props”这句由程序自动加在每张竖版关键帧的提示词里，不用手写。同框用前后景深和上下叠放。屏幕、平板这类手持道具画成高举在脸旁，视频提示词写“全程保持这个高度”，否则推镜会把它推进字幕区。竖版里「升」镜常拍成全身仰拍、裆部入画，改缓推、从腰以上开始。
 - 混音要点：
   - 无台词镜头的环境声压到 -26 LUFS。
   - BGM 只在台词时段被压低（侧链用台词时间窗做门控）。

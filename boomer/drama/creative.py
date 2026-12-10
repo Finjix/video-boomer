@@ -52,9 +52,16 @@ def _context(p: Project, with_sample: bool = True) -> str:
 # ---------------------------------------------------------------- analysis
 
 def analyze(p: Project) -> dict:
-    """Break down the sample video (if any) and describe every asset image."""
+    """Break down the sample video (if any) and describe every asset image; the two Gemini calls run side by side."""
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = {"sample": pool.submit(_analyze_sample, p), "assets": pool.submit(_analyze_assets, p)}
+        result = {k: f.result() for k, f in jobs.items()}
+    return {k: v for k, v in result.items() if v is not None}
+
+
+def _analyze_sample(p: Project) -> dict | None:
     b = p.brief
-    result = {}
     if b.get("sample_video"):
         proxy = media.proxy(Path(b["sample_video"]), p.path("analysis", "sample_360.mp4"))
         prompt = """拆解这条《无尽冬日》AI 真人剧情买量视频，输出 JSON：
@@ -69,8 +76,13 @@ def analyze(p: Project) -> dict:
  "weaknesses":["可改进处"]}"""
         if b.get("sample_script"):
             prompt += "\n\n配套脚本：\n" + b["sample_script"]
-        result["sample"] = gemini.generate([prompt, proxy], system=SYSTEM, json_out=True)
-        write(p.path("analysis", "sample.json"), result["sample"])
+        sample = gemini.generate([prompt, proxy], system=SYSTEM, json_out=True)
+        write(p.path("analysis", "sample.json"), sample)
+        return sample
+    return None
+
+
+def _analyze_assets(p: Project) -> dict | None:
     assets = p.assets()
     if assets:
         content = ["""下面是本次可用的素材图（多为角色三视图定妆照，也可能有场景/道具）。逐个描述，输出 JSON：
@@ -80,9 +92,10 @@ def analyze(p: Project) -> dict:
  "vibe":"气质/喜剧潜力","voice":"适合的声音（如：憨厚男青年大嗓门）","good_for":["适合的角色类型"]}]}"""]
         for a in assets:
             content += [f"素材 id：{a['id']}", Path(a["path"])]
-        result["assets"] = gemini.generate(content, system=SYSTEM, json_out=True)
-        write(p.path("analysis", "assets.json"), result["assets"])
-    return result
+        described = gemini.generate(content, system=SYSTEM, json_out=True)
+        write(p.path("analysis", "assets.json"), described)
+        return described
+    return None
 
 
 # ---------------------------------------------------------------- concepts
@@ -141,7 +154,6 @@ SCRIPT_SPEC = """输出完整分镜脚本 JSON（严格按此结构）：
    "video_prompt":"中文，这几秒内发生的动作、表情变化、镜头运动；台词写成：<look_zh>用<语气>说：“台词”；无台词写明（无台词）",
    "dialogue":[{"who":"cast id 或 extra","line":"台词（≤15字）","emotion":"语气"}],
    "gen_seconds":Magi生成秒数(4-5，见下方要求),
-   "mode":"frames（默认，首帧生成）或 reference（参考图多镜头，仅用于一问一答的对话戏）",
    "music":"suspense|comedy|epic|silence（该镜头的配乐情绪）",
    "sfx":"音效建议",
    "background":"中文，这一镜机位看过去背后是什么（按机位方向，从 blocking 和 background_motion 里挑这一镜看得见的），
@@ -260,6 +272,9 @@ def check(p: Project) -> list[str]:
             problems.append(f"{sid}: gen_seconds {shot.get('gen_seconds')} outside 4-12")
         if shot.get("mode", "frames") not in ("frames", "reference"):
             problems.append(f"{sid}: unknown mode {shot.get('mode')}")
+        elif shot.get("mode") == "reference":
+            problems.append(f"{sid}: mode reference takes it out of its clip group (generated alone from the character "
+                            f"sheets; costumes drift) -- keep it only if first-frame mode kept failing for this shot")
     limit = _script_limit(p)
     if total > limit:
         problems.append(f"total {total:.1f}s exceeds {limit}s")
@@ -277,6 +292,7 @@ def check(p: Project) -> list[str]:
             problems.append(f"{x['id']}: several lines but only one person in frame")
     problems += camera_problems(shots)
     problems += staging_problems(s)
+    problems += quote_problems(shots)
     from boomer.drama import render          # render imports this module
     problems += render.group_problems(s)
     group = [x for x in shots if len(set(x.get("cast", []))) >= 2]
@@ -309,6 +325,105 @@ def variant_problems(p: Project) -> list[str]:
             for a, b in zip(old, new) if a != b]
 
 
+QUOTED = re.compile(r"[“「‘\"]([^”」’\"]{2,40})[”」’\"]")
+SCREEN_WORDS = ("显示", "写着", "屏幕", "面板", "字样", "标着", "牌", "字幕", "弹出", "数字")
+
+
+def spoken(text: str) -> str:
+    return re.sub(r"[\s，。！？、；：,.!?;:~…“”\"'‘’《》（）()【】「」-]", "", text)
+
+
+def quote_problems(shots: list[dict]) -> list[str]:
+    """The Magi prompt carries the lines only inside video_prompt (and acting), so every line must be quoted there word
+    for word, and nothing else may be quoted as speech: an old line left in after an edit gets spoken (S08 kept
+    saying 365). Quotes right after screen words (显示/面板/牌...) are screen text and pass."""
+    problems = []
+    for x in shots:
+        lines = [spoken(d.get("line", "")) for d in x.get("dialogue", []) if spoken(d.get("line", ""))]
+        prompt = spoken(x.get("video_prompt", ""))
+        for d in x.get("dialogue", []):
+            if spoken(d.get("line", "")) and spoken(d["line"]) not in prompt:
+                problems.append(f"{x['id']}: video_prompt does not quote the line “{d['line']}” word for word "
+                                f"(Magi only speaks what the prompt says)")
+        for field in ("video_prompt", "acting"):
+            text = x.get(field, "")
+            for m in QUOTED.finditer(text):
+                said = spoken(m.group(1))
+                if not said or any(said in line for line in lines) or any(w in text[max(0, m.start() - 8):m.start()]
+                                                                         for w in SCREEN_WORDS):
+                    continue
+                problems.append(f"{x['id']}: {field} quotes “{m.group(1)}”, which is not in its dialogue -- an old "
+                                f"line? Magi speaks quoted lines (ignore if it is screen text)")
+    return problems
+
+
+# ---------------------------------------------------------------- aspect variants
+
+# What a variant may change: the framing. Everything else (story, order, places, cast, lines, timing, music, cover
+# title) comes from the source script untouched, so `reframe` cannot change the story whatever Gemini returns.
+FRAMING = {"shots": ("shot", "camera", "keyframe_prompt", "video_prompt", "background", "end_state"),
+           "locations": ("plate_prompt", "blocking", "background_motion"),
+           "cover": ("prompt",)}
+ASPECT_RULES = {
+    "9:16": """竖版 9:16 构图规则：
+- 字幕在画面 y≈1530–1610（共 1920），警示语在 y≈1818–1894；所有人脸和关键道具放在画面中段，上方 15% 和下方四分之一不放脸和关键道具。
+- 每条 keyframe_prompt 写清每个人在画面上/中/下哪一段、谁在前景谁在后景；同框镜头用前后景深和上下错落叠放，不要左右排成一排（竖版左右放不下）。
+- 横版的双人中景、三人全景，竖版改成前后景错开的中近景，或者过肩（前景肩背占画面下侧或一侧）。
+- 屏幕、平板这类手持道具画成高举在脸旁，video_prompt 写“全程保持这个高度”，否则推镜会把它推进字幕区。
+- 竖版里「升」镜和低机位常拍成全身仰拍、裆部入画：改成缓推，从腰以上开始。
+- 宽景只用来交代空间：竖版的全景改成纵深构图（近处人物、远处建筑叠在画面上下）。""",
+    "16:9": """横版 16:9 构图规则：
+- 字幕底边在 y≈894（共 1080），警示语在 y≈982–1058；人脸和关键道具不要压在画面下方四分之一。
+- 人物左右排开：先定全片的左右地理和轴线（谁在左、谁在右），每镜照它摆，守 180° 轴线；竖版里上下叠放、前后错开的人改成左右或斜向错开。
+- 同框镜头用双人中景、三人全景、过肩正反打（前景肩背占画面一侧约 20%）；横版能装下更多环境，背景要写清左右两侧各有什么在动。
+- 竖版里高举在脸旁的屏幕、道具，横版放回胸前或桌面高度即可。""",
+}
+
+
+def reframe(p: Project, notes: str = "") -> dict:
+    """Re-stage an aspect variant (`variant` command) for its own aspect: Gemini rewrites only the FRAMING fields of
+    the current script; the rest of the script is kept as it is, field by field."""
+    b = p.brief
+    if not b.get("variant_of"):
+        raise SystemExit(f"{p.name} is not an aspect variant (see the `variant` command)")
+    current = p.script()
+    current.pop("_note", None)
+    old_aspect = "16:9" if b["aspect"] == "9:16" else "9:16"
+    want = {k: {"id": "原样", **{f: "" for f in FRAMING[k]}} for k in ("locations", "shots")}
+    prompt = (_brief_text(p) + f"\n\n这条片已经按 {old_aspect} 定稿（下面的脚本），现在要用 {b['aspect']} 画幅重新拍同一条片："
+              "剧情、镜头顺序、地点、人物、台词、每镜时长、配乐全部不变，只按新画幅重新安排构图、站位、景别和运镜。\n\n"
+              + ASPECT_RULES[b["aspect"]]
+              + "\n\n要求：\n- video_prompt 里的台词（引号里的话）、说话人和说话顺序一字不改，只改其中的景别、机位、站位、画面位置和运镜描述。"
+              "\n- keyframe_prompt 用英文，写清新画幅里每个人的位置、朝向、前后景和动作起点；人物外观照旧，用 cast 的 name 指代。"
+              "\n- end_state 只改其中的画面位置描述，发生了什么、手里拿着什么不变。"
+              "\n- 镜头语言照手册：相邻两镜换景别或机位，过肩正反打守轴线，每镜一个运镜，运镜要有动机。"
+              + (f"\n\n【主审意见，务必落实】\n{notes}" if notes else "")
+              + "\n\n【当前脚本】\n" + json.dumps(current, ensure_ascii=False, indent=1)
+              + "\n\n只输出要改的构图字段，每个地点和每个镜头都要给出，id 原样："
+              + json.dumps({"locations": [want["locations"]], "shots": [want["shots"]], "cover": {"prompt": ""}},
+                           ensure_ascii=False))
+    out = gemini.generate(prompt, system=SYSTEM, json_out=True, temperature=0.5)
+    merged = merge_framing(current, out)
+    p.save_script(merged, note=f"reframed for {b['aspect']}")
+    return merged
+
+
+def merge_framing(script: dict, framing: dict) -> dict:
+    """The script with the FRAMING fields that `framing` gives (by id) put in; nothing else changes."""
+    out = json.loads(json.dumps(script))
+    for part in ("shots", "locations"):
+        given = {x.get("id"): x for x in framing.get(part, []) if isinstance(x, dict)}
+        for row in out.get(part, []):
+            new = given.get(row.get("id"), {})
+            for field in FRAMING[part]:
+                if isinstance(new.get(field), str) and new[field].strip():
+                    row[field] = new[field].strip()
+    cover = framing.get("cover") or {}
+    if isinstance(cover, dict) and isinstance(cover.get("prompt"), str) and cover["prompt"].strip():
+        out.setdefault("cover", {})["prompt"] = cover["prompt"].strip()
+    return out
+
+
 SIZES = ("大远景", "中全景", "中近景", "大特写", "远景", "全景", "中景", "近景", "特写")
 MOVES = {"推": "推", "拉": "拉", "摇": "摇", "移": "移", "跟": "跟", "升": "升", "降": "升", "手持": "手持", "环绕": "环绕", "甩": "摇"}
 
@@ -330,7 +445,9 @@ def camera_problems(shots: list[dict]) -> list[str]:
     if len(set(sizes) - {"?"}) < 4:
         problems.append(f"only {len(set(sizes) - {'?'})} shot sizes used ({', '.join(sorted(set(sizes)))}); want 4+")
     for a, b, sa, sb in zip(shots, shots[1:], sizes, sizes[1:]):
-        if sa == sb and ("过肩" in a.get("shot", "")) == ("过肩" in b.get("shot", "")) and                 camera_moves(a) == camera_moves(b) and not ("过肩" in a.get("shot", "") and "过肩" in b.get("shot", "")):
+        ots_a, ots_b = "过肩" in a.get("shot", ""), "过肩" in b.get("shot", "")
+        # an OTS pair (shot/reverse) is two angles even at one size
+        if sa == sb and not ots_a and not ots_b and camera_moves(a) == camera_moves(b):
             problems.append(f"{a['id']}→{b['id']}: same size ({sa}) and same camera; change size or angle")
     two_talk = [x for x in shots if len({d.get("who") for d in x.get("dialogue", [])}) > 1
                 or len(set(x.get("cast", []))) >= 2 and x.get("dialogue")]

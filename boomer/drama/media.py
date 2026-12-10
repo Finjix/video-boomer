@@ -45,8 +45,10 @@ def proxy(src: Path, dst: Path, height: int = 360, fps: int = 12) -> Path:
     return dst
 
 
-def audio_proxy(src: Path, dst: Path) -> Path:
-    run([FFMPEG, "-v", "error", "-y", "-i", src, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", dst])
+def audio_proxy(src: Path, dst: Path, start: float | None = None, length: float | None = None) -> Path:
+    """Small mono copy of the sound for Gemini, optionally only [start, start + length]."""
+    window = (["-ss", f"{start:.3f}"] if start else []) + (["-t", f"{length:.3f}"] if length else [])
+    run([FFMPEG, "-v", "error", "-y", *window, "-i", src, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", dst])
     return dst
 
 
