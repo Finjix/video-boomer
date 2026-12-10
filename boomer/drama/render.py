@@ -352,7 +352,7 @@ def _style_tail(shots: list[dict], multi: bool = False, move: str = "") -> str:
         pace += "画面里的人按台词顺序轮流说话，说话的人嘴动，其他人不说话只做反应；"
     if multi and talk:
         pace += "每句台词只在它所属的镜头里说，不拖进下一个镜头；"
-    perform = ("表演像短剧喜剧演员：表情随台词实时变化、有起有落，眉毛、眼神、嘴角、头部和肩膀一直有细节动作，"
+    perform = ("表演像短剧演员：表情随台词实时变化、有起有落，眉毛、眼神、嘴角、头部和肩膀一直有细节动作，"
                "说话时带手势；不要面无表情地念台词，不要僵住不动，不要一个表情从头摆到尾；不说话的人也要有明显的表情反应；"
                if any(x.get("cast") for x in shots) else "")
     snowy = any("雪" in x.get("video_prompt", "") + x.get("keyframe_prompt", "")
