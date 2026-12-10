@@ -1,6 +1,6 @@
-# Lumos Magi-2 视频与 GPT-Image-2.6 图片接口（探测结果，2026-12-02）
+# Lumos Magi-2 视频接口（探测结果，2026-12-02）
 
-来源：用已登录的无头浏览器驱动 `legil/video-ai/image-to-video`、`video-to-video` 与 `legil/image-ai/text-to-image`、`image-to-image` 页面，点击「创建视频 / 创建图片」时拦截提交请求（不发出），并读取页面 JS 中的表单配置；随后用 `boomer` 客户端真实生成验证（首尾帧图生视频、视频生视频各一条 4 秒视频，文生图一张）。
+来源：用已登录的无头浏览器驱动 `legil/video-ai/image-to-video`、`video-to-video` 页面，点击「创建视频」时拦截提交请求（不发出），并读取页面 JS 中的表单配置；随后用 `boomer` 客户端真实生成验证（首尾帧图生视频、视频生视频各一条 4 秒视频）。
 
 ## 认证
 
@@ -10,7 +10,7 @@
 
 ## 上传素材（与 video-reskin 相同）
 
-1. `POST /input-media-url` `{"file_name","generation_type"}` → `media_id, media_path, media_url(签名 PUT 地址), content_type`；`generation_type` 用对应页面类型（`image-to-video` / `video-to-video` / `image-to-image`）
+1. `POST /input-media-url` `{"file_name","generation_type"}` → `media_id, media_path, media_url(签名 PUT 地址), content_type`；`generation_type` 用对应页面类型（`image-to-video` / `video-to-video`）
 2. `PUT media_url` 上传文件字节
 3. `POST /upload-callback`（multipart，`file_id=<media_id>`）
 4. `POST /output-media-url` `{"media_id"}` → 签名读取地址
@@ -54,34 +54,12 @@
 | generate_audio | 默认 true |
 | enhance_prompt | 页面默认 true；本项目默认 **false**（CLI `--enhance` 开启） |
 
-## GPT-Image-2.6（图像 AI）
-
-模型：`gpt-image-2.6-flare`（GPT-Image-2.6 Flare，页面默认）、`gpt-image-2.6-sunburst`（GPT-Image-2.6 Sunburst），两者表单相同。
-
-文生图 `POST /generations/text-to-image`：
-```json
-{"prompt": "…", "output_format": "png", "aspect_ratio": "1:1", "resolution": "1K", "quality": "auto",
- "background": "auto", "sample_count": 1, "model": "gpt-image-2.6-flare"}
-```
-图生图 `POST /generations/image-to-image`：同上，另加 `"reference_images": [{…, "reference_type": "BASE"}]`（必填，≤16 张，≤50 MB，png/jpg/jpeg/webp）。
-
-| 项 | 取值 |
-|---|---|
-| prompt | 必填，≤32000 字符 |
-| output_format | png（默认）/ jpeg / webp |
-| aspect_ratio | 1:1（默认）/ 2:3 / 3:4 / 4:5 / 9:16 / 16:9 / 5:4 / 4:3 / 3:2 / adaptive |
-| resolution | 1K（默认）/ 2K / 4K（实验性）；aspect 为 adaptive 时不传 |
-| quality | low / medium / high / xhigh / max / auto（默认） |
-| background | auto（默认）/ opaque / transparent（jpeg 无 transparent） |
-| output_compression | 0–100，默认 100，仅 jpeg/webp |
-| sample_count | 1–10，默认 1 |
-
 ## 结果
 
 - 提交回复含 `generation_id`、`status: "Pending"`。
 - `GET /generations/<id>` 轮询；状态 `Pending → Running → Succeeded`（终态还有 `Failed / PartiallySucceeded / Cancelled`）。
 - 成功后 `generations.media_result[].media_url` 为签名下载地址。
-- 实测：Magi-2 4 s 1080p 16:9 约 80–110 s，输出 1920×1080 MP4；GPT-Image-2.6 1K 1:1 low 约 10 s，输出 1024×1024 PNG。
+- 实测：Magi-2 4 s 1080p 16:9 约 80–110 s，输出 1920×1080 MP4。
 
 ## 实测补充（2026-12-02，AI 剧情视频工作流）
 
@@ -106,12 +84,6 @@
 
 **提示词**
 - “憋红了脸”这类颜色描述会把整张脸染成不自然的颜色。
-
-**GPT-Image-2.6**
-- 2K、quality high 约 20–30 秒一张。
-- 能准确渲染中文屏幕文字和灯牌文字。
-- 参考图用角色三视图定妆照时，人物还原度很高，但定妆照里的手持道具也会被带进画面，要在提示词里排除。
-- 参考图是 4MB 以上的 PNG 时，服务端拉取可能超时（报错“素材 URL 拉取超时”）。转成 JPEG（约 1–2MB）再上传就好。
 
 **Gemini-neon**（`https://lumos.diandian.info/winky/gemini/v1/models/gemini-4-neon:generateContent`）
 - 鉴权：请求头 `x-goog-api-key`。

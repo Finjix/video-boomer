@@ -1,6 +1,6 @@
 ---
 name: drama-ad
-description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival) from an outline, plan or direction — Gemini-neon invents and writes, the main agent reviews, GPT-Image-2.6 draws keyframes and the cover, Magi-2 shoots the clips, ffmpeg cuts the final 1080p 25fps video with subtitles, warning overlay and BGM. Use when the user gives a direction/框架/方案 for a 买量剧情视频 (optionally with a sample video, sample script and asset images) and an aspect (16:9 or 9:16), or asks to turn an existing film into the other aspect (转横版/转竖版, 出横竖版).
+description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival) from an outline, plan or direction — Gemini-neon invents and writes, the main agent reviews, Codex image_gen draws keyframes and the cover, Magi-2 shoots the clips, ffmpeg cuts the final 1080p 25fps video with subtitles, warning overlay and BGM. Use when the user gives a direction/框架/方案 for a 买量剧情视频 (optionally with a sample video, sample script and asset images) and an aspect (16:9 or 9:16), or asks to turn an existing film into the other aspect (转横版/转竖版, 出横竖版).
 ---
 
 # AI 剧情买量视频工作流
@@ -132,7 +132,7 @@ description: Make an AI live-action drama ad for 无尽冬日 (Whiteout Survival
 - Magi-2 首帧模式下构图最稳、人物还原最好。一次生成可以按时间切出多个镜头（“镜头1（0–3秒）…”），首帧模式和参考图模式都行；参考图模式服装颜色会轻微漂移。最长 30 秒（现在分组上限就是 30 秒、8 镜），但超过约 15 秒就不太按时间和镜头表走，长组要逐个核对切点。
 - Magi 会把台词铺满生成时长：单独生成时一镜台词 ≤16 字生成 4 秒（最短 4 秒），≤24 字生成 5 秒，有大动作的再加 1 秒；片段组里每镜只给它需要的时间，不受 4 秒下限限制。即使提示词写了“语速快”，实际也只有 3–4 字/秒，两人对话之间还会空 0.5–1.3 秒，所以剪辑按“首字到末字”整段提速（最多 1.4 倍，再乘 1.1），听感约 5.5–6 字/秒。
 - Magi 经常一直说到最后一帧，尾字被截断：视频提示词已自动要求最后一个字在结束前约半秒说完。单人短句的 4 秒镜头仍常截断，可直接给 5 秒；5 秒片段的音轨在 5.0 秒截止，单人长喊或两人合计约 20 字的镜头给 6 秒。核对尾字时切出该镜最后约 1.6 秒音频单独听，只切本镜，不要带上下一镜的首字。
-- GPT-Image-2.6 能准确渲染中文屏幕文字和灯牌（2K，quality high，约 20–30 秒一张）。参考图超过 3MB 会自动转成 JPEG，否则服务端拉取会超时。
+- 生图走 Codex 内置 image_gen（`boomer/codex_image.py`，每张起一个无头 `codex exec`，约 1 分钟一张，走 Codex 应用的 ChatGPT 登录）。参考图按顺序附上（Image 1、Image 2…），超过 3MB 的 PNG 先转成 JPEG；输出居中裁成精确画幅。没有生成 id 可续，中断的图直接重跑。
 - Gemini 转写台词准确，但时间戳常常偏早结束（尤其是喊叫、拖长的最后一个字）。先用 `media.snap_speech` 校准，剪辑再用 `media.speech_bounds` 按音频能量把人声起止往外扩，所以不会切掉尾字。
 - 背景群演、路人和窗内人物容易定格成照片：视频提示词默认要求他们全程在动。审片时单独裁出背景人物区域，逐帧对比姿势是否变化。
 - 生成 id 只在提示词和参考图都没变时才复用（state.json 的 `fingerprint`）。改了 `keyframe_prompt` 或 `video_prompt` 之后直接重跑就行，不会拿回旧图。

@@ -1,7 +1,7 @@
-"""Generation stages: location plates and keyframes (GPT-Image-2.6), the cover, Magi-2 clips, and clip QA (Gemini).
+"""Generation stages: location plates and keyframes (Codex image_gen), the cover, Magi-2 clips, and clip QA (Gemini).
 
-Every submission's generation id is written to state.json before waiting, so a rerun resumes the wait instead of
-paying for a new generation. Work runs in parallel threads; existing outputs are skipped unless forced.
+Every Magi submission's generation id is written to state.json before waiting, so a rerun resumes the wait instead
+of paying for a new generation. Work runs in parallel threads; existing outputs are skipped unless forced.
 """
 from __future__ import annotations
 
@@ -14,11 +14,10 @@ from pathlib import Path
 
 from lumos_api import lumos, net
 
-from boomer import gemini
+from boomer import codex_image, gemini
 from boomer.drama import creative, media
 from boomer.drama.project import Project, read, write
 
-IMAGE_MODEL = "gpt-image-2.6-flare"
 NO_TEXT = "No subtitles, no captions, no watermark, no logo, no extra text anywhere except text explicitly requested above."
 
 
@@ -121,6 +120,16 @@ def _upload(path: Path, kind: str) -> dict:
 
 # ---------------------------------------------------------------- images
 
+def _draw(p: Project, key: str, prompt: str, refs: list[Path], dst: Path) -> Path:
+    """One Codex image_gen call: the prompt with the reference images attached in order, saved to dst."""
+    threads = []
+    codex_image.generate(prompt, dst, [_light(r) for r in refs], aspect=_image_aspect(p), on_thread=threads.append)
+    p.remember(key, {"codex_thread": threads[-1] if threads else None, "done": True,
+                     "fingerprint": _fingerprint(prompt, *refs)})
+    _log(f"{key}: saved {dst.name} (codex {threads[-1] if threads else '?'})")
+    return dst
+
+
 def _cast_map(p: Project, script: dict) -> dict:
     return {c["id"]: {**c, "path": p.asset_path(c["asset"])} for c in script.get("cast", [])}
 
@@ -137,9 +146,7 @@ def plates(p: Project, only: list[str] | None = None, force: bool = False, worke
         prompt = f"{s.get('style', '')}\nEstablishing environment plate for a live-action film: {loc['plate_prompt']}\n{NO_TEXT}"
         if force:
             p.remember(f"plate:{loc['id']}", None)
-        jobs[loc["id"]] = (lambda prompt=prompt, dst=dst, lid=loc["id"]: _wait_download(
-            p, f"plate:{lid}", lambda: lumos.submit_image(prompt, model=IMAGE_MODEL, aspect_ratio=_image_aspect(p),
-                                                         resolution="2K", quality="high"), dst, ".png", 1800))
+        jobs[loc["id"]] = lambda prompt=prompt, dst=dst, lid=loc["id"]: _draw(p, f"plate:{lid}", prompt, [], dst)
     dst_dir = p.path("plates"); dst_dir.mkdir(parents=True, exist_ok=True)
     return _parallel(jobs, workers)
 
@@ -216,17 +223,7 @@ def keyframes(p: Project, only: list[str] | None = None, force: bool = False, wo
         prompt, refs = keyframe_prompt(p, s, shot)
         write(p.path("keyframes", f"{sid}.prompt.txt"), prompt)
 
-        def job(prompt=prompt, refs=refs, dst=dst, sid=sid):
-            def submit():
-                uploads = [_upload(r, "image-to-image") for r in refs]
-                if uploads:
-                    return lumos.submit_image(prompt, uploads, model=IMAGE_MODEL, aspect_ratio=_image_aspect(p),
-                                              resolution="2K", quality="high")
-                return lumos.submit_image(prompt, model=IMAGE_MODEL, aspect_ratio=_image_aspect(p), resolution="2K",
-                                          quality="high")
-            return _wait_download(p, f"keyframe:{sid}", submit, dst, ".png", 1800,
-                                  fingerprint=_fingerprint(prompt, *refs))
-        jobs[sid] = job
+        jobs[sid] = lambda prompt=prompt, refs=refs, dst=dst, sid=sid: _draw(p, f"keyframe:{sid}", prompt, refs, dst)
     return _parallel(jobs, workers)
 
 
@@ -247,11 +244,7 @@ def cover(p: Project, force: bool = False) -> Path:
               + (f" and a smaller subtitle 「{c.get('subtitle')}」" if c.get("subtitle") else "")
               + ", heavy sans-serif, white or gold with thick dark outline, perfectly legible, no other text, no watermark.")
     write(p.path("cover.prompt.txt"), prompt)
-
-    def submit():
-        return lumos.submit_image(prompt, [_upload(r, "image-to-image") for r in refs], model=IMAGE_MODEL,
-                                  aspect_ratio=_image_aspect(p), resolution="2K", quality="high")
-    return _wait_download(p, "cover", submit, dst, ".png", 1800, fingerprint=_fingerprint(prompt, *refs))
+    return _draw(p, "cover", prompt, refs, dst)
 
 
 # ---------------------------------------------------------------- clips

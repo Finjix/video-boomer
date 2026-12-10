@@ -1,6 +1,6 @@
 # video-boomer
 
-批量生成 AI 剧情视频的工作流。生成能力来自 Lumos（Legil）：视频用 Magi-2（图生视频、视频生视频），图片用 GPT-Image-2.6，用户通过飞书扫码登录获得权限。
+批量生成 AI 剧情视频的工作流。视频来自 Lumos（Legil）的 Magi-2（图生视频、视频生视频），用户通过飞书扫码登录获得权限；图片用 Codex 内置的 image_gen（`imagegen` skill，无头运行 `codex exec`，走 Codex 应用的 ChatGPT 登录，不需要 API key）。
 
 ## 准备
 
@@ -19,16 +19,16 @@ python -m boomer auth           # 查看登录状态（登录由 lumos-api 包�
 python -m boomer v2v "提示词" --video src.mp4 --duration 5 --aspect 9:16
 python -m boomer i2v "提示词" --image a.png b.png [--audio voice.mp3]
 python -m boomer frames first.png last.png --prompt "提示词"
-python -m boomer image "提示词" [--image ref.png] --aspect 9:16 --resolution 2K
+python -m boomer image "提示词" [--image ref.png] --aspect 9:16 [--out out.png]
 python -m boomer status <generation_id>
 ```
-生成命令会上传素材、提交、轮询并把结果下载到数据目录的 `output/`（见下文“数据目录”）；`--no-wait` 只提交。视频选项：`--no-audio`、`--enhance`（提示词优化默认关闭）。
+生成命令会上传素材、提交、轮询并把结果下载到数据目录的 `output/`（见下文“数据目录”）；`--no-wait` 只提交。视频选项：`--no-audio`、`--enhance`（提示词优化默认关闭）。`image` 调用 Codex 生图（约 1 分钟一张），输出按画幅居中裁成精确比例；找不到 Codex 时用环境变量 `CODEX_EXE` 指向 `codex.exe`（默认用 PATH 上的 `codex`，或已安装的 Codex 应用里最新版本自带的那个）。
 
 接口细节和实测特性（同期声、25fps 重复帧、片尾静止帧等）见 [docs/lumos-magi2.md](docs/lumos-magi2.md)。`probe/` 中是探测脚本：`drive.py` 驱动页面并拦截提交请求（不消耗额度），`capture.py` 记录页面接口调用。
 
 ## AI 剧情买量视频工作流
 
-流程：给出方向 → Gemini-neon 发散创意并写分镜，主 agent 审阅 → GPT-Image-2.6 生成场景空镜、首帧关键帧和封面 → Magi-2 首帧生视频（含同期声；同一地点连续的镜头合成一次生成，再按硬切切开）→ Gemini 质检和对齐台词 → ffmpeg 合成成片 → 每秒 2 帧抽帧终审。成片规格：≤50 秒（剧情多长就多长），整体 1.1 倍速，1080p，25fps，CRF 22，AAC 192kbps 44.1kHz，-12 LUFS；带字幕、警示语贴片和 BGM，封面内嵌。转横竖版按原脚本用另一画幅重新生成（`variant` 命令），剧情、台词和 BGM 不变；横竖版可以并发出。
+流程：给出方向 → Gemini-neon 发散创意并写分镜，主 agent 审阅 → Codex image_gen 生成场景空镜、首帧关键帧和封面 → Magi-2 首帧生视频（含同期声；同一地点连续的镜头合成一次生成，再按硬切切开）→ Gemini 质检和对齐台词 → ffmpeg 合成成片 → 每秒 2 帧抽帧终审。成片规格：≤50 秒（剧情多长就多长），整体 1.1 倍速，1080p，25fps，CRF 22，AAC 192kbps 44.1kHz，-12 LUFS；带字幕、警示语贴片和 BGM，封面内嵌。转横竖版按原脚本用另一画幅重新生成（`variant` 命令），剧情、台词和 BGM 不变；横竖版可以并发出。
 
 ```
 python -m boomer.drama new demo --direction D:\方向.txt --sample-video D:\示例视频.mp4 --assets D:\角色 --aspect 16:9

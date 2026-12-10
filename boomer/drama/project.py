@@ -7,10 +7,10 @@ r"""A drama-ad project folder: the brief, the creative files, generated media an
   concepts.json / .md        divergent concepts from Gemini
   review/*.md                the main agent's review notes (fed back to Gemini)
   script.json                current shot script (older versions: script.v<N>.json)
-  plates/<location>.png      location plates (GPT-Image), reused as references for keyframes
-  keyframes/<shot>.png       first frames (GPT-Image, character sheets + plate as references)
+  plates/<location>.png      location plates (Codex image_gen), reused as references for keyframes
+  keyframes/<shot>.png       first frames (Codex image_gen, character sheets + plate as references)
   clips/<shot>.mp4           Magi-2 clips (+ <shot>.qa.json speech timing and checks)
-  cover.png                  cover (GPT-Image)
+  cover.png                  cover (Codex image_gen)
   edl.json                   edit decision list: trims and subtitles per shot (editable)
   final/                     the deliverables
   state.json                 generation ids, so an interrupted run can pick up its submissions

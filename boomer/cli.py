@@ -1,4 +1,4 @@
-"""video-boomer: Lumos login and Magi-2 video generation from the command line.
+"""video-boomer: Lumos login, Magi-2 video and Codex image generation from the command line.
 
   python -m boomer login                       Feishu QR login (opens the QR image; scan with Feishu)
   python -m boomer auth                        show the stored login
@@ -6,9 +6,9 @@
   python -m boomer v2v  "prompt" --video v.mp4 [--image a.png] [--audio a.mp3]
   python -m boomer i2v  "prompt" --image a.png [b.png ...] [--audio a.mp3]
   python -m boomer frames first.png [last.png] [--prompt "..."]
-  python -m boomer image "prompt" [--image ref.png ...] [--model gpt-image-2.6-sunburst] [--aspect 9:16]
+  python -m boomer image "prompt" [--image ref.png ...] [--aspect 9:16]   (Codex image_gen, ChatGPT login)
 Video: --duration 4-30 --aspect 16:9 --no-audio --enhance (prompt enhancement is off by default)
-All: --out DIR --no-wait
+Video: --out DIR --no-wait; image: --out FILE.png or DIR
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from pathlib import Path
 
 from lumos_api import credentials, lumos, net
 
+from boomer import codex_image
 from boomer.common import data_dir
 
 
@@ -65,17 +66,10 @@ def main() -> None:
 
     v2v = generation("v2v"); v2v.add_argument("prompt"); v2v.add_argument("--video", nargs="+", required=True)
     v2v.add_argument("--image", nargs="*"); v2v.add_argument("--audio", nargs="*")
-    image = sub.add_parser("image", help="GPT-Image-2.6 text/image to image")
+    image = sub.add_parser("image", help="Codex image_gen text/image to image")
     image.add_argument("prompt"); image.add_argument("--image", nargs="*")
-    image.add_argument("--model", default=lumos.IMAGE_MODELS[0], choices=lumos.IMAGE_MODELS)
-    image.add_argument("--aspect", default="1:1", choices=lumos.IMAGE_ASPECTS)
-    image.add_argument("--resolution", default="1K", choices=lumos.IMAGE_RESOLUTIONS)
-    image.add_argument("--quality", default="auto", choices=lumos.IMAGE_QUALITIES)
-    image.add_argument("--format", default="png", choices=lumos.IMAGE_FORMATS)
-    image.add_argument("--background", default="auto", choices=("auto", "opaque", "transparent"))
-    image.add_argument("--count", type=int, default=1)
-    image.add_argument("--out", default=str(data_dir() / "output")); image.add_argument("--timeout", type=float, default=1800)
-    image.add_argument("--no-wait", action="store_true")
+    image.add_argument("--aspect", default="1:1", choices=codex_image.ASPECTS)
+    image.add_argument("--out", default=str(data_dir() / "output")); image.add_argument("--timeout", type=float, default=1200)
     i2v = generation("i2v"); i2v.add_argument("prompt"); i2v.add_argument("--image", nargs="+", required=True)
     i2v.add_argument("--audio", nargs="*")
     frames = generation("frames"); frames.add_argument("first"); frames.add_argument("last", nargs="?")
@@ -107,11 +101,13 @@ def main() -> None:
             print(json.dumps(lumos.generation(args.generation_id), ensure_ascii=False, indent=1))
             code = 0
         elif args.command == "image":
-            refs = _uploads(args.image, "image-to-image")
-            submitted = lumos.submit_image(args.prompt, refs, model=args.model, aspect_ratio=args.aspect,
-                                           resolution=args.resolution, quality=args.quality, output_format=args.format,
-                                           background=args.background, sample_count=args.count)
-            code = _finish(args, submitted, "." + ("jpg" if args.format == "jpeg" else args.format))
+            out = Path(args.out)
+            if out.suffix.lower() != ".png":
+                out = out / f"image-{time.strftime('%Y%m%d-%H%M%S')}.png"
+            path = codex_image.generate(args.prompt, out, args.image, aspect=args.aspect, timeout=args.timeout,
+                                        on_thread=lambda t: print(f"codex thread {t}", flush=True))
+            print(f"saved {path}", flush=True)
+            code = 0
         else:
             common = dict(duration=args.duration, aspect_ratio=args.aspect, generate_audio=not args.no_audio,
                           enhance_prompt=args.enhance)
@@ -130,6 +126,6 @@ def main() -> None:
         print(f"login needed: {error}", file=sys.stderr); code = 2
     except ValueError as error:
         print(f"error: {error}", file=sys.stderr); code = 2
-    except (RuntimeError, net.HttpError, TimeoutError) as error:
+    except (RuntimeError, net.HttpError, TimeoutError, FileNotFoundError) as error:
         print(f"service error: {error}", file=sys.stderr); code = 3
     raise SystemExit(code)
