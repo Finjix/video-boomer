@@ -346,7 +346,7 @@ SNOW_MOVING = ("背景要像真实外景一样是活的：远处的风雪雾气�
 # Naming each background element and how it moves (script: location background_motion, shot background) is what
 # brings the background to life; these lines make the named motion start on frame one and keep going.
 BG_MOVING = ("背景里写到的会动的东西（烟、火、旗、布帘、蒸汽、灯、群演、飘雪）从第一帧就开始动，整段一直在动，"
-             "不要等人物说完才动，也不要动一下就停；运镜要带出前景、人物和背景之间的视差；")
+             "不要等人物说完才动，也不要动一下就停；")
 EXTRAS_MOVING = ("画面里的群演、路人和窗内的人也全程在动（吃饭、说笑、举杯、转头、走动），不能像照片一样定格不动；")
 
 
@@ -453,8 +453,8 @@ def _style_tail(shots: list[dict], multi: bool = False, move: str = "") -> str:
 
 def video_prompt(p: Project, s: dict, shot: dict) -> str:
     """The prompt of a shot generated alone."""
-    move = (f"镜头：{shot.get('shot', '')}，运镜只做这一个：{shot['camera']}，从首帧构图开始，不切换景别、不新增人物；"
-            if shot.get("camera") else "")
+    move = (f"镜头：{shot.get('shot', '')}，运镜：{shot['camera']}，从首帧构图开始，按写的顺序做完整，运动平稳连贯、不抖、"
+            f"不突然跳景别，不新增人物；" if shot.get("camera") else "")
     acting = (f"表演节拍：{shot['acting']}\n" if shot.get("acting") else "")
     if shot.get("end_state"):
         acting += f"末态：这一镜结束时{shot['end_state']}；动作做完整，不提前停住。\n"

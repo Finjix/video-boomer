@@ -252,25 +252,6 @@ def moving_range(src: Path, fps: float | None = None) -> tuple[float, float]:
     return round(first, 3), round(last, 3)
 
 
-def corner_motion(src: Path, start: float | None = None, length: float | None = None) -> float:
-    """Mean frame-to-frame luma change in the busier of the two top corners (a third of the width, 30% of the height).
-
-    A snowy background whose snow is frozen scores ~1.5-3; real falling snow or a moving camera scores 4+.
-    Magi's repeated 25th frames (diff 0) are left out."""
-    best = 0.0
-    for x in ("0", "iw*2/3"):
-        window = (["-ss", f"{start:.3f}"] if start is not None else []) + (["-t", f"{length:.3f}"] if length else [])
-        out = subprocess.run([FFMPEG, "-hide_banner", "-nostats", *window, "-i", str(src), "-map", "0:v:0", "-vf",
-                              f"crop=iw/3:ih*0.3:{x}:0,scale=320:-2,signalstats,"
-                              "metadata=print:key=lavfi.signalstats.YDIF:file=-", "-an", "-f", "null", "-"],
-                             capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
-        values = [float(v) for v in re.findall(r"YDIF=([0-9.]+)", out)[1:]]
-        values = [v for v in values if v > 0.05]
-        if values:
-            best = max(best, sum(values) / len(values))
-    return round(best, 2)
-
-
 def snow_layer(dst: Path, size: tuple[int, int] = (1920, 1080), seconds: float = 8.0, fps: int = 24, seed: int = 7) -> Path:
     """A seamlessly looping falling-snow matte (white flakes on black, grey = opacity) for compositing over shots.
 

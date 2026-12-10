@@ -536,13 +536,6 @@ def render(p: Project, out_name: str | None = None) -> Path:
 
 
 
-def is_snowy(p: Project, shot: dict) -> bool:
-    """A shot whose prompts or location mention snow: it gets the composited snowfall."""
-    places = {l["id"]: l.get("plate_prompt", "") for l in p.script().get("locations", [])}
-    text = (shot.get("video_prompt", "") + shot.get("keyframe_prompt", "") + places.get(shot.get("location"), "")).lower()
-    return any(w in text for w in ("雪", "snow", "blizzard"))
-
-
 def _snow_windows(p: Project, edl: dict) -> list[tuple[float, float]]:
     """Timeline spans that get the composited snow: only rows (or overrides) with "snow_fx": true. It is a last resort
     for a shot whose snow Magi left frozen; a film-wide snow layer reads as overdone (user feedback). Neighbouring spans merge; the last one runs through the end hold."""

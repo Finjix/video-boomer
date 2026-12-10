@@ -18,8 +18,7 @@ from boomer.drama.project import Project, read, write
 
 FPS = 2                # frames per second pulled from the cut
 PER_SHEET = 12         # 4 x 3 frames, 6 s of film per sheet
-STILL_BG = 4.0         # media.corner_motion (on the cut) below this in a snowy shot: check that the snow really moves
-                       # (white flakes over snowy ground also read low, so this is a lead to look at, not a verdict)
+
 
 def _timeline(edl: dict) -> list[tuple[float, float, dict]]:
     t = 1 / edit.FPS if edl.get("cover_frame") else 0.0
@@ -52,8 +51,6 @@ def metrics(p: Project, edl: dict, video: Path) -> dict:
         rows.append({"id": r["id"], "start": round(a, 2), "seconds": round(b - a, 2), "speed": r.get("speed", 1.0),
                      "size": creative.shot_size(shot), "ots": "过肩" in shot.get("shot", ""),
                      "moves": "/".join(sorted(creative.camera_moves(shot))) or "固定",
-                     "bg_motion": media.corner_motion(video, a + 1 / edit.FPS, max(0.3, b - a - 2 / edit.FPS)),
-                     "snowy": edit.is_snowy(p, shot) and r.get("snow_fx", True) is not False,
                      "cast_in_frame": len(set(shot.get("cast", []))), "talks": bool(r["subs"]),
                      "heard_cps": round(chars / talk, 1) if talk > 0.2 else None})
     total = media.duration(video)
@@ -67,9 +64,6 @@ def metrics(p: Project, edl: dict, video: Path) -> dict:
             "heard_cps_median": sorted(rates)[len(rates) // 2] if rates else None,
             "slow_shots": [x["id"] for x in rows if x["heard_cps"] and x["heard_cps"] < 4.5],
             "sizes": sorted({x["size"] for x in rows}), "ots_shots": [x["id"] for x in rows if x["ots"]],
-            "moves": sorted({m for x in rows for m in x["moves"].split("/")}),
-            "camera_problems": creative.camera_problems(list(script.values())),
-            "still_background": [x["id"] for x in rows if x["snowy"] and x["bg_motion"] < STILL_BG],
             "rows": rows}
 
 
@@ -125,8 +119,8 @@ MATCH = 0.75           # heard vs subtitle similarity (characters) below this is
 CHECKLIST = """## 主审逐张看联系表（必做）
 1. 画面：人物崩坏（脸、手、肢体）；同一角色在不同镜头外观不一致；穿帮（多余人物、文字、乱码）；字幕挡脸或压警示语；
    卡顿、静帧；跳切导致动作突变；构图和剧情不符；背景和飘雪真的在动（相邻几格雪花位置完全不变就是静止）；背景群演、
-   路人、窗内人物没有全程定格；每镜的运镜真的拍出来了；过肩镜头前景肩背虚化、没挡住说话人的脸；封面帧。
-2. 节奏和投放逻辑：前 3 秒钩子成立；没有拖沓、没人说话的空镜头；多人同框够多；景别有变化、有过肩正反打，不显得平；
+   路人、窗内人物没有全程定格；每镜的运镜真的拍出来了（做完整、方向对）；画面抖动、闪烁、突然跳变、运动中变形、穿模（2 帧看不清的地方按每秒 4–6 帧细看，有 bug 就回片段重拍）；过肩镜头前景肩背虚化、没挡住说话人的脸；封面帧。
+2. 节奏和投放逻辑：前 3 秒钩子成立；没有拖沓、没人说话的空镜头；多人同框够多；景别、机位、运镜和衔接每一处都有动机、看得出设计，不乱用也不平；有示例视频时，拍法对照示例的镜头语言（analysis/sample.json）；
    剧情链条按方向走完、好懂；因果成立：每句台词对得上画面里的动作，面板和屏幕状态按动作顺序变，数字前后一致，人物不瞬移。
 3. 声音：下面逐镜听台词列出的疑点逐条核实（台词和字幕一致、首字和尾字完整）；BGM 不盖台词，音量没有突变。"""
 
@@ -187,10 +181,7 @@ def markdown(r: dict) -> str:
            f"- 镜头 {m['shots']} 个，平均 {m['avg_shot']}s；多人同框 {m['group_shots']}",
            f"- 无台词镜头 {len(m['silent_shots'])} 个（{', '.join(m['silent_shots']) or '无'}），共 {m['silent_seconds']}s",
            f"- 听感语速中位数 {m['heard_cps_median']} 字/秒；偏慢（<4.5）：{', '.join(m['slow_shots']) or '无'}",
-           f"- 景别 {len(m['sizes'])} 种（{'、'.join(m['sizes'])}）；过肩 {len(m['ots_shots'])} 镜；运镜 {'、'.join(m['moves'])}",
-           f"- 镜头语言检查：{'ok' if not m['camera_problems'] else '; '.join(m['camera_problems'])}",
-           f"- 背景/雪花疑似静止（角落运动 <{STILL_BG}）：{', '.join(m['still_background']) or '无'}"
-           "（逐镜按 0.5 秒间隔对比背景截图核实）",
+           f"- 景别 {len(m['sizes'])} 种（{'、'.join(m['sizes'])}）；过肩 {len(m['ots_shots'])} 镜",
            f"- 切点：{'clean' if not r['cuts'] else '; '.join(r['cuts'])}",
            f"- 台词完整（切点不压在人声上）：{'clean' if not r.get('speech_cuts') else '; '.join(r['speech_cuts'])}",
            f"- 抽帧（每秒 2 帧）联系表：{len(r['sheets'])} 张，review/final_sheet_*.jpg（主审须逐张看完）", "",

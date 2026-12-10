@@ -108,7 +108,6 @@ def check(p: Project) -> list[str]:
             problems.append(f"{x['id']}: {n} chars over {x.get('seconds')}s plans slow speech; shorten the shot")
         if len(x.get("dialogue", [])) > 1 and len(set(x.get("cast", []))) < 2:
             problems.append(f"{x['id']}: several lines but only one person in frame")
-    problems += camera_problems(shots)
     problems += staging_problems(s)
     problems += quote_problems(shots)
     from boomer.drama import render          # render imports this module
@@ -187,31 +186,6 @@ def shot_size(shot: dict) -> str:
 def camera_moves(shot: dict) -> set:
     text = shot.get("camera", "")
     return {v for k, v in MOVES.items() if k in text}
-
-
-def camera_problems(shots: list[dict]) -> list[str]:
-    """Shot-size variety, no two neighbours alike, over-the-shoulder coverage and camera-move variety."""
-    problems = []
-    sizes = [shot_size(x) for x in shots]
-    if len(set(sizes) - {"?"}) < 4:
-        problems.append(f"only {len(set(sizes) - {'?'})} shot sizes used ({', '.join(sorted(set(sizes)))}); want 4+")
-    for a, b, sa, sb in zip(shots, shots[1:], sizes, sizes[1:]):
-        ots_a, ots_b = "过肩" in a.get("shot", ""), "过肩" in b.get("shot", "")
-        # an OTS pair (shot/reverse) is two angles even at one size
-        if sa == sb and not ots_a and not ots_b and camera_moves(a) == camera_moves(b):
-            problems.append(f"{a['id']}→{b['id']}: same size ({sa}) and same camera; change size or angle")
-    two_talk = [x for x in shots if len({d.get("who") for d in x.get("dialogue", [])}) > 1
-                or len(set(x.get("cast", []))) >= 2 and x.get("dialogue")]
-    ots = [x for x in shots if "过肩" in x.get("shot", "")]
-    if two_talk and len(ots) < 2:
-        problems.append(f"{len(ots)} over-the-shoulder shots; want at least one shot/reverse pair (2)")
-    moves = set().union(*[camera_moves(x) for x in shots]) if shots else set()
-    if len(moves) < 4:
-        problems.append(f"camera moves used: {', '.join(sorted(moves)) or 'none'}; want 4+ kinds")
-    static = [x["id"] for x in shots if not camera_moves(x)]
-    if len(static) > 3:
-        problems.append(f"{len(static)} shots without a camera move ({', '.join(static)}); at most 3")
-    return problems
 
 
 def staging_problems(s: dict) -> list[str]:
