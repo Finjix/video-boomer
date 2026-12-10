@@ -19,8 +19,8 @@ from pathlib import Path
 from lumos_api import credentials, net
 
 BASE = os.environ.get("GEMINI_NEON_BASE", "https://lumos.diandian.info/winky/gemini/v1/models")
-MODEL = os.environ.get("GEMINI_NEON_MODEL", "gemini-4-neon")
-INLINE_LIMIT = 18 * 1024 * 1024        # keep a request comfortably under the gateway body limit
+MODEL = os.environ.get("GEMINI_NEON_MODEL", "gemini-3.8-flash")
+INLINE_LIMIT = 256_000_000          # gateway body limit (bytes)
 
 
 def key() -> str:

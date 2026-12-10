@@ -85,7 +85,7 @@
 **提示词**
 - “憋红了脸”这类颜色描述会把整张脸染成不自然的颜色。
 
-**Gemini**（`https://lumos.diandian.info/winky/gemini/v1/models/gemini-4-neon:generateContent`）：工作流里只用来做语音转写，只发音频，不发图片和视频。
+**Gemini**（`https://lumos.diandian.info/winky/gemini/v1/models/gemini-3.8-flash:generateContent`）：工作流里只用来做语音转写，只发音频，不发图片和视频。
 - 鉴权：请求头 `x-goog-api-key`。
 - `generationConfig.thinkingConfig.thinkingLevel = "high"` 有效。
 - 支持在 `inlineData` 里直接放音频（16 kHz 单声道 MP3，几 MB 以内）。
