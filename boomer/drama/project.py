@@ -11,12 +11,14 @@ r"""A drama-ad project folder: the brief, the creative files, generated media an
   script.json                current shot script, written by the main agent (docs/drama-script-spec.md); every
                              checked version is kept as script.v<N>.json
   plates/<location>.png      location plates (Codex image_gen), reused as references for keyframes
-  keyframes/<shot>.png       first frames (Codex image_gen, character sheets + plate as references)
+  masters/<location>.png     staging masters: the location's people in its blocking, wide (character sheets + plate
+                             as references); a reference for every keyframe there with people in it
+  keyframes/<shot>.png       first frames (Codex image_gen, character sheets + plate + master as references)
   clips/<shot>.mp4           Magi-2 clips (+ <shot>.qa.json speech timing and checks, <shot>.src.json when cut out
                              of a clip group, <shot>.first.png when a solo re-shoot starts from the old clip's opening)
   clips/groups/              clip-group generations, their prompts and cut reports
   cover.png                  cover (Codex image_gen)
-  review/keyframes.jpg       plates, keyframes and cover on one sheet
+  review/keyframes.jpg       plates, masters, keyframes and cover on one sheet
   edl.json                   edit decision list: trims and subtitles per shot (editable)
   final/                     the deliverables
   state.json                 generation ids, so an interrupted run can pick up its submissions

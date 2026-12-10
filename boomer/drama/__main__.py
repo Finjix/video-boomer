@@ -11,14 +11,17 @@ docs/drama-script-spec.md) and judges every picture; Gemini only transcribes aud
   python -m boomer.drama analyze NAME            the sample video as 2 fps frame sheets + its dialogue (Gemini ASR),
                                  and the asset list, for the main agent to write analysis/sample.json and assets.json
   python -m boomer.drama check NAME...           mechanical checks + script.md table for review (keeps script.v<N>.json)
-  python -m boomer.drama images NAME...          every missing plate, keyframe and the cover, then review/keyframes.jpg
-  python -m boomer.drama plates|keyframes|clips|qa NAME... [--shots S01 S02] [--force] [--workers 8]
+  python -m boomer.drama images NAME...          every missing plate, staging master, keyframe and the cover, then
+                                 review/keyframes.jpg
+  python -m boomer.drama plates|masters|keyframes|clips|qa NAME... [--shots S01 S02] [--force] [--workers 8]
+                                 masters: one wide frame per location with its people in the blocking, a reference for
+                                 every keyframe there (plates/masters take location ids in --shots);
                                  clips: consecutive shots of a location are generated together (clip groups, <=30 s, any number of shots);
                                  --shots regenerates the groups holding them, --solo those shots alone; QA runs as each
                                  group lands (--no-qa to skip): contact sheet + Gemini transcript of the audio
   python -m boomer.drama groups NAME             list the clip groups and their timing
   python -m boomer.drama cover NAME... [--force]
-  python -m boomer.drama sheet NAME...           plates + keyframes + cover on one sheet (review/keyframes.jpg)
+  python -m boomer.drama sheet NAME...           plates + masters + keyframes + cover on one sheet (review/keyframes.jpg)
   python -m boomer.drama edl NAME...             edit decision list from script + QA (+ review/edl_overrides.json)
   python -m boomer.drama final NAME...           render final/<name>_16x9.mp4, then the review below
   python -m boomer.drama review NAME... [--no-listen]  2 fps frame sheets + pacing metrics + per-shot listening (Gemini ASR)
@@ -45,7 +48,7 @@ from boomer.common import DATA_ENV, data_dir, use_data_dir
 from boomer.drama import creative, edit, media, render, review
 from boomer.drama.project import Project, collect_assets, write
 
-MULTI = ("check", "images", "plates", "keyframes", "clips", "qa", "cover", "sheet", "edl", "final", "review")
+MULTI = ("check", "images", "plates", "masters", "keyframes", "clips", "qa", "cover", "sheet", "edl", "final", "review")
 
 
 def _work_folder(a) -> None:
@@ -78,7 +81,7 @@ def _print_check(p: Project) -> None:
 
 
 def _generate(a, p: Project, workers: int) -> bool:
-    """plates/keyframes/clips/qa/images/cover for one project; prints its results; True when all succeeded."""
+    """plates/masters/keyframes/clips/qa/images/cover for one project; prints its results; True when all succeeded."""
     if a.cmd == "cover":
         print(render.cover(p, force=a.force))
         return True
@@ -121,7 +124,7 @@ def _one(a, p: Project, workers: int) -> bool:
     """One project's run of a MULTI command."""
     if a.cmd == "check":
         _print_check(p)
-    elif a.cmd in ("plates", "keyframes", "clips", "qa", "images", "cover"):
+    elif a.cmd in ("plates", "masters", "keyframes", "clips", "qa", "images", "cover"):
         return _generate(a, p, workers)
     elif a.cmd == "sheet":
         print(render.contact_sheet(p))
@@ -221,7 +224,7 @@ def main() -> None:
     fi = add("final"); fi.add_argument("names", nargs="+"); fi.add_argument("--no-review", action="store_true")
     rw = add("review"); rw.add_argument("names", nargs="+")
     rw.add_argument("--no-listen", action="store_true", help="skip the per-shot Gemini transcription")
-    for name in ("plates", "keyframes", "clips", "qa"):
+    for name in ("plates", "masters", "keyframes", "clips", "qa"):
         g = add(name); g.add_argument("names", nargs="+"); g.add_argument("--shots", nargs="*")
         g.add_argument("--force", action="store_true")
         g.add_argument("--workers", type=int, default=8, help="parallel jobs, shared by all the named projects")

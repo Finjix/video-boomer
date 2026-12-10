@@ -1,9 +1,9 @@
-"""Generation stages: location plates and keyframes (Codex image_gen), the cover, Magi-2 clips, and clip QA (a contact
+"""Generation stages: location plates, staging masters and keyframes (Codex image_gen), the cover, Magi-2 clips, and clip QA (a contact
 sheet for the main agent to look at, and a Gemini transcript of the clip's audio).
 
 Every Magi submission's generation id is written to state.json before waiting, so a rerun resumes the wait instead
 of paying for a new generation (also a rerun of a `--force` command: force only replaces a generation that already
-finished). Work runs in parallel threads and streams: a keyframe starts as soon as its plate exists, and a clip's QA
+finished). Work runs in parallel threads and streams: a keyframe starts as soon as its plate and master exist, and a clip's QA
 as soon as its group is split. Existing outputs are skipped unless forced.
 """
 from __future__ import annotations
@@ -199,9 +199,89 @@ def _ensure_plate(p: Project, s: dict, location: str | None) -> None:
             _draw(p, f"plate:{location}", plate_prompt(s, loc), [], dst)
 
 
+# A staging master is one wide frame per location, drawn after its plate: every character of the location standing in
+# the blocking from the main camera. Every keyframe of that location takes it as a reference, so the people's sides,
+# facing and heights and the room's layout carry over between clip groups that are generated apart (the plate alone
+# has no people, and keyframes are drawn in parallel, blind to each other).
+
+def location_cast(s: dict, location: str | None) -> list[str]:
+    """Cast ids seen in the location's shots, in order of first appearance."""
+    return list(dict.fromkeys(w for x in s.get("shots", []) if x.get("location") == location for w in x.get("cast", [])))
+
+
+def wants_master(s: dict, location: str | None) -> bool:
+    """A location gets a master when two or more of its shots have people in them (one shot has nothing to match)."""
+    return sum(1 for x in s.get("shots", []) if x.get("location") == location and x.get("cast")) >= 2
+
+
+def master_prompt(p: Project, s: dict, loc: dict) -> tuple[str, list[Path]]:
+    cast = _cast_map(p, s)
+    refs, legend = [], []
+    for who in location_cast(s, loc["id"]):
+        c = cast[who]
+        refs.append(c["path"])
+        legend.append(f"Image {len(refs)} = {c['name']} (character sheet; use this exact face, hair, body shape and "
+                      f"costume; do NOT copy hand-held props from the sheet): {c.get('look_en', '')}")
+    plate = p.path("plates", f"{loc['id']}.png")
+    if plate.exists():
+        refs.append(plate)
+        legend.append(f"Image {len(refs)} = the location plate; this exact place, layout, lighting and colour palette.")
+    names = "、".join(cast[w]["name"] for w in location_cast(s, loc["id"]))
+    prompt = "\n".join([
+        s.get("style", ""), "Reference images:", *legend,
+        f"Staging master of this location: one wide shot from the main camera position showing the whole space and "
+        f"every character ({names}) in their fixed places, each person fully visible and clearly separated, nobody "
+        f"cut off by the frame edge. Every later shot of this location copies where each person stands, which way "
+        f"they face, their relative heights, and where the doors, windows and key props are.",
+        f"Place: {loc.get('plate_prompt', '')}",
+        *([f"Staging (keep exactly; left/right as seen from this main camera): {loc['blocking']}"]
+          if loc.get("blocking") else []),
+        *([f"Background: {loc['background_motion']}"] if loc.get("background_motion") else []),
+        "Photorealistic live-action film still, natural skin texture, cinematic lighting, real people (not 3D, "
+        "not cartoon).", SNOW_STILL, NO_TEXT])
+    return prompt, refs
+
+
+def draw_master(p: Project, s: dict, loc: dict) -> Path:
+    """The location's staging master; its plate is drawn first when it is missing."""
+    _ensure_plate(p, s, loc["id"])
+    prompt, refs = master_prompt(p, s, loc)
+    p.path("masters").mkdir(parents=True, exist_ok=True)
+    write(p.path("masters", f"{loc['id']}.prompt.txt"), prompt)
+    return _draw(p, f"master:{loc['id']}", prompt, refs, p.path("masters", f"{loc['id']}.png"))
+
+
+def _ensure_master(p: Project, s: dict, location: str | None) -> None:
+    """Draw a missing staging master once, however many keyframe jobs of the location ask for it at the same time."""
+    loc = next((l for l in s.get("locations", []) if l.get("id") == location), None)
+    dst = p.path("masters", f"{location}.png")
+    if not loc or not loc.get("plate_prompt") or not wants_master(s, location) or dst.exists():
+        return
+    with _PLATE_GUARD:
+        lock = _PLATE_LOCKS.setdefault((str(p.dir), "master", location), threading.Lock())
+    with lock:
+        if not dst.exists():
+            draw_master(p, s, loc)
+
+
+def masters(p: Project, only: list[str] | None = None, force: bool = False, workers: int = 6) -> dict:
+    """Staging masters of the locations that want one (wants_master); `only` names locations."""
+    s = p.script()
+    jobs = {}
+    for loc in s.get("locations", []):
+        if (only and loc["id"] not in only) or not loc.get("plate_prompt") or not wants_master(s, loc["id"]):
+            continue
+        if p.path("masters", f"{loc['id']}.png").exists() and not force:
+            continue
+        jobs[loc["id"]] = lambda loc=loc: draw_master(p, s, loc)
+    return _parallel(jobs, workers)
+
+
 def draw_keyframe(p: Project, s: dict, shot: dict) -> Path:
-    """A shot's keyframe; its location plate (a reference) is drawn first when it is missing."""
+    """A shot's keyframe; its location plate and staging master (references) are drawn first when missing."""
     _ensure_plate(p, s, shot.get("location"))
+    if shot.get("cast"):
+        _ensure_master(p, s, shot.get("location"))
     prompt, refs = keyframe_prompt(p, s, shot)
     write(p.path("keyframes", f"{shot['id']}.prompt.txt"), prompt)
     return _draw(p, f"keyframe:{shot['id']}", prompt, refs, p.path("keyframes", f"{shot['id']}.png"))
@@ -220,6 +300,14 @@ def keyframe_prompt(p: Project, s: dict, shot: dict) -> tuple[str, list[Path]]:
     if plate.exists():
         refs.append(plate)
         legend.append(f"Image {len(refs)} = the location plate; keep this environment, lighting and colour palette.")
+    master = p.path("masters", f"{shot.get('location')}.png")
+    if shot.get("cast") and master.exists():
+        refs.append(master)
+        legend.append(f"Image {len(refs)} = the staging master of this location (wide view from the main camera): keep "
+                      f"exactly where each person stands, which way they face, their relative heights, and where the "
+                      f"doors, windows and key props are; this shot only moves the camera (its own angle, size and "
+                      f"framing below), the poses, expressions and things in hand come from the shot description, and "
+                      f"only the people this shot describes appear in it.")
     staging = []
     loc = next((l for l in s.get("locations", []) if l.get("id") == shot.get("location")), {})
     if loc.get("blocking") and shot.get("cast"):
@@ -278,13 +366,13 @@ def _keyframe_jobs(p: Project, s: dict, only: list[str] | None, force: bool) -> 
 
 def keyframes(p: Project, only: list[str] | None = None, force: bool = False, workers: int = 8) -> dict:
     """First frames for the shots a clip starts from (needed_keyframes); shots named in `only` are always drawn.
-    A missing location plate is drawn first, and only that location's keyframes wait for it."""
+    A missing location plate and staging master are drawn first, and only that location's keyframes wait for them."""
     return _parallel(_keyframe_jobs(p, p.script(), only, force), workers)
 
 
 def images(p: Project, workers: int = 8) -> dict:
-    """Every missing image in one go: the plates, the keyframes the clips need (each as soon as its plate exists) and
-    the cover, then the review sheet (review/keyframes.jpg) with all of them."""
+    """Every missing image in one go: the plates, the staging masters, the keyframes the clips need (each as soon as
+    its plate and master exist) and the cover, then the review sheet (review/keyframes.jpg) with all of them."""
     s = p.script()
     jobs = _keyframe_jobs(p, s, None, False)
     if not p.path("cover.png").exists():
@@ -298,9 +386,10 @@ def images(p: Project, workers: int = 8) -> dict:
 
 
 def contact_sheet(p: Project) -> Path:
-    """Plates, keyframes and cover side by side with labels (review/keyframes.jpg)."""
+    """Plates, staging masters, keyframes and cover side by side with labels (review/keyframes.jpg)."""
     s = p.script()
     items = [(p.path("plates", f"{l['id']}.png"), f"plate {l['id']}") for l in s.get("locations", [])]
+    items += [(p.path("masters", f"{l['id']}.png"), f"master {l['id']}") for l in s.get("locations", [])]
     items += [(p.path("keyframes", f"{x['id']}.png"), x["id"]) for x in s["shots"]]
     items.append((p.path("cover.png"), "cover"))
     have = [(f, label) for f, label in items if f.exists()]
