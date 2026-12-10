@@ -381,10 +381,12 @@ def video_prompt(p: Project, s: dict, shot: dict) -> str:
 
 # A clip group is several consecutive shots of one location generated as ONE Magi clip with timed hard cuts, then split
 # at the cuts into clips/<shot>.mp4. Shots generated one by one each re-invent the room, so staging, props and faces
-# drift from cut to cut; inside one generation they stay put. Magi takes up to 30 s; past ~15 s it follows the
-# timing and the shot list less reliably, so check the cuts of long groups on their sheets.
+# drift from cut to cut; inside one generation they stay put. Magi takes up to 30 s and any number of shots (the
+# agent sizes groups by their length and shots). In 8 groups of 21-28 s the cuts still landed within 0.2 s of plan and
+# every line stayed in its shot; what slips past ~15 s is faces, outfits and props drifting from the first frame, so
+# long groups restate each character's look (LONG_GROUP).
 GROUP_MAX_SECONDS = 30
-GROUP_MAX_SHOTS = 8
+LONG_GROUP = 15
 
 
 def shot_window(shot: dict) -> float:
@@ -400,7 +402,7 @@ def shot_window(shot: dict) -> float:
 def clip_groups(s: dict) -> list[dict]:
     """[{"id", "shots": [shot dicts], "mode"}] in script order. The script may list them itself
     ("clip_groups": [["S01", "S02"], {"shots": ["S03", "S04"], "mode": "reference"}, ...]; unlisted shots go alone);
-    otherwise consecutive shots in the same location join up to GROUP_MAX_SHOTS / GROUP_MAX_SECONDS. A shot with
+    otherwise consecutive shots in the same location join up to GROUP_MAX_SECONDS. A shot with
     "solo": true, or the old per-shot "mode": "reference", is generated alone."""
     shots = s.get("shots", [])
     by_id = {x["id"]: x for x in shots}
@@ -424,7 +426,6 @@ def clip_groups(s: dict) -> list[dict]:
             alone = bool(x.get("solo")) or x.get("mode") == "reference"
             g = groups[-1] if groups else None
             if (g and not alone and not g["alone"] and x.get("location") == g["shots"][0].get("location")
-                    and len(g["shots"]) < GROUP_MAX_SHOTS
                     and sum(map(shot_window, g["shots"])) + shot_window(x) <= GROUP_MAX_SECONDS):
                 g["shots"].append(x)
             else:
@@ -466,6 +467,12 @@ def group_prompt(p: Project, s: dict, g: dict) -> str:
         head.append("；".join(legend) + "。")
     else:
         head.append("视频的第一帧就是镜头1的第一帧。")
+    if total > LONG_GROUP:
+        cast = _cast_map(p, s)
+        who = [cast[w] for w in dict.fromkeys(w for x in shots for w in x.get("cast", [])) if w in cast]
+        looks = "；".join(f"{c['name']}：{c['look_zh']}" for c in who if c.get("look_zh"))
+        head.append("这段较长，从头到尾每个人的脸型、五官、发型、服装颜色款式和手里的道具都和第一帧一模一样，"
+                    "后半段也不能变脸、变衣服、变道具" + (f"（{looks}）" if looks else "") + "。")
     if loc.get("blocking"):
         head.append(f"固定站位：{loc['blocking']}")
     if loc.get("background_motion"):
@@ -525,16 +532,19 @@ def split_group(p: Project, g: dict, src: Path) -> dict:
     fps = num / den
     diffs = media.motion(src)
     n_frames = len(diffs)
-    body = sorted(diffs[1:]) or [0.0]
-    threshold = max(CUT_DIFF, 5 * body[len(body) // 2])
-    peaks = [i for i in range(1, n_frames) if diffs[i] >= threshold and diffs[i] >= max(diffs[max(1, i - 3):i + 4])]
-    cuts, report = [0], []
+    peaks = cut_peaks(diffs)
+    cuts, report, blends = [0], [], set()   # blends: cuts whose frame before is a dissolve frame, dropped
     for k, (a, _) in enumerate(spans[1:], 1):
         want = round(a * fps)
         near = [i for i in peaks if abs(i - want) <= 1.5 * fps and i > cuts[-1] + 0.5 * fps]
-        if near:
-            i = min(near, key=lambda i: abs(i - want))
-            report.append({"cut": k, "planned": a, "found": round(i / fps, 3), "diff": round(diffs[i], 1)})
+        weak = [] if near else weak_cuts(diffs, want, fps, cuts[-1])
+        if near or weak:
+            i = min(near, key=lambda i: abs(i - want)) if near else max(weak, key=lambda i: diffs[i])
+            report.append({"cut": k, "planned": a, "found": round(i / fps, 3), "diff": round(diffs[i], 1),
+                           **({} if near else {"weak": True})})
+            if not near:
+                blends.add(i)
+                _log(f"{g['id']}: weak hard cut at {i / fps:.2f}s (planned {a:.2f}s, before {shots[k]['id']}) -- check it")
         else:
             i = max(cuts[-1] + 1, min(n_frames - 1, want))
             report.append({"cut": k, "planned": a, "found": None})
@@ -547,7 +557,7 @@ def split_group(p: Project, g: dict, src: Path) -> dict:
 
     def cut(k: int, x: dict) -> None:
         dst = p.path("clips", f"{x['id']}.mp4")
-        a, b = cuts[k], cuts[k + 1]
+        a, b = cuts[k], cuts[k + 1] - (cuts[k + 1] in blends)
         p.path("clips", f"{x['id']}.qa.json").unlink(missing_ok=True)          # the old QA is for the old clip
         # an intermediate (the final cut re-encodes it): visually lossless CRF 12, fast preset
         media.run([media.FFMPEG, "-v", "error", "-y", "-i", src,
@@ -566,6 +576,41 @@ def split_group(p: Project, g: dict, src: Path) -> dict:
 
 
 CUT_DIFF = 12.0        # media.motion (luma difference at 320 px) of a hard cut; motion inside a shot stays far lower
+CUT_RISE = 3.0         # ... a cut stands this many times above the motion of the calmer side of it
+CUT_OVER = 1.5         # ... and this many times above the busier side (a fast push can open the next shot)
+
+
+def cut_peaks(diffs: list[float]) -> list[int]:
+    """Frames that open a hard cut: a frame difference of at least CUT_DIFF, the highest within 3 frames, and
+    above the median motion of the 6 frames on each side (CUT_RISE x the calmer side, CUT_OVER x the busier one,
+    since the next shot may open on a fast push). The baseline is local, not the clip's median: in a long
+    group with fast camera moves the clip median runs high, and a 5x-median rule missed a real cut (diff 30 at 9.9 s
+    of a 22 s group)."""
+    peaks = []
+    for i in range(1, len(diffs)):
+        d = diffs[i]
+        if d < CUT_DIFF or d < max(diffs[max(1, i - 3):i + 4]):
+            continue
+        sides = [sorted(w)[len(w) // 2] if w else 0.0 for w in (diffs[max(1, i - 6):i], diffs[i + 2:i + 8])]
+        if d >= CUT_RISE * min(sides) and d >= CUT_OVER * max(sides):
+            peaks.append(i)
+    return peaks
+
+
+def weak_cuts(diffs: list[float], want: int, fps: float, after: int) -> list[int]:
+    """When no clear cut is near a planned one: frames within 0.75 s of it that still spike (CUT_DIFF, the highest
+    within 3 frames, twice the calmer side and CUT_OVER x the busier one). Magi sometimes cuts between two dark,
+    similar shots (diff 21 over ~9 around it at 17.6 s of a 28 s group); splitting at the planned time instead left
+    frames of one shot in the next."""
+    out = []
+    for i in range(max(after + int(0.5 * fps), want - int(0.75 * fps)), min(len(diffs), want + int(0.75 * fps) + 1)):
+        d = diffs[i]
+        if d < CUT_DIFF or d < max(diffs[max(1, i - 3):i + 4]):
+            continue
+        sides = [sorted(w)[len(w) // 2] if w else 0.0 for w in (diffs[max(1, i - 6):i], diffs[i + 2:i + 8])]
+        if d >= 2 * min(sides) and d >= CUT_OVER * max(sides):
+            out.append(i)
+    return out
 
 
 def clips(p: Project, only: list[str] | None = None, force: bool = False, workers: int = 8, solo: bool = False,

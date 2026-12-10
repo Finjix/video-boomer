@@ -1,7 +1,7 @@
 """Drama-ad workflow stages (see .claude/skills/drama-ad/SKILL.md for the full procedure).
 
   python -m boomer.drama new NAME --direction D:/方向.txt [--sample-video v.mp4] [--sample-script s.txt]
-                                  --assets D:/角色 [more dirs/files] --aspect 16:9 [--max-seconds 50] [--notes "..."]
+                                  --assets D:/角色 [more dirs/files] --aspect 16:9 [--max-seconds 60] [--notes "..."]
   python -m boomer.drama variant SRC NAME --aspect 9:16   the same film in the other aspect: copies brief, analysis,
                                  script and bgm/ from SRC, then Gemini re-frames it (reframe); --no-reframe to do it by hand
   python -m boomer.drama reframe NAME [--notes-file f.md]  re-stage a variant's framing fields only (story untouched)
@@ -12,7 +12,7 @@
   python -m boomer.drama check NAME...           mechanical checks + script.md table for review
   python -m boomer.drama images NAME...          every missing plate, keyframe and the cover, then review/keyframes.jpg
   python -m boomer.drama plates|keyframes|clips|qa NAME... [--shots S01 S02] [--force] [--workers 8]
-                                 clips: consecutive shots of a location are generated together (clip groups, <=30 s, <=8 shots);
+                                 clips: consecutive shots of a location are generated together (clip groups, <=30 s, any number of shots);
                                  --shots regenerates the groups holding them, --solo those shots alone; QA runs as each
                                  group lands (--no-qa to skip)
   python -m boomer.drama groups NAME             list the clip groups and their timing
@@ -209,7 +209,7 @@ def main() -> None:
     new.add_argument("--direction", required=True, help="file or text: outline / plan / direction")
     new.add_argument("--sample-video"); new.add_argument("--sample-script")
     new.add_argument("--assets", nargs="*", default=[]); new.add_argument("--aspect", choices=("16:9", "9:16"), default="16:9")
-    new.add_argument("--max-seconds", type=int, default=50); new.add_argument("--notes")
+    new.add_argument("--max-seconds", type=int, default=60); new.add_argument("--notes")
     va = add("variant"); va.add_argument("source"); va.add_argument("name")
     va.add_argument("--aspect", choices=("16:9", "9:16"), required=True)
     va.add_argument("--no-reframe", action="store_true", help="copy only; re-frame the script by hand")

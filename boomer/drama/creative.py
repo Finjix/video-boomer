@@ -18,7 +18,7 @@ PLAYBOOK = ROOT / "docs" / "drama-playbook.md"
 PRIVATE_PLAYBOOK = home() / "playbook-private.md"     # team-internal learnings, kept out of the (public) repository
 
 SYSTEM = """你是点点互动《无尽冬日》（Whiteout Survival）发行部的资深买量创意总监兼短剧编剧，专做"AI 真人剧情"买量视频：
-写实真人电影质感、强钩子，每条 ≤50 秒；游戏世界观是冰雪末日生存。剧情结构、人物、桥段和调性都按每次给的方向/框架、
+写实真人电影质感、强钩子，每条 ≤60 秒；游戏世界观是冰雪末日生存。剧情结构、人物、桥段和调性都按每次给的方向/框架、
 示例和补充要求来，手册只管拍法和投放规范。你的创意要大胆、新鲜、有记忆点，同时能被 AI 生图/生视频稳定拍出来。
 严格遵守下面的《创作手册》。示例视频只作结构与节奏参考，绝不照抄其桥段、场景和台词。
 所有输出为严格 JSON（不要 markdown 代码块）。
@@ -167,7 +167,7 @@ SCRIPT_SPEC = """输出完整分镜脚本 JSON（严格按此结构）：
           "prompt":"英文，封面画面（主角+核心冲突，留出上方或中部大字区域），并写明大字内容与样式"},
  "review_notes":"你对本脚本风险点的自检"}
 要求（买量投放逻辑，按手册「节奏」一节）：
-- 时长：剧情需要多长就多长，绝不凑时长；所有 seconds 之和 = total_seconds ≤ {max_seconds} 秒（成片还会整体 1.1 倍速）。
+- 时长：剧情需要多长就多长，绝不凑时长；所有 seconds 之和 = total_seconds ≤ {max_seconds} 秒（成片还会整体 1.2 倍速）。
   shots 10-16 个，平均每镜 2-2.5 秒；seconds 按“台词按快语速说完 + 关键动作”估算（每秒约 5-6 字），不留空拍。
 - 人物要说话：无台词镜头最多 2 个（如数值面板特写、升级爽点），且每个 ≤2 秒；其余镜头都有台词，冲突靠一句接一句的对话推进。
 - 多人同框：至少 40% 的镜头是 2-3 个主要角色同框（双人中景、过肩、三人全景、一人说一人反应），多人互动的戏
@@ -210,11 +210,6 @@ def chars(line: str) -> int:
     return len(re.sub(r"[\s，。！？、；：,.!?;:~…“”\"'《》（）()【】-]", "", line))
 
 
-def _script_limit(p: Project) -> int:
-    """Script seconds allowed: 2 s under the limit, room for the cover frame, the end hold and generation slack."""
-    return int(p.brief["max_seconds"] - 2)
-
-
 def script(p: Project, concept_id: str | None = None, notes: str = "") -> dict:
     data = read(p.path("concepts.json"), {"concepts": []})
     chosen = next((c for c in data["concepts"] if c.get("id") == concept_id), None) if concept_id else None
@@ -223,7 +218,7 @@ def script(p: Project, concept_id: str | None = None, notes: str = "") -> dict:
         prompt += "【选定方案】\n" + json.dumps(chosen, ensure_ascii=False, indent=1) + "\n\n"
     if notes:
         prompt += "【主审意见，务必落实】\n" + notes + "\n\n"
-    prompt += SCRIPT_SPEC.replace("{max_seconds}", str(_script_limit(p)))
+    prompt += SCRIPT_SPEC.replace("{max_seconds}", str(p.brief["max_seconds"]))
     out = gemini.generate(prompt, system=SYSTEM, json_out=True, temperature=0.9)
     p.save_script(out, note=f"from concept {concept_id}")
     return out
@@ -234,7 +229,7 @@ def revise(p: Project, notes: str) -> dict:
     current.pop("_note", None)
     prompt = (_context(p, with_sample=False) + "\n\n【当前脚本】\n" + json.dumps(current, ensure_ascii=False, indent=1)
               + "\n\n【主审修改意见，逐条落实；未提到的部分保持不变】\n" + notes + "\n\n"
-              + "输出修改后的完整脚本，结构与当前脚本相同。\n" + SCRIPT_SPEC.replace("{max_seconds}", str(_script_limit(p))))
+              + "输出修改后的完整脚本，结构与当前脚本相同。\n" + SCRIPT_SPEC.replace("{max_seconds}", str(p.brief["max_seconds"])))
     out = gemini.generate(prompt, system=SYSTEM, json_out=True, temperature=0.7)
     p.save_script(out, note="revised")
     return out
@@ -276,7 +271,7 @@ def check(p: Project) -> list[str]:
         elif shot.get("mode") == "reference":
             problems.append(f"{sid}: mode reference takes it out of its clip group (generated alone from the character "
                             f"sheets; costumes drift) -- keep it only if first-frame mode kept failing for this shot")
-    limit = _script_limit(p)
+    limit = p.brief["max_seconds"]          # the script may use the whole limit: the cut plays at 1.2x
     if total > limit:
         problems.append(f"total {total:.1f}s exceeds {limit}s")
     shots = s.get("shots", [])

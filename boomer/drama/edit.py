@@ -35,9 +35,9 @@ AMBIENT_LUFS = -26.0           # shots without lines: their wind/room sound stay
 TAIL = 0.5                     # hold the last frame while the music fades out (longer reads as a freeze)
 BGM_GAIN_DB = -9.0             # music bed ~10 dB under dialogue, ducked further while someone speaks
 TARGET_LUFS, TARGET_TP = -12.0, -1.5
-FINAL_SPEED = 1.1              # the whole cut plays at 1.1x (picture and dialogue, pitch kept; music keeps its tempo)
+FINAL_SPEED = 1.2              # the whole cut plays at 1.2x (picture and dialogue, pitch kept; music keeps its tempo)
 TARGET_CPS = 4.8               # characters per second over a shot's dialogue span (first word to last, pauses included)
-                               # before FINAL_SPEED, i.e. ~5.3 c/s heard: Magi spreads lines over its whole 4-5 s
+                               # before FINAL_SPEED, i.e. ~5.8 c/s heard: Magi spreads lines over its whole 4-5 s
                                # generation (~3-4 c/s, with long gaps between two speakers), which reads as dawdling
 MAX_SHOT_SPEED = 1.4           # never speed a shot's own speech past this (before FINAL_SPEED)
 MAX_SPEED = 1.55               # with FINAL_SPEED, the most _fit may push dialogue to meet the length limit
@@ -207,7 +207,7 @@ def total_seconds(edl: dict) -> float:
 def _fit(p: Project, edl: dict, keep: set = frozenset()) -> None:
     """Keep the cut under the limit: speed dialogue up further (to MAX_SPEED at most), then shorten silent shots, then tails.
     Shots in `keep` (reviewer overrides) are left alone."""
-    limit = p.brief["max_seconds"] - 0.5
+    limit = p.brief["max_seconds"]
     over = total_seconds(edl) - limit
     if over <= 0:
         return
