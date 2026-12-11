@@ -320,7 +320,7 @@ def keyframe_prompt(p: Project, s: dict, shot: dict) -> tuple[str, list[Path]]:
                        f"already happened carry over: {shots[i - 1]['end_state']}")
     behind = shot.get("background") or loc.get("background_motion")
     if behind:
-        staging.append(f"Background of this shot (a real place, never plain sky or an empty snowfield): {behind}")
+        staging.append(f"Background of this shot (always this same location as in the references, never plain sky or some other place): {behind}")
     vertical = p.brief["aspect"] == "9:16" and "middle band" not in shot["keyframe_prompt"]
     prompt = "\n".join([s.get("style", ""), "Reference images:", *legend, *staging,
                         f"Shot ({shot.get('shot', '')}): {shot['keyframe_prompt']}",
@@ -429,7 +429,7 @@ def _style_tail(shots: list[dict], multi: bool = False, move: str = "") -> str:
                "说话时带手势；不要面无表情地念台词，不要僵住不动，不要一个表情从头摆到尾；不说话的人也要有明显的表情反应；"
                if any(x.get("cast") for x in shots) else "")
     return ("写实真人电影质感，真人演员表演，表情生动夸张但真实；保持人物外观、服装与场景一致；" + perform + move
-            + pace + "保留环境音（风雪声等）；画面中不要出现字幕或任何新增文字。")
+            + pace + "保留环境音；画面中不要出现字幕或任何新增文字。")
 
 
 def must_show(shot: dict) -> str:
@@ -536,7 +536,7 @@ def group_prompt(p: Project, s: dict, g: dict) -> str:
     head = [f"这是一段 {total} 秒的连续短剧片段，共 {len(shots)} 个镜头，严格按下面的时间硬切换镜头（直接硬切，"
             "不要转场、不要淡入淡出、不要多切或少切）。所有镜头是同一场景、同一时刻、同一批人：人物的左右站位、朝向、"
             "相对高矮、服装、发型、手里的道具和光线在镜头之间完全一致；换镜头只换机位和景别，人不瞬移，不新增人物；"
-            "每个镜头的背景都是同一个地点（近景、仰拍时背后也是这里的建筑和街景），不要变成天空、云层或空旷雪原。"]
+            "每个镜头的背景都是同一个地点（近景、仰拍时背后也是这个地点本身，和首帧一致），不要变成空白天空或别的地方。"]
     if g["mode"] == "reference":
         cast = _cast_map(p, s)
         who = list(dict.fromkeys(w for x in shots for w in x.get("cast", [])))
