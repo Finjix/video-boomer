@@ -1,7 +1,7 @@
-"""Generation stages: location plates, staging masters and keyframes (Codex image_gen), the cover, Magi-2 clips, and clip QA (a contact
+"""Generation stages: location plates, staging masters and keyframes (Codex image_gen), the cover, HappyWan clips, and clip QA (a contact
 sheet for the main agent to look at, and a Gemini transcript of the clip's audio).
 
-Every Magi submission's generation id is written to state.json before waiting, so a rerun resumes the wait instead
+Every HappyWan submission's generation id is written to state.json before waiting, so a rerun resumes the wait instead
 of paying for a new generation (also a rerun of a `--force` command: force only replaces a generation that already
 finished). Work runs in parallel threads and streams: a keyframe starts as soon as its plate and master exist, and a clip's QA
 as soon as its group is split. Existing outputs are skipped unless forced.
@@ -238,7 +238,7 @@ def master_prompt(p: Project, s: dict, loc: dict) -> tuple[str, list[Path]]:
           if loc.get("blocking") else []),
         *([f"Background: {loc['background_motion']}"] if loc.get("background_motion") else []),
         "Photorealistic live-action film still, natural skin texture, cinematic lighting, real people (not 3D, "
-        "not cartoon).", SNOW_STILL, NO_TEXT])
+        "not cartoon).", NO_TEXT])
     return prompt, refs
 
 
@@ -320,9 +320,7 @@ def keyframe_prompt(p: Project, s: dict, shot: dict) -> tuple[str, list[Path]]:
                        f"already happened carry over: {shots[i - 1]['end_state']}")
     behind = shot.get("background") or loc.get("background_motion")
     if behind:
-        staging.append(f"Background of this shot (draw these elements caught mid-motion: smoke mid-drift, a flag "
-                       f"mid-flap, flames licking up, extras mid-step or mid-swing, so the video can carry the motion "
-                       f"on; the background is a real place, never plain sky or an empty snowfield): {behind}")
+        staging.append(f"Background of this shot (a real place, never plain sky or an empty snowfield): {behind}")
     vertical = p.brief["aspect"] == "9:16" and "middle band" not in shot["keyframe_prompt"]
     prompt = "\n".join([s.get("style", ""), "Reference images:", *legend, *staging,
                         f"Shot ({shot.get('shot', '')}): {shot['keyframe_prompt']}",
@@ -330,24 +328,8 @@ def keyframe_prompt(p: Project, s: dict, shot: dict) -> tuple[str, list[Path]]:
                         "cinematic lighting, real people (not 3D, not cartoon)."
                         + (" Every character is caught mid-expression and mid-gesture (brows, eyes, mouth and hands "
                            "already acting), never a neutral or posed face." if shot.get("cast") else ""),
-                        *([VERTICAL_SAFE] if vertical else []), SNOW_STILL, NO_TEXT])
+                        *([VERTICAL_SAFE] if vertical else []), NO_TEXT])
     return prompt, refs
-
-
-# A keyframe with motion-blurred snow streaks painted over the sky gets animated as a frozen backdrop: Magi keeps
-# the streaks where they are. Only a few sharp flakes go into the still; the video prompt makes the snow fall.
-SNOW_STILL = ("Falling snow, if any, appears only as a few small sharp separate flakes in mid-air; do NOT paint "
-              "motion-blurred snow streaks, a snowfall texture or a hazy snow overlay across the background or sky "
-              "(the snowfall is animated later). Snow lying on the ground and on clothes is fine.")
-SNOW_MOVING = ("背景要像真实外景一样是活的：远处的风雪雾气被风吹着缓缓翻滚流动，地面积雪被风吹起贴地飘移，天上的云在移动，"
-               "空中有适量细雪随风斜着飘落（自然、不要铺满画面），人物的头发、毛领和衣角被风吹动；"
-               "背景绝不能像一张静止的照片或贴图；")
-# The first frame is a still image, so Magi tends to keep everything it was not told to move frozen in place.
-# Naming each background element and how it moves (script: location background_motion, shot background) is what
-# brings the background to life; these lines make the named motion start on frame one and keep going.
-BG_MOVING = ("背景里写到的会动的东西（烟、火、旗、布帘、蒸汽、灯、群演、飘雪）从第一帧就开始动，整段一直在动，"
-             "不要等人物说完才动，也不要动一下就停；")
-EXTRAS_MOVING = ("画面里的群演、路人和窗内的人也全程在动（吃饭、说笑、举杯、转头、走动），不能像照片一样定格不动；")
 
 
 def _keyframe_jobs(p: Project, s: dict, only: list[str] | None, force: bool) -> dict:
@@ -419,25 +401,26 @@ def cover(p: Project, force: bool = False) -> Path:
 
 # ---------------------------------------------------------------- clips
 
+GEN_MIN_SECONDS, GEN_MAX_SECONDS = 2, 12   # a solo shot (HappyWan takes 2-45 s; longer runs are clip groups)
+
+
 def gen_seconds(shot: dict) -> int:
-    """Magi spreads the lines over the whole generation, so it gets the least time the lines need at a brisk pace
-    (4 s is its minimum): <=16 chars 4 s, <=24 chars 5 s, more 6 s."""
+    """Seconds a shot generated alone gets: its lines at ~4 c/s (HappyWan speaks at its own pace from the first
+    frame, it does not stretch lines over the clip) plus a beat to react, or its planned length plus a beat when
+    silent; 2 s at least. The script's gen_seconds may add time (an action that needs it), never take it away."""
     chars = sum(creative.chars(d.get("line", "")) for d in shot.get("dialogue", []))
-    need = 4 if chars <= 16 else 5 if chars <= 24 else 6
+    planned = float(shot.get("seconds", 2.5))
+    need = max(GEN_MIN_SECONDS, math.ceil(max(planned, chars / 4.0 if chars else 0) + 1.0))
     if shot.get("gen_seconds"):
-        # the script may add time, never take it away (a 20-character shot in 4 s loses its last word):
-        # +2 s at most, +1 for action and +1 more when Magi still cuts the last word at the clip end
-        return max(need, min(need + 2 if chars else 12, int(shot["gen_seconds"])))
+        return max(need, min(GEN_MAX_SECONDS, int(shot["gen_seconds"])))
     return need
 
 
 def _style_tail(shots: list[dict], multi: bool = False, move: str = "") -> str:
-    """What every clip prompt ends with: realism, acting, living background and extras, speech pace, sound."""
+    """What every clip prompt ends with: realism, acting, speech pace, sound."""
     talk = any(x.get("dialogue") for x in shots)
-    end = "它所属的镜头" if multi else "镜头"
-    pace = ("台词用中文普通话说出，口型同步；像网剧短剧吵架一样语速快、节奏紧：镜头一开始就立刻开口，"
-            f"一句接一句不停顿，说完马上接动作反应；最后一个字在{end}结束前约半秒就说完，"
-            "剩下的时间用表情或动作收住，不要一直说到最后一帧；" if talk else "")
+    pace = ("台词用中文普通话说出，口型同步；像网剧短剧吵架一样语速快、节奏紧：一句接一句不停顿，"
+            "说完马上接动作反应；" if talk else "")
     if any(len({d.get("who") for d in x.get("dialogue", [])}) > 1 for x in shots):
         pace += "画面里的人按台词顺序轮流说话，说话的人嘴动，其他人不说话只做反应；"
     if multi and talk:
@@ -445,14 +428,12 @@ def _style_tail(shots: list[dict], multi: bool = False, move: str = "") -> str:
     perform = ("表演像短剧演员：表情随台词实时变化、有起有落，眉毛、眼神、嘴角、头部和肩膀一直有细节动作，"
                "说话时带手势；不要面无表情地念台词，不要僵住不动，不要一个表情从头摆到尾；不说话的人也要有明显的表情反应；"
                if any(x.get("cast") for x in shots) else "")
-    snowy = any("雪" in x.get("video_prompt", "") + x.get("keyframe_prompt", "")
-                or "snow" in x.get("keyframe_prompt", "").lower() for x in shots)
     return ("写实真人电影质感，真人演员表演，表情生动夸张但真实；保持人物外观、服装与场景一致；" + perform + move
-            + BG_MOVING + (SNOW_MOVING if snowy else "") + EXTRAS_MOVING + pace + "保留环境音（风雪声等）；画面中不要出现字幕或任何新增文字。")
+            + pace + "保留环境音（风雪声等）；画面中不要出现字幕或任何新增文字。")
 
 
 def must_show(shot: dict) -> str:
-    """The plot event a shot exists for (a cause, a change, a reveal), stated first so Magi does not lose it among the
+    """The plot event a shot exists for (a cause, a change, a reveal), stated first so the model does not lose it among the
     background, acting and staging notes: in the long prompts it is the action that went missing or half-done."""
     return f"本镜必须拍清楚：{shot['must_show']}（动作完整做完、幅度大、一眼看得清）。"
 
@@ -466,29 +447,30 @@ def video_prompt(p: Project, s: dict, shot: dict) -> str:
         acting += f"末态：这一镜结束时{shot['end_state']}；动作做完整，不提前停住。\n"
     loc = next((l for l in s.get("locations", []) if l.get("id") == shot.get("location")), {})
     if shot.get("background") or loc.get("background_motion"):
-        acting += f"背景（全程在动）：{shot.get('background') or loc['background_motion']}\n"
+        acting += f"背景：{shot.get('background') or loc['background_motion']}\n"
     tail = _style_tail([shot], move=move)
     first = must_show(shot) + "\n" if shot.get("must_show") else ""
     if shot.get("mode") == "reference":
         cast = _cast_map(p, s)
-        legend = "；".join(f"参考图{i + 1}是{cast[w]['look_zh']}（{cast[w]['name']}）" for i, w in enumerate(shot.get("cast", [])))
+        legend = "；".join(f"图{i + 1}是{cast[w]['look_zh']}（{cast[w]['name']}）" for i, w in enumerate(shot.get("cast", [])))
         return f"{legend}。\n{first}{shot['video_prompt']}\n{acting}{tail}"
     return f"{first}{shot['video_prompt']}\n{acting}{tail}"
 
 
-# A clip group is several consecutive shots of one location generated as ONE Magi clip with timed hard cuts, then split
-# at the cuts into clips/<shot>.mp4. Shots generated one by one each re-invent the room, so staging, props and faces
-# drift from cut to cut; inside one generation they stay put. Magi takes up to 30 s and any number of shots (the
-# agent sizes groups by their length and shots). In 8 groups of 21-28 s the cuts still landed within 0.2 s of plan and
-# every line stayed in its shot; what slips past ~15 s is faces, outfits and props drifting from the first frame, so
-# long groups restate each character's look (LONG_GROUP).
+# A clip group is several consecutive shots of one location generated as ONE HappyWan clip with timed hard cuts, then
+# split at the cuts into clips/<shot>.mp4. Shots generated one by one each re-invent the room, so staging, props and
+# faces drift from cut to cut; inside one generation they stay put. HappyWan takes any number of shots; its page allows
+# 45 s, but it renders ~45 s per second of video and Lumos gives up after ~27 min ("HappyWan 查询超时"; 40 s groups twice
+# and a 45 s group once failed that way, 2026-12-10/11), so a group stays within GROUP_MAX_SECONDS. A 21 s group of 4 shots cut 0.25-0.5 s
+# after plan, kept every line in its shot and drew a sign in its 4th shot correctly. Long groups still restate each
+# character's look (LONG_GROUP; it was faces and outfits that drifted past ~15 s with Magi-2).
 GROUP_MAX_SECONDS = 30
 LONG_GROUP = 15
 
 
 def shot_window(shot: dict) -> float:
-    """Seconds a shot gets inside a clip group: its planned length, or enough for its lines at ~4 c/s plus a beat
-    (Magi stretches lines over whatever it is given), 1.5-6 s; `window` in the script overrides."""
+    """Seconds a shot gets inside a clip group: its planned length, or enough for its lines at ~4 c/s plus a beat,
+    1.5-6 s; `window` in the script overrides."""
     if shot.get("window"):
         return float(shot["window"])
     n = sum(creative.chars(d.get("line", "")) for d in shot.get("dialogue", []))
@@ -535,9 +517,9 @@ def clip_groups(s: dict) -> list[dict]:
 
 
 def group_timing(shots: list[dict]) -> tuple[int, list[tuple[float, float]]]:
-    """The generation length (whole seconds, 4-30) and each shot's (start, end) inside it."""
+    """The generation length (whole seconds, GEN_MIN_SECONDS to GROUP_MAX_SECONDS) and each shot's (start, end)."""
     windows = [shot_window(x) for x in shots]
-    total = max(4, min(30, math.ceil(sum(windows) - 1e-6)))
+    total = max(GEN_MIN_SECONDS, min(GROUP_MAX_SECONDS, math.ceil(sum(windows) - 1e-6)))
     scale = total / sum(windows)
     spans, t = [], 0.0
     for w in windows:
@@ -558,9 +540,9 @@ def group_prompt(p: Project, s: dict, g: dict) -> str:
     if g["mode"] == "reference":
         cast = _cast_map(p, s)
         who = list(dict.fromkeys(w for x in shots for w in x.get("cast", [])))
-        legend = [f"参考图{i + 1}是{cast[w]['look_zh']}（{cast[w]['name']}）的定妆照" for i, w in enumerate(who)]
+        legend = [f"图{i + 1}是{cast[w]['look_zh']}（{cast[w]['name']}）的定妆照" for i, w in enumerate(who)]
         frames = [k for k, x in enumerate(shots, 1) if p.path("keyframes", f"{x['id']}.png").exists()]
-        legend += [f"参考图{len(who) + j + 1}是镜头{k}的构图" for j, k in enumerate(frames)]
+        legend += [f"图{len(who) + j + 1}是镜头{k}的构图" for j, k in enumerate(frames)]
         head.append("；".join(legend) + "。")
     else:
         head.append("视频的第一帧就是镜头1的第一帧。")
@@ -573,8 +555,7 @@ def group_prompt(p: Project, s: dict, g: dict) -> str:
     if loc.get("blocking"):
         head.append(f"固定站位：{loc['blocking']}")
     if loc.get("background_motion"):
-        head.append("这个地点背景里一直在动的东西（每个镜头里看得见的那部分从第一帧起就在动，镜头之间不停）："
-                    + loc["background_motion"])
+        head.append("这个地点的背景：" + loc["background_motion"])
     body = []
     for k, (x, (a, b)) in enumerate(zip(shots, spans), 1):
         part = f"镜头{k}（{a:g}–{b:g}秒）：{x.get('shot', '')}"
@@ -582,7 +563,7 @@ def group_prompt(p: Project, s: dict, g: dict) -> str:
             part += f"，运镜：{x['camera']}"
         part += "。" + (must_show(x) if x.get("must_show") else "") + x.get("video_prompt", "")
         if x.get("background"):
-            part += f" 背景（在动）：{x['background']}"
+            part += f" 背景：{x['background']}"
         if x.get("acting"):
             part += f" 表演：{x['acting']}"
         if x.get("end_state"):
@@ -624,9 +605,7 @@ def split_group(p: Project, g: dict, src: Path) -> dict:
     Each shot gets clips/<shot>.src.json; a planned cut with no spike nearby is used as planned and reported."""
     shots = g["shots"]
     total, spans = group_timing(shots)
-    rate = next(x for x in media.probe(src)["streams"] if x["codec_type"] == "video")["r_frame_rate"]
-    num, den = (float(v) for v in rate.split("/"))
-    fps = num / den
+    fps = media.fps(src)
     diffs = media.motion(src)
     n_frames = len(diffs)
     peaks = cut_peaks(diffs)
@@ -696,7 +675,7 @@ def cut_peaks(diffs: list[float]) -> list[int]:
 
 def weak_cuts(diffs: list[float], want: int, fps: float, after: int) -> list[int]:
     """When no clear cut is near a planned one: frames within 0.75 s of it that still spike (CUT_DIFF, the highest
-    within 3 frames, twice the calmer side and CUT_OVER x the busier one). Magi sometimes cuts between two dark,
+    within 3 frames, twice the calmer side and CUT_OVER x the busier one). Magi-2 sometimes cut between two dark,
     similar shots (diff 21 over ~9 around it at 17.6 s of a 28 s group); splitting at the planned time instead left
     frames of one shot in the next."""
     out = []
@@ -786,13 +765,13 @@ def _solo_job(p: Project, s: dict, shot: dict, aspect: str, force: bool, then=No
             refs = [cast[w]["path"] for w in shot.get("cast", [])] + ([kf] if kf.exists() else [])
 
             def submit():
-                return lumos.submit_image_to_video(prompt, [_upload(r, "image-to-video") for r in refs],
+                return lumos.submit_happywan_reference(prompt, [_upload(r, "image-to-video") for r in refs],
                                                    duration=seconds, aspect_ratio=aspect)
         else:
             refs = [first]
 
             def submit():
-                return lumos.submit_frames_to_video(_upload(first, "image-to-video"), None, prompt, duration=seconds,
+                return lumos.submit_happywan_frames(_upload(first, "image-to-video"), None, prompt, duration=seconds,
                                                     aspect_ratio=aspect)
         fp = _fingerprint(prompt, seconds, shot.get("mode"), *[_content(r) for r in refs])
         out = _wait_download(p, f"clip:{sid}", submit, dst, ".mp4", 3600, fingerprint=fp, reroll=force)
@@ -816,10 +795,10 @@ def _group_job(p: Project, s: dict, g: dict, aspect: str, force: bool, then=None
             cast = _cast_map(p, s)
             who = list(dict.fromkeys(w for x in g["shots"] for w in x.get("cast", [])))
             frames = [kf for kf in (p.path("keyframes", f"{x['id']}.png") for x in g["shots"]) if kf.exists()]
-            refs = ([cast[w]["path"] for w in who] + frames)[:lumos.MAGI_LIMITS["images"]]
+            refs = ([cast[w]["path"] for w in who] + frames)[:lumos.HAPPYWAN_LIMITS["images"]]
 
             def submit():
-                return lumos.submit_image_to_video(prompt, [_upload(r, "image-to-video") for r in refs],
+                return lumos.submit_happywan_reference(prompt, [_upload(r, "image-to-video") for r in refs],
                                                    duration=seconds, aspect_ratio=aspect)
         else:
             if not first.exists():
@@ -828,7 +807,7 @@ def _group_job(p: Project, s: dict, g: dict, aspect: str, force: bool, then=None
             refs = [first]
 
             def submit():
-                return lumos.submit_frames_to_video(_upload(first, "image-to-video"), None, prompt, duration=seconds,
+                return lumos.submit_happywan_frames(_upload(first, "image-to-video"), None, prompt, duration=seconds,
                                                     aspect_ratio=aspect)
         fp = _fingerprint(prompt, seconds, g["mode"], *[_content(r) for r in refs])
         dst = p.path("clips", "groups", f"{g['id']}.mp4")

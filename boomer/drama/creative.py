@@ -87,8 +87,8 @@ def check(p: Project) -> list[str]:
         for d in shot.get("dialogue", []):
             if chars(d.get("line", "")) > 15:
                 problems.append(f"{sid}: line longer than 15 chars: {d['line']}")
-        if not 4 <= int(shot.get("gen_seconds", 5)) <= 12:
-            problems.append(f"{sid}: gen_seconds {shot.get('gen_seconds')} outside 4-12")
+        if shot.get("gen_seconds") and not 2 <= int(shot["gen_seconds"]) <= 12:
+            problems.append(f"{sid}: gen_seconds {shot.get('gen_seconds')} outside 2-12")
         if shot.get("mode", "frames") not in ("frames", "reference"):
             problems.append(f"{sid}: unknown mode {shot.get('mode')}")
         elif shot.get("mode") == "reference":
@@ -115,10 +115,6 @@ def check(p: Project) -> list[str]:
     problems += quote_problems(shots)
     from boomer.drama import render          # render imports this module
     problems += render.group_problems(s)
-    try:
-        problems += screen_text_problems(s, render.clip_groups(s))
-    except KeyError:                         # a clip_groups entry names an unknown shot (reported above)
-        pass
     group = [x for x in shots if len(set(x.get("cast", []))) >= 2]
     if shots and len(group) < 0.4 * len(shots):
         problems.append(f"only {len(group)}/{len(shots)} shots have two or more characters in frame; want 40%+")
@@ -158,7 +154,7 @@ def spoken(text: str) -> str:
 
 
 def quote_problems(shots: list[dict]) -> list[str]:
-    """The Magi prompt carries the lines only inside video_prompt (and acting), so every line must be quoted there word
+    """The video prompt carries the lines only inside video_prompt (and acting), so every line must be quoted there word
     for word, and nothing else may be quoted as speech: an old line left in after an edit gets spoken (S08 kept
     saying 365). Quotes right after screen words (显示/面板/牌...) are screen text and pass."""
     problems = []
@@ -168,7 +164,7 @@ def quote_problems(shots: list[dict]) -> list[str]:
         for d in x.get("dialogue", []):
             if spoken(d.get("line", "")) and spoken(d["line"]) not in prompt:
                 problems.append(f"{x['id']}: video_prompt does not quote the line “{d['line']}” word for word "
-                                f"(Magi only speaks what the prompt says)")
+                                f"(the video model only speaks what the prompt says)")
         for field in ("video_prompt", "acting", "must_show"):
             text = x.get(field, "")
             for m in QUOTED.finditer(text):
@@ -177,7 +173,7 @@ def quote_problems(shots: list[dict]) -> list[str]:
                                                                          for w in SCREEN_WORDS):
                     continue
                 problems.append(f"{x['id']}: {field} quotes “{m.group(1)}”, which is not in its dialogue -- an old "
-                                f"line? Magi speaks quoted lines (ignore if it is screen text)")
+                                f"line? The video model speaks quoted lines (ignore if it is screen text)")
     return problems
 
 
@@ -251,7 +247,7 @@ LITERARY = ("岂", "乃", "亦", "矣", "焉", "毋", "勿", "尚未", "何以",
 
 
 def plain_problems(shots: list[dict]) -> list[str]:
-    """Lines heard once must be plain: no Latin letters (English, abbreviations: viewers and Magi both stumble), no
+    """Lines heard once must be plain: no Latin letters (English, abbreviations: viewers stumble), no
     written-style words, and not three scraps in a row (“够了” “升级” “快”: who, what, of what?)."""
     problems, scraps = [], []
     for x in shots:
@@ -259,7 +255,7 @@ def plain_problems(shots: list[dict]) -> list[str]:
             line = d.get("line", "")
             if re.search(r"[A-Za-z]", line):
                 problems.append(f"{x['id']}: line has Latin letters “{line}”: say it in plain Chinese (a 12-year-old "
-                                f"hears it once; Magi misreads letters)")
+                                f"hears it once)")
             hit = [w for w in LITERARY if w in line]
             if hit:
                 problems.append(f"{x['id']}: written-style wording {'/'.join(hit)} in “{line}”: say it the way people "
@@ -272,36 +268,6 @@ def plain_problems(shots: list[dict]) -> list[str]:
                                     + " / ".join(l for _, l in scraps) + "): say who or what, and what happened")
             else:
                 scraps = []
-    return problems
-
-
-KF_QUOTED = re.compile(r"(?<!\w)'([^'\n]{2,40})'(?!\w)")     # English keyframe prompts quote screen text '...'
-
-
-def screen_texts(x: dict) -> list[str]:
-    """Text a shot asks to be drawn on a screen, panel, sign or body: Chinese or digits quoted in the English
-    keyframe prompt, and quotes in the video prompt / must_show next to a screen word (显示/面板/牌…, 写…, …字)."""
-    texts = [m.group(1) for q in (QUOTED, KF_QUOTED) for m in q.finditer(x.get("keyframe_prompt", ""))
-             if re.search(r"[\u4e00-\u9fff\d]", m.group(1))]
-    for field in ("video_prompt", "must_show"):
-        text = x.get(field, "")
-        texts += [m.group(1) for m in QUOTED.finditer(text)
-                  if any(w in text[max(0, m.start() - 8):m.start()] for w in SCREEN_WORDS)
-                  or "写" in text[max(0, m.start() - 4):m.start()] or "字" in text[m.end():m.end() + 6]]
-    said = [spoken(d.get("line", "")) for d in x.get("dialogue", [])]
-    return list(dict.fromkeys(q for q in texts if spoken(q) and not any(spoken(q) in l for l in said if l)))
-
-
-def screen_text_problems(s: dict, groups: list[dict]) -> list[str]:
-    """Screen or sign text that carries the plot must be drawn on a keyframe: inside a clip group only the first shot
-    has one, and Magi paints the later shots' text itself, often garbled or with the wrong number."""
-    problems = []
-    for g in groups:
-        for x in g["shots"][1:]:
-            texts = screen_texts(x)
-            if texts:
-                problems.append(f"{x['id']}: screen text “{texts[0]}” mid clip group {g['id']} has no first frame of "
-                                f"its own, so Magi draws it (often garbled): start a group with this shot or make it solo")
     return problems
 
 
@@ -456,27 +422,12 @@ def staging_problems(s: dict) -> list[str]:
     missing = [x.get("id") for x in shots if not x.get("end_state")]
     if missing:
         problems.append(f"{len(missing)} shots without end_state ({', '.join(missing)})")
-    problems += background_problems(s)
     for x in shots:
         size, sec = shot_size(x), float(x.get("seconds", 0))
         if size == "大特写" and sec > 1.5:
             problems.append(f"{x['id']}: 大特写 for {sec}s; keep it to 1.5s")
         if size in ("大远景", "远景", "全景") and not x.get("dialogue") and sec > 2:
             problems.append(f"{x['id']}: silent {size} for {sec}s; a space-setting wide shot is 2s at most")
-    return problems
-
-
-def background_problems(s: dict) -> list[str]:
-    """Every location says what keeps moving behind the action, every shot what moves behind it: Magi animates a
-    still first frame and leaves unnamed background elements frozen."""
-    problems, shots = [], s.get("shots", [])
-    used = {x.get("location") for x in shots}
-    for loc in s.get("locations", []):
-        if loc.get("id") in used and not loc.get("background_motion"):
-            problems.append(f"location {loc['id']}: no background_motion (what keeps moving behind the action)")
-    missing = [x.get("id") for x in shots if not x.get("background")]
-    if missing:
-        problems.append(f"{len(missing)} shots without background ({', '.join(missing)})")
     return problems
 
 

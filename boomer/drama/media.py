@@ -232,6 +232,20 @@ def motion(src: Path) -> list[float]:
     return [float(v) for v in re.findall(r"YDIF=([0-9.]+)", out)]
 
 
+def fps(src: Path) -> float:
+    """The video stream's frame rate (HappyWan renders 24 fps)."""
+    rate = next(s for s in probe(src)["streams"] if s["codec_type"] == "video")["r_frame_rate"]
+    num, den = (float(x) for x in rate.split("/"))
+    return num / den
+
+
+def repeated_frames(src: Path) -> float:
+    """Share of frames that repeat the one before (luma difference < 0.2). HappyWan's reference mode rendered a 21 s
+    group as 18 fps padded to 24 (every 4th frame a copy, ~23%), which judders; first-frame clips have none."""
+    diffs = motion(src)
+    return sum(1 for d in diffs[1:] if d < 0.2) / max(1, len(diffs) - 1)
+
+
 def moving_range(src: Path, fps: float | None = None) -> tuple[float, float]:
     """(first, last) seconds of real motion: generators often open on a held keyframe and end on ~0.2 s of
     near-still frames, which read as a stutter right before a cut."""
@@ -239,9 +253,7 @@ def moving_range(src: Path, fps: float | None = None) -> tuple[float, float]:
     if len(diffs) < 4:
         return 0.0, duration(src)
     if fps is None:
-        rate = next(s for s in probe(src)["streams"] if s["codec_type"] == "video")["r_frame_rate"]
-        num, den = (float(x) for x in rate.split("/"))
-        fps = num / den
+        fps = globals()["fps"](src)
     body = sorted(diffs[1:])
     still = max(0.6, 0.15 * body[len(body) // 2])
     moving = [i for i, d in enumerate(diffs) if i > 0 and d >= still]
@@ -250,54 +262,6 @@ def moving_range(src: Path, fps: float | None = None) -> tuple[float, float]:
     first = max(0, moving[0] - 1) / fps          # the frame before the first change is where motion starts
     last = (moving[-1] + 1) / fps                # include the last frame that still changed
     return round(first, 3), round(last, 3)
-
-
-def snow_layer(dst: Path, size: tuple[int, int] = (1920, 1080), seconds: float = 8.0, fps: int = 24, seed: int = 7) -> Path:
-    """A seamlessly looping falling-snow matte (white flakes on black, grey = opacity) for compositing over shots.
-
-    Three depths: many small far flakes, mid flakes, and a few big soft flakes rushing past the lens; all drift
-    diagonally with the wind and sway a little. Every flake travels a whole number of frame heights per loop, so the
-    last frame meets the first."""
-    import random
-    from PIL import Image, ImageDraw, ImageFilter
-    if dst.exists():
-        return dst
-    w, h = size
-    rnd = random.Random(seed)
-    n_frames = int(seconds * fps)
-    layers = [  # count, radius range, loops per clip (speed), opacity, blur, wind (x per y)
-        (420, (0.9, 1.7), (2, 3), 150, 0.0, 0.35),
-        (160, (2.0, 3.6), (3, 5), 200, 0.8, 0.45),
-        (14, (8.0, 15.0), (6, 8), 120, 5.0, 0.55),
-    ]
-    flakes = []
-    for count, (r0, r1), (l0, l1), alpha, blur, wind in layers:
-        flakes.append([(rnd.uniform(0, w), rnd.uniform(0, h), rnd.uniform(r0, r1), rnd.randint(l0, l1),
-                        rnd.uniform(0, 6.283), rnd.uniform(8, 30)) for _ in range(count)] + [(alpha, blur, wind)])
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.Popen([FFMPEG, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{w}x{h}",
-                             "-r", str(fps), "-i", "-", "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p",
-                             str(dst)], stdin=subprocess.PIPE)
-    for k in range(n_frames):
-        phase = k / n_frames
-        frame = Image.new("L", (w, h), 0)
-        for layer in flakes:
-            alpha, blur, wind = layer[-1]
-            img = Image.new("L", (w, h), 0)
-            draw = ImageDraw.Draw(img)
-            for x0, y0, r, loops, sway, amp in layer[:-1]:
-                travel = loops * (h + 40) * phase
-                y = (y0 + travel) % (h + 40) - 20
-                x = (x0 + wind * travel + amp * math.sin(sway + 6.283 * loops * phase)) % (w + 40) - 20
-                draw.ellipse([x - r, y - r, x + r, y + r], fill=alpha)
-            if blur:
-                img = img.filter(ImageFilter.GaussianBlur(blur))
-            frame = _lighter(frame, img)
-        proc.stdin.write(frame.tobytes())
-    proc.stdin.close()
-    if proc.wait():
-        raise RuntimeError("snow layer encode failed")
-    return dst
 
 
 def _lighter(a, b):

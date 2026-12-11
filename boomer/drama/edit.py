@@ -6,7 +6,7 @@ A shot lasts frames(r) / FPS s on the timeline; every timeline computation goes 
 subtitles and music stay in sync.
 
 Audio pass: per-shot dialogue levelled to the same loudness, BGM sections by mood with fades and ducking under speech,
-two-pass loudness normalisation to -12 LUFS. Video pass: 25 fps CFR, ASS subtitles (Source Han Sans SC Heavy, styled
+two-pass loudness normalisation to -12 LUFS. Video pass: 24 fps CFR (HappyWan's own rate), ASS subtitles (Source Han Sans SC Heavy, styled
 after the sample), the warning overlay, a cover frame at the head and the cover embedded as the thumbnail.
 H.264 CRF 22, 1080p, AAC 192 kbps 44.1 kHz.
 """
@@ -20,9 +20,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from boomer.drama import creative, media
-from boomer.drama.project import ASSETS, Project, cache_dir, read, write
+from boomer.drama.project import ASSETS, Project, read, write
 
-FPS = 25
+FPS = 24                       # HappyWan renders 24 fps; the cut keeps that rate
 SAMPLE_RATE = 44100
 FONT_DIR = ASSETS / "fonts" / "source-han-sans-sc"
 FONT_NAME = "Source Han Sans SC Heavy"
@@ -37,8 +37,7 @@ BGM_GAIN_DB = -9.0             # music bed ~10 dB under dialogue, ducked further
 TARGET_LUFS, TARGET_TP = -12.0, -1.5
 FINAL_SPEED = 1.2              # the whole cut plays at 1.2x (picture and dialogue, pitch kept; music keeps its tempo)
 TARGET_CPS = 4.8               # characters per second over a shot's dialogue span (first word to last, pauses included)
-                               # before FINAL_SPEED, i.e. ~5.8 c/s heard: Magi spreads lines over its whole 4-5 s
-                               # generation (~3-4 c/s, with long gaps between two speakers), which reads as dawdling
+                               # before FINAL_SPEED, i.e. ~5.8 c/s heard; generated speech runs ~4-5 c/s
 MAX_SHOT_SPEED = 1.4           # never speed a shot's own speech past this (before FINAL_SPEED)
 MAX_SPEED = 1.55               # with FINAL_SPEED, the most _fit may push dialogue to meet the length limit
 POST = 0.25                    # at least this much after the voice dies away before a cut (when the clip has it)
@@ -133,7 +132,7 @@ def build_edl(p: Project) -> dict:
         lead_in = 0.0 if src.get("index") else 0.25 if shot.get("mode", "frames") == "frames" else 0.1
         first = max(lead_in, move_a)
         hard_end = dur - 0.08                                # the last frames a cut may use
-        still_end = min(hard_end, move_b - 1 / FPS)          # Magi clips may end on ~0.2 s of near-still frames
+        still_end = min(hard_end, move_b - 1 / FPS)          # a clip that ends on near-still frames cuts before them
         target = float(shot.get("seconds", 2.5))
         # qa already snapped the transcript's times to the audio; a hand fix in qa.json (start/end) is used as written
         lines = [dict(l) for l in qa.get("lines", []) if l.get("text")]
@@ -491,20 +490,21 @@ def render(p: Project, out_name: str | None = None) -> Path:
         inputs += ["-i", str(p.path(r["clip"]))]
         idx = n_in() - 1
         speed = r.get("speed", 1.0)
-        to_fps = f"fps={FPS}"      # Magi clips are already 25 fps: a no-op for them
-        if abs(speed - 1.0) < 1e-3:
+        clip = p.path(r["clip"])
+        # a clip padded with repeated frames (HappyWan reference mode: every 4th frame a copy) loses the copies first,
+        # so the blend below spreads the real frames evenly instead of stuttering on each copy
+        dedup = "mpdecimate," if media.repeated_frames(clip) > 0.1 else ""
+        if abs(speed - 1.0) < 1e-3 and abs(media.fps(clip) - FPS) < 0.01 and not dedup:     # source frames as they are
             cut = f"trim=start_frame={round(r['in'] * FPS)}:end_frame={round(r['in'] * FPS) + frames(r)},setpts=PTS-STARTPTS"
         else:
-            # take 3 extra source frames so the exact frame count below never needs a cloned (frozen) frame
-            cut = (f"trim=start={r['in']}:end={r['out'] + 3 / FPS:.4f},setpts=(PTS-STARTPTS)/{speed:.4f},"
+            # a sped-up shot (or a clip at another rate) is retimed by blending (framerate), never by fps=,
+            # which repeats or drops whole frames; take 3 extra source frames so the exact frame count below
+            # never needs a cloned (frozen) frame
+            cut = (f"{dedup}trim=start={r['in']}:end={r['out'] + 3 / FPS:.4f},setpts=(PTS-STARTPTS)/{speed:.4f},"
                    f"framerate=fps={FPS}:interp_start=32:interp_end=224")
-        chains.append(f"[{idx}:v]{to_fps},{cut},{fit},tpad=stop_mode=clone:stop=2,trim=end_frame={frames(r)},"
+        chains.append(f"[{idx}:v]{cut},{fit},tpad=stop_mode=clone:stop=2,trim=end_frame={frames(r)},"
                       f"setpts=PTS-STARTPTS,setparams=range=tv[v{i}]")
         labels.append(f"[v{i}]")
-    snow_windows = _snow_windows(p, edl)
-    if snow_windows:
-        inputs += ["-stream_loop", "-1", "-i", str(media.snow_layer(cache_dir() / f"snow_{w}x{h}.mp4", (w, h)))]
-        snow_idx = n_in() - 1
     inputs += ["-i", str(WARNING[aspect])]
     warn_idx = n_in() - 1
     inputs += ["-i", str(mix)]
@@ -512,19 +512,7 @@ def render(p: Project, out_name: str | None = None) -> Path:
     fonts = FONT_DIR.as_posix().replace(":", "\\:")
     subs = ass.relative_to(p.dir).as_posix()
     hold = f",tpad=stop_mode=clone:stop_duration={edl.get('tail', 0.0):.4f}" if edl.get("tail") else ""
-    if snow_windows:
-        # composited falling snow: Magi tends to freeze snow that the keyframe painted in, so the edit adds its own
-        total = total_seconds(edl)
-        enable = "+".join(f"between(t,{a:.4f},{b - 0.5 / FPS:.4f})" for a, b in snow_windows)
-        chains.append(f"[{snow_idx}:v]fps={FPS},trim=duration={total:.4f},setpts=PTS-STARTPTS,format=gray,"
-                      f"scale={w}:{h},setsar=1[snowa]")
-        chains.append(f"color=c=white:s={w}x{h}:r={FPS},trim=duration={total:.4f},format=yuv420p,setsar=1[snowc]")
-        chains.append("[snowc][snowa]alphamerge[snow]")
-        chains.append(f"{''.join(labels)}concat=n={len(labels)}:v=1:a=0{hold}[vc]")
-        chains.append(f"[vc][snow]overlay=0:0:format=auto:enable='{enable}',format=yuv420p,"
-                      f"subtitles={subs}:fontsdir='{fonts}'[vs]")
-    else:
-        chains.append(f"{''.join(labels)}concat=n={len(labels)}:v=1:a=0{hold},subtitles={subs}:fontsdir='{fonts}'[vs]")
+    chains.append(f"{''.join(labels)}concat=n={len(labels)}:v=1:a=0{hold},subtitles={subs}:fontsdir='{fonts}'[vs]")
     chains.append(f"[{warn_idx}:v]scale={w}:{h},format=rgba[warn]")
     chains.append("[vs][warn]overlay=0:0:format=auto,format=yuv420p,"
                   "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709[vout]")
@@ -545,23 +533,6 @@ def render(p: Project, out_name: str | None = None) -> Path:
     return dst
 
 
-
-
-def _snow_windows(p: Project, edl: dict) -> list[tuple[float, float]]:
-    """Timeline spans that get the composited snow: only rows (or overrides) with "snow_fx": true. It is a last resort
-    for a shot whose snow Magi left frozen; a film-wide snow layer reads as overdone (user feedback). Neighbouring spans merge; the last one runs through the end hold."""
-    t = 1 / FPS if edl.get("cover_frame") else 0.0
-    spans = []
-    for k, r in enumerate(edl["shots"]):
-        on = bool(r.get("snow_fx", False))          # opt-in per shot: a film-wide snow layer looks overdone
-        end = t + span(r) + (edl.get("tail", 0.0) if k == len(edl["shots"]) - 1 else 0.0)
-        if on:
-            if spans and abs(spans[-1][1] - t) < 1e-6:
-                spans[-1] = (spans[-1][0], end)
-            else:
-                spans.append((t, end))
-        t += span(r)
-    return spans
 
 
 def check_cuts(p: Project, path: Path | None = None) -> list[str]:
@@ -604,8 +575,8 @@ def check_speech_cuts(p: Project, edl: dict | None = None) -> list[str]:
                 problems.append(f"{r['id']}: the picture cuts at {r['out']:.2f}s while the voice runs to {stops:.2f}s -- "
                                 f"move the out-point after the voice (cut only where nobody speaks)")
         # Also near the clip start, where a voice that opens before the default 0.25 s in-point loses its first
-        # consonant. There the window is narrow and the transcribed voice must start right there, because Magi clips
-        # often open on a short burst of noise that is not the line.
+        # consonant. There the window is narrow and the transcribed voice must start right there, because a clip
+        # may open on a short burst of noise that is not the line.
         near = r["in"] <= 0.3
         line_here = not near or (r.get("voice") or [99])[0] <= r["in"] + 0.15
         if r["in"] > 0.05 and line_here and media.voiced(levels, r["in"] - (0.08 if near else 0.2),

@@ -1,6 +1,6 @@
 # video-boomer
 
-批量生成 AI 剧情视频的工作流。视频来自 Lumos（Legil）的 Magi-2（图生视频、视频生视频），用户通过飞书扫码登录获得权限；图片用 Codex 内置的 image_gen（`imagegen` skill，无头运行 `codex exec`，走 Codex 应用的 ChatGPT 登录，不需要 API key）。
+批量生成 AI 剧情视频的工作流。视频来自 Lumos（Legil）的 HappyWan（图生视频、视频生视频），用户通过飞书扫码登录获得权限；图片用 Codex 内置的 image_gen（`imagegen` skill，无头运行 `codex exec`，走 Codex 应用的 ChatGPT 登录，不需要 API key）。
 
 ## 准备
 
@@ -16,19 +16,19 @@ python -m pip install -r requirements.txt
 ```
 python -m boomer login          # 弹出飞书二维码，扫码登录
 python -m boomer auth           # 查看登录状态（登录由 lumos-api 包管理，与 video-reskin 共用一份）
-python -m boomer v2v "提示词" --video src.mp4 --duration 5 --aspect 9:16
+python -m boomer v2v "提示词" --video src.mp4 --duration 5 --aspect 9:16 [--mode reference|edit|extend]
 python -m boomer i2v "提示词" --image a.png b.png [--audio voice.mp3]
 python -m boomer frames first.png last.png --prompt "提示词"
 python -m boomer image "提示词" [--image ref.png] --aspect 9:16 --data D:\工作目录 [--out out.png]
 python -m boomer status <generation_id>
 ```
-生成命令会上传素材、提交、轮询并把结果下载到工作目录的 `output/`（工作目录用 `--data DIR` 指定，`--out` 可改输出路径）；`--no-wait` 只提交。视频选项：`--no-audio`、`--enhance`（提示词优化默认关闭）。`image` 调用 Codex 生图（约 1 分钟一张），输出按画幅居中裁成精确比例；找不到 Codex 时用环境变量 `CODEX_EXE` 指向 `codex.exe`（默认用 PATH 上的 `codex`，或已安装的 Codex 应用里最新版本自带的那个）。
+生成命令会上传素材、提交、轮询并把结果下载到工作目录的 `output/`（工作目录用 `--data DIR` 指定，`--out` 可改输出路径）；`--no-wait` 只提交。视频选项：`--duration 2-45` 或 `auto`（模型定时长）、`--resolution 480P/720P/1080P`（默认 1080P）、`--no-audio`。`image` 调用 Codex 生图（约 1 分钟一张），输出按画幅居中裁成精确比例；找不到 Codex 时用环境变量 `CODEX_EXE` 指向 `codex.exe`（默认用 PATH 上的 `codex`，或已安装的 Codex 应用里最新版本自带的那个）。
 
-接口细节和实测特性（同期声、25fps 重复帧、片尾静止帧等）见 [docs/lumos-magi2.md](docs/lumos-magi2.md)。`probe/` 中是探测脚本：`drive.py` 驱动页面并拦截提交请求（不消耗额度），`capture.py` 记录页面接口调用。
+接口细节和实测特性（同期声、24fps、背景动态、语速等）见 [docs/lumos-happywan.md](docs/lumos-happywan.md)。`probe/` 中是探测脚本：`drive.py` 驱动页面并拦截提交请求（不消耗额度），`capture.py` 记录页面接口调用。
 
 ## AI 剧情买量视频工作流
 
-流程：给出方向 → 主 agent 拆解示例、发散创意、先用大白话写通故事再写分镜并自审（创作文件规范见 [docs/drama-script-spec.md](docs/drama-script-spec.md)）→ 盲读：不带上下文的子代理只读观众能看到的画面和台词，复述故事，通过了才开始生成 → Codex image_gen 生成场景空镜、站位母版（每个地点一张主机位全景，人物按站位图站好，同地点首帧都参考它）、首帧关键帧和封面 → Magi-2 首帧生视频（含同期声；同一地点连续的镜头合成一次生成，再按硬切切开）→ 逐镜质检：主 agent 看抽帧联系表，Gemini 只转写台词并给出时间（每组生成完就质检）→ ffmpeg 合成成片 → 每秒 2 帧抽帧终审（主 agent 逐张看，Gemini 逐镜盲转写台词，再开一个新子代理只看联系表和字幕做成片盲看）。Gemini 只做语音转写，创意和画面判断都由主 agent 完成。成片规格：≤60 秒（剧情多长就多长），整体 1.2 倍速，1080p，25fps，CRF 22，AAC 192kbps 44.1kHz，-12 LUFS；带字幕、警示语贴片和 BGM，封面内嵌。转横竖版按原脚本用另一画幅重新生成（`variant` 命令复制脚本，主 agent 只改构图字段），剧情、台词和 BGM 不变；横竖版可以并发出。
+流程：给出方向 → 主 agent 拆解示例、发散创意、先用大白话写通故事再写分镜并自审（创作文件规范见 [docs/drama-script-spec.md](docs/drama-script-spec.md)）→ 盲读：不带上下文的子代理只读观众能看到的画面和台词，复述故事，通过了才开始生成 → Codex image_gen 生成场景空镜、站位母版（每个地点一张主机位全景，人物按站位图站好，同地点首帧都参考它）、首帧关键帧和封面 → HappyWan 首帧生视频（含同期声；同一地点连续的镜头合成一次生成，再按硬切切开）→ 逐镜质检：主 agent 看抽帧联系表，Gemini 只转写台词并给出时间（每组生成完就质检）→ ffmpeg 合成成片 → 每秒 2 帧抽帧终审（主 agent 逐张看，Gemini 逐镜盲转写台词，再开一个新子代理只看联系表和字幕做成片盲看）。Gemini 只做语音转写，创意和画面判断都由主 agent 完成。成片规格：≤60 秒（剧情多长就多长），整体 1.2 倍速，1080p，24fps，CRF 22，AAC 192kbps 44.1kHz，-12 LUFS；带字幕、警示语贴片和 BGM，封面内嵌。转横竖版按原脚本用另一画幅重新生成（`variant` 命令复制脚本，主 agent 只改构图字段），剧情、台词和 BGM 不变；横竖版可以并发出。
 
 ```
 python -m boomer.drama new demo --direction D:\方向.txt --sample-video D:\示例视频.mp4 --assets D:\角色 --aspect 16:9

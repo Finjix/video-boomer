@@ -3,7 +3,7 @@
 
 Usage: capture.py <page-path> <out.json> [seconds]
 The browser is visible: change settings in the page and click 生成; the submit body is recorded and aborted, so
-no credits are spent. Also dumps JS bundle snippets mentioning magi.
+no credits are spent. Also dumps JS bundle snippets mentioning the video models (magi, happywan).
 """
 import json
 import re
@@ -35,7 +35,7 @@ def on_response(resp):
                 text = resp.text()
             except Exception:
                 return
-            for m in re.finditer(r"(?i)magi", text):
+            for m in re.finditer(r"(?i)magi|happywan", text):
                 snippets.setdefault(req.url, []).append(text[max(0, m.start() - 300):m.end() + 300])
         return
     try:

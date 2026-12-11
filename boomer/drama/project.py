@@ -18,7 +18,7 @@ r"""A drama-ad project folder: the brief, the creative files, generated media an
   masters/<location>.png     staging masters: the location's people in its blocking, wide (character sheets + plate
                              as references); a reference for every keyframe there with people in it
   keyframes/<shot>.png       first frames (Codex image_gen, character sheets + plate + master as references)
-  clips/<shot>.mp4           Magi-2 clips (+ <shot>.qa.json speech timing and checks, <shot>.src.json when cut out
+  clips/<shot>.mp4           HappyWan clips (+ <shot>.qa.json speech timing and checks, <shot>.src.json when cut out
                              of a clip group, <shot>.first.png when a solo re-shoot starts from the old clip's opening)
   clips/groups/              clip-group generations, their prompts and cut reports
   cover.png                  cover (Codex image_gen)
@@ -45,7 +45,7 @@ _STATE_LOCK = threading.Lock()
 
 
 def cache_dir() -> Path:
-    """Shared by the work folder's projects: snow matte, light copies of big reference images."""
+    """Shared by the work folder's projects: light copies of big reference images."""
     return data_dir() / "_cache"
 
 
