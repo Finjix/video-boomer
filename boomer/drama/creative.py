@@ -111,6 +111,7 @@ def check(p: Project) -> list[str]:
             problems.append(f"{x['id']}: several lines but only one person in frame")
     problems += story_problems(s)
     problems += plain_problems(shots)
+    problems += repeat_problems(shots)
     problems += staging_problems(s)
     problems += quote_problems(shots)
     from boomer.drama import render          # render imports this module
@@ -246,6 +247,39 @@ LITERARY = ("岂", "乃", "亦", "矣", "焉", "毋", "勿", "尚未", "何以",
             "抑或", "未曾", "之所以")
 
 
+BRAND = "无尽冬日"
+
+
+def _shared(a: str, b: str, n: int) -> str:
+    """The longest run of at least n characters both lines say ("" if none)."""
+    best = ""
+    for i in range(len(a)):
+        for j in range(i + max(n, len(best) + 1), len(a) + 1):
+            if a[i:j] in b:
+                best = a[i:j]
+            else:
+                break
+    return best
+
+
+def repeat_problems(shots: list[dict]) -> list[str]:
+    """Each piece of news is said once (2026-12-11: S10 “我去挖煤升熔炉” then S11 “我这就去挖煤”): a line that repeats
+    3+ characters of a line in the two shots before it, or 4+ of any earlier line, retells it. A term said again
+    (“熔炉” twice) is two characters and passes; the brand name does not count."""
+    problems, said = [], []                  # (shot index, shot id, spoken line)
+    for k, x in enumerate(shots):
+        lines = [spoken(d.get("line", "")).replace(BRAND, "|") for d in x.get("dialogue", [])]
+        for line in lines:
+            for i, sid, old in said:
+                hit = _shared(line, old, 3 if k - i <= 2 else 4)
+                if hit and "|" not in hit:
+                    problems.append(f"{x['id']}: “{hit}” already said in {sid}: say each thing once -- an action "
+                                    f"shot gets a reaction, not the decision again")
+                    break
+        said += [(k, x["id"], line) for line in lines]
+    return problems
+
+
 def plain_problems(shots: list[dict]) -> list[str]:
     """Lines heard once must be plain: no Latin letters (English, abbreviations: viewers stumble), no
     written-style words, and not three scraps in a row (“够了” “升级” “快”: who, what, of what?)."""
@@ -282,7 +316,8 @@ BLIND_SCRIPT = """# 盲读材料（给不带上下文的子代理）
 2. 逐镜一句：这里发生了什么、为什么会这样；答不上来就写“不知道为什么”。
 3. 让你疑惑的地方，写镜头号：这是谁、和谁什么关系、为什么这样、刚才怎么了、东西从哪来的、前后对不上、和后面有什么关系。
 4. 12 岁小孩听不懂或要想一下才懂的台词，写原因（成语、书面语、谐音、网络梗、反话、省略太多、指代不清、术语、数字不知道指什么）。
-5. 看懂程度 1–5 分（5 = 每一步都知道为什么）。
+5. 多余的台词：画面已经看得出来还要说一遍的、前面已经说过又说一遍的，写镜头号和那句话。
+6. 看懂程度 1–5 分（5 = 每一步都知道为什么）。
 """
 
 
