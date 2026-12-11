@@ -438,6 +438,16 @@ def must_show(shot: dict) -> str:
     return f"本镜必须拍清楚：{shot['must_show']}（动作完整做完、幅度大、一眼看得清）。"
 
 
+def voice_note(p: Project, s: dict, shots: list[dict]) -> str:
+    """Who speaks with what voice. Without it HappyWan guesses from the picture: a shouted, cracking line from
+    “a chubby young man” came out as a girl's voice in 3 of 6 solo reshoots (d2-01, 2026-12-11)."""
+    cast = _cast_map(p, s)
+    who = [cast[w] for w in dict.fromkeys(d.get("who") for x in shots for d in x.get("dialogue", [])) if w in cast]
+    said = "；".join(f"{c.get('look_zh') or c['name']}说话是{c['voice']}" for c in who if c.get("voice"))
+    return (f"声音：{said}。每个人从头到尾都是自己这一种声音，男人是男声、女人是女声，喊叫、破音时也不变成童声、"
+            f"女声或别人的声音。\n" if said else "")
+
+
 def video_prompt(p: Project, s: dict, shot: dict) -> str:
     """The prompt of a shot generated alone."""
     move = (f"镜头：{shot.get('shot', '')}，运镜：{shot['camera']}，从首帧构图开始，按写的顺序做完整，运动平稳连贯、不抖、"
@@ -448,6 +458,7 @@ def video_prompt(p: Project, s: dict, shot: dict) -> str:
     loc = next((l for l in s.get("locations", []) if l.get("id") == shot.get("location")), {})
     if shot.get("background") or loc.get("background_motion"):
         acting += f"背景：{shot.get('background') or loc['background_motion']}\n"
+    acting += voice_note(p, s, [shot])
     tail = _style_tail([shot], move=move)
     first = must_show(shot) + "\n" if shot.get("must_show") else ""
     if shot.get("mode") == "reference":
@@ -552,6 +563,8 @@ def group_prompt(p: Project, s: dict, g: dict) -> str:
         looks = "；".join(f"{c['name']}：{c['look_zh']}" for c in who if c.get("look_zh"))
         head.append("这段较长，从头到尾每个人的脸型、五官、发型、服装颜色款式和手里的道具都和第一帧一模一样，"
                     "后半段也不能变脸、变衣服、变道具" + (f"（{looks}）" if looks else "") + "。")
+    if voice_note(p, s, shots):
+        head.append(voice_note(p, s, shots).strip())
     if loc.get("blocking"):
         head.append(f"固定站位：{loc['blocking']}")
     if loc.get("background_motion"):
@@ -825,9 +838,11 @@ def _group_job(p: Project, s: dict, g: dict, aspect: str, force: bool, then=None
 # move, background motion) is judged by the main agent on the contact sheet.
 QA_PROMPT = """你是 AI 视频的台词质检，只听声音。这是一个买量短剧镜头生成结果的音频。
 预期台词：{lines}
+预期声音：{voices}
 请：1) 逐字转写实际说出的中文台词，给出每句开始/结束秒数（精确到 0.05 秒）和说话人的声音（如：中年男声、年轻女声）；
    若与预期台词读音一致，用预期台词的写法（避免同音错字）；读音不一致就按听到的写（如把「领主」读成「领祖」），不要照抄预期台词。
 2) 检查声音问题：有没有漏说或多说的句子、读错的字、最后一个字有没有被截断、是不是两句该由不同的人说却是同一个声音。
+   声音和预期声音对不上（该是男声却像女声或童声、该是女声却是男声、同一个人换了嗓子）也算问题，写清是哪一句。
    背景人声、喘气、欢呼不算台词。没有问题就给空列表。
 只输出 JSON：{{"lines":[{{"text":"","start":0,"end":0,"voice":""}}],"matches_script":true,"audio_issues":["问题"]}}"""
 
@@ -842,7 +857,11 @@ def qa_one(p: Project, shot: dict) -> dict:
     if shot.get("dialogue"):
         audio = media.audio_proxy(clip, p.path("clips", f"{sid}.audio.mp3"))
         lines = "；".join(f"“{d['line']}”" for d in shot["dialogue"])
-        result = gemini.generate([QA_PROMPT.format(lines=lines), audio], json_out=True, thinking="high")
+        cast = {c["id"]: c for c in p.script().get("cast", [])}
+        voices = "；".join(f"“{d['line']}”是{cast[d['who']]['voice']}" for d in shot["dialogue"]
+                          if cast.get(d.get("who"), {}).get("voice")) or "（脚本没写）"
+        result = gemini.generate([QA_PROMPT.format(lines=lines, voices=voices), audio], json_out=True,
+                                 thinking="high")
     rows = [l for l in result.get("lines", []) if isinstance(l, dict) and _number(l.get("start")) is not None
             and _number(l.get("end")) is not None]
     if len(rows) < len(result.get("lines", [])):
