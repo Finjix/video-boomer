@@ -17,9 +17,12 @@ from pathlib import Path
 
 from boomer import codex_image
 from boomer.drama import creative, dialogue, media
-from boomer.drama.project import Project, cache_dir, write
+from boomer.drama.project import Project, cache_dir, read, write
 
 NO_TEXT = "No subtitles, no captions, no watermark, no logo, no extra text anywhere except text explicitly requested above."
+SCALE = ("Balance people and props so expressions and the action both read at a glance. Keep the visual scale "
+         "coherent across this scene, allowing tasteful exaggeration for the composition. Show convincing poses, "
+         "contact and occlusion. Avoid uncanny floating heads, truncated bodies or people dwarfed by props.")
 # 9:16: subtitles sit at y~1530-1610 and the warning banner at y~1818-1894 of 1920, so faces and key props stay in the
 # middle band (vertical films are also framed this way in their prompts; see the skill's 竖版 notes)
 VERTICAL_SAFE = ("Vertical 9:16 frame: all faces sit in the middle band of the frame; keep the top 15% and the bottom "
@@ -189,31 +192,47 @@ def wants_master(s: dict, location: str | None) -> bool:
     return sum(1 for x in s.get("shots", []) if x.get("location") == location and x.get("cast")) >= 2
 
 
+def _fit_refs(entries: list[tuple[str, Path, str, str]]) -> tuple[list[Path], list[str]]:
+    """Number (kind, path, legend, look) references as Image 1..N within Codex's cap. Over the cap the plate goes
+    first (the staging master or the place text covers it), then the last character sheets, whose people keep their
+    look in words."""
+    limit = codex_image.MAX_REFS
+    if len(entries) > limit:
+        entries = [e for e in entries if e[0] != "plate"]
+    dropped = []
+    while len(entries) > limit:
+        last = max(i for i, e in enumerate(entries) if e[0] == "cast")
+        dropped.append(entries.pop(last)[3])
+    legend = [f"Image {n} = {text}" for n, (_, _, text, _) in enumerate(entries, 1)]
+    legend += [f"No reference image attached for {look}" for look in reversed(dropped)]
+    return [path for _, path, _, _ in entries], legend
+
+
 def master_prompt(p: Project, s: dict, loc: dict) -> tuple[str, list[Path]]:
     cast = _cast_map(p, s)
-    refs, legend = [], []
+    entries = []
     for who in location_cast(s, loc["id"]):
         c = cast[who]
-        refs.append(c["path"])
-        legend.append(f"Image {len(refs)} = {c['name']} (character sheet; use this exact face, hair, body shape and "
-                      f"costume; do NOT copy hand-held props from the sheet): {c.get('look_en', '')}")
+        entries.append(("cast", c["path"], f"{c['name']} (character sheet; use this exact face, hair, body shape and "
+                        f"costume; do NOT copy hand-held props from the sheet): {c.get('look_en', '')}",
+                        f"{c['name']}: {c.get('look_en', '')}"))
     plate = p.path("plates", f"{loc['id']}.png")
     if plate.exists():
-        refs.append(plate)
-        legend.append(f"Image {len(refs)} = the location plate; this exact place, layout, lighting and colour palette.")
+        entries.append(("plate", plate, "the location plate; this exact place, layout, lighting and colour palette.", ""))
+    refs, legend = _fit_refs(entries)
     names = "、".join(cast[w]["name"] for w in location_cast(s, loc["id"]))
     prompt = "\n".join([
         s.get("style", ""), "Reference images:", *legend,
         f"Staging master of this location: one wide shot from the main camera position showing the whole space and "
-        f"every character ({names}) in their fixed places, each person fully visible and clearly separated, nobody "
-        f"cut off by the frame edge. Every later shot of this location copies where each person stands, which way "
+        f"every character ({names}) in their fixed places. Make each pose clear even when props partly conceal "
+        f"the actors. Every later shot of this location copies where each person stands, which way "
         f"they face, their relative heights, and where the doors, windows and key props are.",
         f"Place: {loc.get('plate_prompt', '')}",
         *([f"Staging (keep exactly; left/right as seen from this main camera): {loc['blocking']}"]
           if loc.get("blocking") else []),
         *([f"Background: {loc['background_motion']}"] if loc.get("background_motion") else []),
         "Photorealistic live-action film still, natural skin texture, cinematic lighting, real people (not 3D, "
-        "not cartoon).", NO_TEXT])
+        "not cartoon).", SCALE, NO_TEXT])
     return prompt, refs
 
 
@@ -264,25 +283,27 @@ def draw_keyframe(p: Project, s: dict, shot: dict) -> Path:
 
 def keyframe_prompt(p: Project, s: dict, shot: dict) -> tuple[str, list[Path]]:
     cast = _cast_map(p, s)
-    refs, legend = [], []
+    entries = []
+    master = p.path("masters", f"{shot.get('location')}.png")
+    has_master = bool(shot.get("cast")) and master.exists()
     for who in shot.get("cast", []):
         c = cast[who]
-        refs.append(c["path"])
-        legend.append(f"Image {len(refs)} = {c['name']} (character sheet; use this exact face, hair, body shape and "
-                      f"costume; do NOT copy hand-held props from the sheet such as canes, ropes or bags unless the shot "
-                      f"asks for them): {c.get('look_en', '')}")
+        entries.append(("cast", c["path"], f"{c['name']} (character sheet; use this exact face, hair, body shape and "
+                        f"costume; do NOT copy hand-held props from the sheet such as canes, ropes or bags unless the "
+                        f"shot asks for them): {c.get('look_en', '')}",
+                        f"{c['name']}" + (" (keep them as in the staging master)" if has_master else "")
+                        + f": {c.get('look_en', '')}"))
     plate = p.path("plates", f"{shot.get('location')}.png")
     if plate.exists():
-        refs.append(plate)
-        legend.append(f"Image {len(refs)} = the location plate; keep this environment, lighting and colour palette.")
-    master = p.path("masters", f"{shot.get('location')}.png")
-    if shot.get("cast") and master.exists():
-        refs.append(master)
-        legend.append(f"Image {len(refs)} = the staging master of this location (wide view from the main camera): keep "
-                      f"exactly where each person stands, which way they face, their relative heights, and where the "
-                      f"doors, windows and key props are; this shot only moves the camera (its own angle, size and "
-                      f"framing below), the poses, expressions and things in hand come from the shot description, and "
-                      f"only the people this shot describes appear in it.")
+        entries.append(("plate", plate, "the location plate; keep this environment, lighting and colour palette.", ""))
+    if has_master:
+        entries.append(("master", master, "the staging master of this location (wide view from the main camera): "
+                        "keep exactly where each person stands, which way they face, their relative heights, and "
+                        "where the doors, windows and key props are; it also shows the environment, lighting and "
+                        "colour palette to keep; this shot only moves the camera (its own angle, size and framing "
+                        "below), the poses, expressions and things in hand come from the shot description, and only "
+                        "the people this shot describes appear in it.", ""))
+    refs, legend = _fit_refs(entries)
     staging = []
     loc = next((l for l in s.get("locations", []) if l.get("id") == shot.get("location")), {})
     if loc.get("blocking") and shot.get("cast"):
@@ -303,7 +324,7 @@ def keyframe_prompt(p: Project, s: dict, shot: dict) -> tuple[str, list[Path]]:
                         "cinematic lighting, real people (not 3D, not cartoon)."
                         + (" Every character is caught mid-expression and mid-gesture (brows, eyes, mouth and hands "
                            "already acting), never a neutral or posed face." if shot.get("cast") else ""),
-                        *([VERTICAL_SAFE] if vertical else []), NO_TEXT])
+                        *([VERTICAL_SAFE] if vertical else []), SCALE, NO_TEXT])
     return prompt, refs
 
 
@@ -364,7 +385,7 @@ def cover(p: Project, force: bool = False) -> Path:
     refs = [cast[x]["path"] for x in list(cast)[:3]]
     legend = "\n".join(f"Image {i + 1} = {cast[x]['name']}: {cast[x].get('look_en', '')}" for i, x in enumerate(list(cast)[:3]))
     prompt = (f"{s.get('style', '')}\nMobile game ad cover / thumbnail for a live-action short drama, eye-catching, "
-              f"high contrast, dramatic.\nReference images:\n{legend}\n{c.get('prompt', '')}\n"
+              f"high contrast, dramatic. {SCALE}\nReference images:\n{legend}\n{c.get('prompt', '')}\n"
               f"Large bold Chinese title text exactly 「{c.get('title', '')}」"
               + (f" and a smaller subtitle 「{c.get('subtitle')}」" if c.get("subtitle") else "")
               + ", heavy sans-serif, white or gold with thick dark outline, perfectly legible, no other text, no watermark.")
@@ -700,6 +721,29 @@ def opening_frame(p: Project, sid: str) -> Path | None:
     return dst
 
 
+def check_references(p: Project, location: str | None, frames: list[Path]) -> None:
+    """Only a viewer can judge physical scale. Bind their observations to the actual images used."""
+    images = list(frames)
+    if location and frames:
+        for folder in ("plates", "masters"):
+            path = p.path(folder, f"{location}.png")
+            if path.exists():
+                images.append(path)
+    if not images:
+        return
+    notes = read(p.path("review", "references.json"), {})
+    pending = []
+    for path in images:
+        name = path.relative_to(p.dir).as_posix()
+        record = notes.get(name) or {}
+        if not record.get("note", "").strip() or record.get("sha256") != hashlib.sha256(path.read_bytes()).hexdigest():
+            pending.append(name)
+    if pending:
+        names = ", ".join(repr(name) for name in pending)
+        raise ValueError(f"参考图待检查，尚未提交。用 await film.references({names}) 看原图，"
+                         "核对同场比例、表情和遮挡是否自然，合格后用 film.noteReferences 记录并重跑 clips。")
+
+
 def _shoot(p: Project, s: dict, g: dict, force: bool) -> Path | dict:
     """Submit a single shot or a timed group with the same resume and download semantics."""
     from lumos_api import lumos
@@ -713,15 +757,16 @@ def _shoot(p: Project, s: dict, g: dict, force: bool) -> Path | dict:
     if mode == "reference":
         cast = _cast_map(p, s)
         people = dict.fromkeys(w for x in shots for w in x.get("cast", []))
-        refs = [cast[w]["path"] for w in people] + [f for f in frames if f.exists()]
+        generated = [f for f in frames if f.exists()]
+        refs = [cast[w]["path"] for w in people] + generated
         if not refs:
-            refs = [draw_keyframe(p, s, first)]
+            generated = refs = [draw_keyframe(p, s, first)]
         if len(refs) > lumos.HAPPYWAN_LIMITS["images"]:
             raise ValueError(f"{g['id']}: too many reference images, split this group")
     else:
         # A solo reshoot inside a group can reuse the actual take's opening, preserving its blocking.
         image = frames[0] if frames[0].exists() else opening_frame(p, first["id"]) if solo else None
-        refs = [image or draw_keyframe(p, s, first)]
+        generated = refs = [image or draw_keyframe(p, s, first)]
 
     prompt = video_prompt(p, s, first) if solo else group_prompt(p, s, g)
     folder = p.path("clips") if solo else p.path("clips", "groups")
@@ -730,6 +775,8 @@ def _shoot(p: Project, s: dict, g: dict, force: bool) -> Path | dict:
     aspect = p.brief["aspect"]
 
     def submit():
+        # Resuming an existing job never calls submit, even for projects made before reference review.
+        check_references(p, first.get("location"), generated)
         uploaded = [_upload(r, "image-to-video") for r in refs]
         if mode == "reference":
             return lumos.submit_happywan_reference(prompt, uploaded, duration=seconds, aspect_ratio=aspect)

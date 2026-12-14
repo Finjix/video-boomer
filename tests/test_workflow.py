@@ -1,5 +1,8 @@
+import hashlib
 import io
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -89,6 +92,85 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(render.group_timing(groups[-1]["shots"]), (5, [(0, 5)]))
         self.assertEqual(render.group_problems(s), [])
 
+    def test_scale_in_master_keyframe_and_cover(self):
+        scene = {"id": "L"}
+        first = shot("A", location="L", keyframe_prompt="A seated man")
+        s = {"locations": [scene], "shots": [first]}
+        write(self.script, s)
+        self.assertIn(render.SCALE, render.master_prompt(self.p, s, scene)[0])
+        self.assertIn(render.SCALE, render.keyframe_prompt(self.p, s, first)[0])
+        with patch.object(render, "_draw") as draw:
+            render.cover(self.p)
+            self.assertIn(render.SCALE, draw.call_args.args[2])
+
+    def test_references_stay_within_image_gen_limit(self):
+        names = [f"p{i}" for i in range(6)]
+        for name in names:
+            write(self.p.path("assets", f"{name}.png"), "x")
+        write(self.p.path("brief.json"), {"max_seconds": 60, "aspect": "16:9",
+                                          "assets": [{"id": n, "path": str(self.p.path("assets", f"{n}.png"))} for n in names]})
+        cast = [{"id": n, "asset": n, "look_en": f"look of {n}"} for n in names]
+        scene = {"id": "L", "plate_prompt": "a terrace"}
+        crowd = shot("A", location="L", cast=names[:4], keyframe_prompt="four people")
+        pair = shot("B", location="L", cast=names[:2], keyframe_prompt="two people")
+        everyone = shot("C", location="L", cast=names, keyframe_prompt="six people")
+        s = {"cast": cast, "locations": [scene], "shots": [crowd, pair, everyone]}
+        plate, master = self.p.path("plates", "L.png"), self.p.path("masters", "L.png")
+        write(plate, "x")
+        write(master, "x")
+
+        prompt, refs = render.keyframe_prompt(self.p, s, crowd)      # 4 sheets + plate + master
+        self.assertEqual(len(refs), codex_image.MAX_REFS)
+        self.assertNotIn(plate, refs)
+        self.assertEqual(refs[-1], master)
+        self.assertIn("Image 5 = the staging master", prompt)
+        self.assertNotIn("Image 6", prompt)
+
+        prompt, refs = render.keyframe_prompt(self.p, s, pair)       # under the cap: nothing dropped
+        self.assertEqual(refs[2:], [plate, master])
+
+        prompt, refs = render.keyframe_prompt(self.p, s, everyone)   # sheets beyond the cap keep their look in words
+        self.assertEqual(len(refs), codex_image.MAX_REFS)
+        self.assertEqual(refs[-1], master)
+        self.assertIn("No reference image attached for p4 (keep them as in the staging master): look of p4", prompt)
+        self.assertIn("look of p5", prompt)
+
+        prompt, refs = render.master_prompt(self.p, s, scene)        # 6 sheets + plate
+        self.assertEqual(len(refs), codex_image.MAX_REFS)
+        self.assertNotIn(plate, refs)
+        self.assertIn("No reference image attached for p5: look of p5", prompt)
+
+        with self.assertRaises(ValueError):
+            codex_image.generate("x", self.p.path("out.png"), [plate] * 6)
+
+    @unittest.skipUnless(shutil.which("node"), "requires node for the review helper")
+    def test_visual_observations_bound_to_displayed_files(self):
+        frame = self.p.path("keyframes", "A.png")
+        write(frame, "first")
+        write(self.script, {"shots": [shot("A")]})
+        js = """
+            import { openReview } from './boomer/drama/listen.mjs';
+            import { writeFile } from 'node:fs/promises';
+            import assert from 'node:assert/strict';
+            const root = process.argv[1], file = 'keyframes/A.png';
+            const shown = [];
+            const film = openReview({write() {}, emitImage(b) {shown.push(b.toString())}}, root);
+            const note = { [file]: '膝盖在桌下，脚踩到地面' };
+            await assert.rejects(film.noteReferences(note));
+            await film.references();
+            await assert.rejects(film.noteReferences({[file]: ' '}));
+            await writeFile(root + '/' + file, 'second');
+            await assert.rejects(film.noteReferences(note));
+            await film.references(file);
+            assert.deepEqual(shown, ['first', 'second']);
+            await film.noteReferences(note);
+        """
+        subprocess.run(["node", "--input-type=module", "-e", js, str(self.p.dir)], check=True)
+        render.check_references(self.p, "L", [frame])
+        write(frame, "third")
+        with self.assertRaisesRegex(ValueError, "keyframes/A.png"):
+            render.check_references(self.p, "L", [frame])
+
     def test_bad_groups_reported_without_partial_work(self):
         s = {"shots": [shot("A"), shot("B"), shot("C")]}
         for plan in [[[]], [["A", "C"]], [["A", "B"], ["B", "C"]], [["X"]], [{"shots": ["A"], "mode": "oops"}]]:
@@ -172,6 +254,36 @@ class GenerationTest(unittest.TestCase):
             self.run_clip()
         self.submit.assert_called_once()
         self.assertIsNone(read(self.p.path("state.json"))["clip"])
+
+    def test_new_jobs_check_used_images_before_upload_but_resume_does_not(self):
+        self.api.HAPPYWAN_LIMITS = {"images": 50}
+        write(self.p.path("brief.json"), {"aspect": "16:9"})
+        first, second = shot("A", location="L"), shot("B", location="L")
+        s = {"shots": [first, second]}
+        group = render.clip_groups(s)[0]
+        paths = ["plates/L.png", "masters/L.png", "keyframes/A.png", "keyframes/B.png"]
+        for name in paths:
+            write(self.p.path(name), name)
+        records = {name: {"note": "身高与门框协调", "sha256": hashlib.sha256(name.encode()).hexdigest()}
+                   for name in paths}
+        notes = self.p.path("review", "references.json")
+        self.p.path("clips", "groups").mkdir(parents=True)
+        with patch.object(render, "_upload") as upload, patch.object(render, "split_group"), redirect_stdout(io.StringIO()):
+            for mode, missing in [("frames", paths[0]), ("frames", paths[1]), ("frames", paths[2]),
+                                  ("reference", paths[3])]:
+                write(notes, {k: v for k, v in records.items() if k != missing})
+                with self.assertRaisesRegex(ValueError, missing):
+                    render._shoot(self.p, s, dict(group, mode=mode), True)
+            upload.assert_not_called()
+            self.api.submit_happywan_frames.return_value = {"id": "started"}
+            self.api.wait.side_effect = [TimeoutError(), {}]
+            # B is not an input in frames mode.
+            with self.assertRaises(TimeoutError):
+                render._shoot(self.p, s, group, True)
+            notes.unlink()
+            render._shoot(self.p, s, group, True)
+            upload.assert_called_once()
+            self.api.submit_happywan_frames.assert_called_once()
 
     def test_changed_prompt_or_finished_reroll_gets_new_id(self):
         for fingerprint, done in (("different", False), ("same", True)):

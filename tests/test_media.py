@@ -1,4 +1,5 @@
 """Small, entirely local media fixtures. No accounts, production assets or services."""
+import hashlib
 import io
 import json
 import re
@@ -139,6 +140,14 @@ class MediaTest(unittest.TestCase):
             dst.parent.mkdir(parents=True, exist_ok=True)
             Image.new("RGB", (320, 180), "orange").save(dst)
 
+        def record_fixture(*files):
+            path = self.p.path("review", "references.json")
+            records = read(path, {})
+            for file in files:
+                records[file] = {"note": "synthetic fixture",
+                                 "sha256": hashlib.sha256(self.p.path(file).read_bytes()).hexdigest()}
+            write(path, records)
+
         api, net = Mock(), Mock()
         api.submit_happywan_frames.side_effect = [{"generation_id": "group"}, {"generation_id": "solo"}]
         api.result_urls.return_value = ["file"]
@@ -150,6 +159,7 @@ class MediaTest(unittest.TestCase):
             images = render.images(self.p)
             self.assertTrue(images["sheet"].exists())
             self.assertEqual(generate.call_count, 3)  # plate, first frame and cover
+            record_fixture("plates/L1.png", "keyframes/S01.png")
             first = render.clips(self.p)
             self.assertEqual(set(first), {"S01-S02", "qa:S01", "qa:S02"})
             self.assertTrue(self.p.path(first["qa:S02"]["audio"]).is_file())
@@ -162,6 +172,11 @@ class MediaTest(unittest.TestCase):
             again = render.clips(self.p)
             self.assertTrue(again["qa:S02"]["matches_script"])
             api.submit_happywan_frames.assert_called_once()
+            with patch.object(render.traceback, "print_exception"):
+                pending = render.clips(self.p, only=["S02"], force=True, solo=True)
+            self.assertIn("clips/S02.first.png", str(pending["S02"]))
+            api.submit_happywan_frames.assert_called_once()
+            record_fixture("clips/S02.first.png")
             take = render.clips(self.p, only=["S02"], force=True, solo=True)
             self.assertTrue(self.second.with_suffix(".first.png").is_file())
             self.assertFalse(self.second.with_suffix(".src.json").exists())

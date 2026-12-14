@@ -21,6 +21,7 @@ ASPECTS = ("16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3")
 _ORIENTATION = {"16:9": "wide landscape", "9:16": "tall vertical portrait", "1:1": "square", "4:3": "landscape",
                 "3:4": "portrait", "3:2": "landscape", "2:3": "portrait"}
 _IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
+MAX_REFS = 5   # the built-in image_gen tool rejects more reference images
 
 
 class ImageFailed(RuntimeError):
@@ -84,6 +85,8 @@ def generate(prompt: str, dst: Path, refs: list[Path] | None = None, aspect: str
     if aspect not in ASPECTS:
         raise ValueError(f"aspect must be one of {ASPECTS}")
     refs = [Path(r).resolve() for r in refs or []]
+    if len(refs) > MAX_REFS:
+        raise ValueError(f"image_gen accepts at most {MAX_REFS} reference images, got {len(refs)}")
     for r in refs:
         if not r.exists():
             raise FileNotFoundError(r)

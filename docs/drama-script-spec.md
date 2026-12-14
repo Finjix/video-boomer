@@ -86,6 +86,28 @@
 - 手工分组用顶层 `"clip_groups": [["S01", "S02"], {"shots": ["S03", "S04"], "mode": "reference"}]`。每组保持脚本顺序，镜头相邻且地点一致。未列出的镜头单拍。默认 `frames` 以组首帧起拍，`reference` 用角色图和已有关键帧作为参考。
 - `check` 检查镜号、引用、时长和分组，另列容易遗漏的游戏名、可能残留的旧台词和过短的对白窗口。它不会根据镜头比例、关键词重合率或句数评判故事。
 
+### 参考图检查
+
+生成视频前，主创在当前对话里对比同场各镜并看原图。允许为构图适度夸张，判断重点是人和物协调、表情清楚、遮挡自然。先看 `review/keyframes.jpg` 确认站位和构图，再用仓库根目录的 Node REPL 加载 `openReview`。先执行看图调用，看到结果之后再单独记录。以下为示例，实际填写这张图上可见的依据。
+
+```js
+const { openReview } = await import("./boomer/drama/listen.mjs")
+const film = openReview(nodeRepl, "D:/本批剧情/demo")
+await film.references("plates/L1.png", "masters/L1.png", "keyframes/S01.png")
+```
+
+```js
+await film.noteReferences({
+  "plates/L1.png": "门槛和炉底在同一地面，桌面低于窗台。",
+  "masters/L1.png": "两人站在同一排，头部大小相近，桌沿到两人腰部。",
+  "keyframes/S01.png": "坐下后膝盖能伸进桌下，脚落在地面，炉高与母版一致。"
+})
+```
+
+省略参数的 `film.references()` 展示脚本对应的现有空镜、母版、首帧和封面。局部重做可传单张路径。看错可用 `await film.noteReferences({"keyframes/S01.png": false})` 撤销。记录保存在 `review/references.json`，按文件内容校验。程序检查记录是否对应当前图片，比例由主创看图判断。
+
+`clips` 每组新提交前核对实际使用的生成图和同场已有空镜、母版。自动补出的首帧和单拍抽取的 `clips/S05.first.png` 也要看。缺记录或换图时该组停在上传前，按提示看图、记录后重跑原命令。原始角色素材、已有任务的续传和本地听审不受影响。上游改图后对照复核下游首帧，已有视频需重拍时指定 `--shots` 和 `--force`。
+
 ## 4. 听审和字幕
 
 `clips` 每生成一组即准备逐镜材料。`qa demo --shots S01 S02` 可单独处理已有视频，`--force` 重建本地材料。同一条素材的听审修正会保留。重拍换片后，旧素材的时间和结论不再沿用。

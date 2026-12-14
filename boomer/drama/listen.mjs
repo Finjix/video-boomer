@@ -1,6 +1,7 @@
 // Import from the Codex Node REPL. Audio goes straight into the current conversation.
 import { existsSync } from "node:fs";
-import { readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { Buffer } from "node:buffer";
 
@@ -26,6 +27,9 @@ export function openReview(repl, project) {
   const read = async file => JSON.parse((await readFile(file, "utf8")).replace(/^\uFEFF/, ""));
   const qa = id => path("clips", id + ".qa.json");
   const heard = new Map();
+  const seen = new Map();
+  const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+  const records = path("review", "references.json");
 
   async function play(file, start, end) {
     if (!file) return repl.write("无音轨");
@@ -35,6 +39,44 @@ export function openReview(repl, project) {
   }
 
   return {
+    // Show original images, not just the small tiles in the overview. Record only bytes actually shown.
+    async references(...files) {
+      if (!files.length) {
+        const script = await read(path("script.json"));
+        files = [
+          ...(script.locations ?? []).flatMap(l => ["plates/" + l.id + ".png", "masters/" + l.id + ".png"]),
+          ...script.shots.map(s => "keyframes/" + s.id + ".png"),
+          "cover.png",
+        ].filter(file => existsSync(path(file)));
+      }
+      if (!files.length) throw new Error("未找到参考图，请先生成图片");
+      for (const file of files) {
+        const bytes = await readFile(path(file));
+        repl.write(file + " · 人和物看起来协调吗？表情、姿态和遮挡自然吗？允许适度夸张。");
+        await repl.emitImage(bytes);
+        seen.set(file, digest(bytes));
+      }
+    },
+
+    async noteReferences(observations) {
+      const notes = existsSync(records) ? await read(records) : {};
+      for (const [file, note] of Object.entries(observations)) {
+        if (note === false) {
+          delete notes[file];
+          continue;
+        }
+        if (typeof note !== "string" || !note.trim()) throw new Error(file + " 请写明实际观察到的比例依据");
+        const sha256 = seen.get(file);
+        if (!sha256 || sha256 !== digest(await readFile(path(file)))) {
+          throw new Error(file + " 未看过或已换图，请用 film.references 重新检查");
+        }
+        notes[file] = { sha256, note: note.trim() };
+      }
+      await mkdir(path("review"), { recursive: true });
+      await writeFile(records + ".tmp", JSON.stringify(notes, null, 2));
+      await rename(records + ".tmp", records);
+    },
+
     async sample() {
       const file = path("analysis", "sample_audio.wav");
       return play(existsSync(file) ? file : null);
