@@ -1,0 +1,218 @@
+"""Small, entirely local media fixtures. No accounts, production assets or services."""
+import io
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import wave
+from contextlib import redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from boomer.drama import creative, dialogue, edit, media, render, review
+from boomer.drama.project import Project, read, write
+
+
+def ffmpeg(*args):
+    media.run([media.FFMPEG, "-v", "error", "-y", *args])
+
+
+def sound(file):
+    with wave.open(str(file), "rb") as stream:
+        return stream.getframerate(), stream.readframes(stream.getnframes())
+
+
+@unittest.skipUnless(shutil.which(media.FFMPEG) and shutil.which(media.FFPROBE), "requires ffmpeg and ffprobe")
+class MediaTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.p = Project(Path(folder.name) / "听审 test")
+        self.first = self.p.path("clips", "S01.mp4")
+        self.second = self.p.path("clips", "S02.mp4")
+        write(self.p.path("brief.json"), {"aspect": "16:9", "max_seconds": 60, "sample_video": str(self.first)})
+        self.shots = [{"id": "S01", "seconds": 1.5, "music": "silence",
+                       "dialogue": [{"who": "extra", "line": "无尽冬日"}]},
+                      {"id": "S02", "seconds": 1.5, "music": "silence", "dialogue": []}]
+        write(self.p.path("script.json"), {"title": "示例", "shots": self.shots})
+
+    def clips(self):
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:d=2.5",
+               "-f", "lavfi", "-i", "sine=f=400:r=44100:d=1",
+               "-af", "adelay=300:all=1,apad=whole_dur=2.5", "-c:v", "libx264", "-c:a", "aac", self.first)
+        ffmpeg("-f", "lavfi", "-i", "color=orange:size=320x180:rate=24:d=2.5", "-c:v", "libx264", self.second)
+
+    def command(self, *args):
+        cmd = [sys.executable, "-m", "boomer.drama", args[0], str(self.p.dir), *args[1:]]
+        result = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def test_end_to_end_with_cover_and_silent_shot(self):
+        self.clips()
+        ffmpeg("-f", "lavfi", "-i", "smptebars=size=320x180", "-frames:v", "1", "-update", "1", self.p.path("cover.png"))
+        result = json.loads(self.command("analyze"))
+        self.assertEqual(len(result["sample_sheets"]), 1)
+        self.assertEqual(sound(result["sample_audio"])[0], media.AUDIO_RATE)
+        self.assertIn("CHECK: ok", self.command("check"))
+        self.assertIn("无音轨", self.command("qa"))
+        q = read(self.first.with_suffix(".qa.json"))
+        self.assertIsNone(q["matches_script"])  # a test tone is no proof of spoken words
+        self.assertAlmostEqual(q["draft_lines"][0]["start"], 0.3, delta=0.04)
+        self.assertAlmostEqual(q["draft_lines"][0]["end"], 1.3, delta=0.04)
+        self.assertIsNone(read(self.second.with_suffix(".qa.json"))["audio"])
+        self.command("final")  # missing EDL is built automatically
+        report = read(self.p.path("review", "final_review.json"))
+        edl = read(self.p.path("edl.json"))
+        mp4 = Path(report["video"])
+        info = media.probe(mp4)
+        main, audio, thumb = info["streams"]
+        self.assertEqual((main["width"], main["height"], main["r_frame_rate"]), (1920, 1080, "24/1"))
+        self.assertEqual((main["codec_name"], main["pix_fmt"], audio["codec_name"], audio["sample_rate"]),
+                         ("h264", "yuv420p", "aac", "44100"))
+        self.assertEqual(thumb["disposition"]["attached_pic"], 1)
+        self.assertEqual(int(main["nb_frames"]), round(edit.total_seconds(edl) * edit.FPS))
+        self.assertIn("无尽冬日", Path(report["subtitles"]).read_text(encoding="utf8"))
+        self.assertEqual(mp4.read_bytes(), (self.p.dir.parent / mp4.name).read_bytes())
+        self.assertTrue(all(Path(f).exists() for f in report["sheets"]))
+        self.assertEqual(report["metrics"]["rows"][0]["source_audio"], "待听")
+        self.assertAlmostEqual(float(report["metrics"]["lufs"]), edit.TARGET_LUFS, delta=0.7)
+        rate, mix = sound(report["audio"]["mix"])
+        self.assertEqual(len(report["audio"]["shots"]), 2)
+        for entry, (a, b, row) in zip(report["audio"]["shots"], review._timeline(edl)):
+            self.assertEqual(entry["id"], row["id"])
+            # Every shot is exactly its slice of the AAC as decoded from the exported MP4.
+            self.assertEqual(sound(entry["audio"]), (rate, mix[round(rate * a) * 2:round(rate * b) * 2]))
+        ffmpeg("-xerror", "-i", mp4, "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-")
+
+    def test_no_audio_sample_and_static_portrait_render(self):
+        for clip, colour in [(self.first, "red"), (self.second, "blue")]:
+            ffmpeg("-f", "lavfi", "-i", f"color={colour}:size=180x320:rate=24:d=2", "-c:v", "libx264", clip)
+        write(self.p.path("brief.json"), dict(self.p.brief, aspect="9:16"))
+        sample = creative.prepare_analysis(self.p)
+        self.assertIsNone(sample["sample_audio"])
+        self.assertTrue(Path(sample["sample_sheets"][0]).is_file())
+        self.shots[0]["dialogue"] = []
+        write(self.p.path("script.json"), {"shots": self.shots})
+        self.command("final")
+        edl = read(self.p.path("edl.json"))
+        report = read(self.p.path("review", "final_review.json"))
+        main = media.probe(report["video"])["streams"][0]
+        self.assertEqual((main["width"], main["height"]), (1080, 1920))
+        self.assertEqual(int(main["nb_frames"]), round(edit.total_seconds(edl) * edit.FPS))
+        self.assertFalse(any(sound(report["audio"]["mix"])[1]))
+        self.assertFalse(Path(report["subtitles"]).read_text(encoding="utf8"))
+
+    def test_split_preserves_all_frames_and_invalidates_prior_review(self):
+        source = self.p.path("clips", "groups", "S01-S02.mp4")
+        ffmpeg("-f", "lavfi", "-i", "color=black:size=160x90:rate=24:d=2.25[a];"
+               "color=white:size=160x90:rate=24:d=1.75[b];[a][b]concat=n=2:v=1:a=0",
+               "-f", "lavfi", "-i", "sine=f=400:r=44100:d=4", "-c:v", "libx264", "-c:a", "aac", source)
+        write(self.first.with_suffix(".qa.json"), {"matches_script": True})
+        group = {"id": "S01-S02", "mode": "frames", "shots": [dict(s, window=2) for s in self.shots]}
+        result = render.split_group(self.p, group, source)
+        self.assertEqual(result["cuts"][0]["found"], 2.25)
+        self.assertEqual([len(media.motion(clip)) for clip in (self.first, self.second)], [54, 42])
+        self.assertFalse(self.first.with_suffix(".qa.json").exists())
+        self.assertEqual(read(self.second.with_suffix(".src.json"))["index"], 1)
+
+    def test_documented_project_from_images_through_group_and_solo_reshoot(self):
+        from PIL import Image
+
+        spec = Path("docs/drama-script-spec.md").read_text(encoding="utf8")
+        sample, *_ = [json.loads(v) for v in re.findall(r"```json\s+([\s\S]*?)\s+```", spec)]
+        write(self.p.path("script.json"), sample)
+        self.assertEqual(creative.check(self.p), [])
+        group = render.clip_groups(sample)[0]
+        seconds, spans = render.group_timing(group["shots"])
+        cut = spans[0][1]
+        video = self.p.path("test.mp4")
+        ffmpeg("-f", "lavfi", "-i", f"color=black:size=160x90:rate=24:d={cut}[a];"
+               f"color=white:size=160x90:rate=24:d={seconds - cut}[b];[a][b]concat=n=2:v=1:a=0",
+               "-f", "lavfi", "-i", f"sine=f=330:r=44100:d={seconds}", "-c:v", "libx264", "-c:a", "aac", video)
+
+        def draw(prompt, dst, *args, **kwargs):
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (320, 180), "orange").save(dst)
+
+        api, net = Mock(), Mock()
+        api.submit_happywan_frames.side_effect = [{"generation_id": "group"}, {"generation_id": "solo"}]
+        api.result_urls.return_value = ["file"]
+        api.upload.return_value = {"id": "ref"}
+        net.download.side_effect = lambda url, dst, timeout: shutil.copyfile(video, dst)
+        service = SimpleNamespace(lumos=api, net=net)
+        with (patch.dict(sys.modules, {"lumos_api": service}), redirect_stdout(io.StringIO()),
+              patch("boomer.codex_image.generate", side_effect=draw) as generate):
+            images = render.images(self.p)
+            self.assertTrue(images["sheet"].exists())
+            self.assertEqual(generate.call_count, 3)  # plate, first frame and cover
+            first = render.clips(self.p)
+            self.assertEqual(set(first), {"S01-S02", "qa:S01", "qa:S02"})
+            self.assertTrue(self.p.path(first["qa:S02"]["audio"]).is_file())
+            prompt = api.submit_happywan_frames.call_args.args[2]
+            self.assertIn("守夜人压低声音说", prompt)
+            self.assertEqual(prompt.count(sample["shots"][0]["dialogue"][0]["line"]), 1)
+            self.assertEqual(api.submit_happywan_frames.call_args.kwargs["duration"], seconds)
+            qa = self.second.with_suffix(".qa.json")
+            write(qa, dict(read(qa), matches_script=True))
+            again = render.clips(self.p)
+            self.assertTrue(again["qa:S02"]["matches_script"])
+            api.submit_happywan_frames.assert_called_once()
+            take = render.clips(self.p, only=["S02"], force=True, solo=True)
+            self.assertTrue(self.second.with_suffix(".first.png").is_file())
+            self.assertFalse(self.second.with_suffix(".src.json").exists())
+            self.assertIsNone(take["qa:S02"]["matches_script"])
+            self.assertEqual(api.submit_happywan_frames.call_count, 2)
+            self.assertEqual(generate.call_count, 3)
+
+    @unittest.skipUnless(shutil.which("node"), "requires node for the listening helper")
+    def test_native_audio_bridge_and_editable_timing(self):
+        self.clips()
+        sample = creative.prepare_analysis(self.p)
+        for shot in self.shots:
+            dialogue.prepare(self.p, shot)
+        file = self.p.path("review", "final_review.json")
+        mix = self.p.path("review", "final_audio", "mix.wav")
+        mix.parent.mkdir(parents=True)
+        shutil.copy2(sample["sample_audio"], mix)
+        write(file, {"audio": {"mix": sample["sample_audio"], "shots": [
+            {"id": "S01.1", "audio": sample["sample_audio"], "start": 0, "end": 2.5}]}})
+        js = """
+            import { openReview } from './boomer/drama/listen.mjs';
+            import assert from 'node:assert/strict';
+            const audio = [];
+            let pictures = 0;
+            const editor = openReview({
+                write() {},
+                emitAudio(url) {
+                    assert.match(url, /^data:audio\\/wav;base64,UklGR/);
+                    audio.push(Buffer.from(url.split(',')[1], 'base64'));
+                },
+                emitImage(bytes) { assert.equal(bytes[0], 255); pictures++; }
+            }, process.argv[1]);
+            await editor.sample();
+            await editor.clips('S01', 'S02');
+            await editor.final();
+            await editor.final('S01.1');
+            assert.equal(audio.length, 4);
+            assert.equal(pictures, 2);
+            for (const src of ['sample', 'S01', 'S02', undefined]) await editor.range(0.2, 0.7, src);
+            assert.equal(audio.length, 7);  // S02 has no soundtrack
+            const pcm = wav => wav.subarray(wav.indexOf('data') + 8);
+            for (const cut of audio.slice(4)) {
+                assert.equal(cut.readUInt32LE(4), cut.length - 8);
+                assert.equal(cut.readUInt32LE(cut.indexOf('data') + 4), 24000);
+                assert.deepEqual(pcm(cut), pcm(audio[0]).subarray(9600, 33600));
+            }
+            await assert.rejects(editor.range(8, 9), /超出/);
+            await editor.note({S01: {matches_script: false, audio_issues: ['只有测试音'], lines: []}});
+        """
+        subprocess.run(["node", "--input-type=module", "-e", js, str(self.p.dir)], check=True)
+        qa = dialogue.prepare(self.p, self.shots[0], force=True)
+        self.assertEqual(dialogue.status(qa), "有差异")
+        self.assertFalse(dialogue.lines(qa))
+        self.assertEqual(qa["audio_issues"], ["只有测试音"])

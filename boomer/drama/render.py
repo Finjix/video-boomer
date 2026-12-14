@@ -1,5 +1,4 @@
-"""Generation stages: location plates, staging masters and keyframes (Codex image_gen), the cover, HappyWan clips, and clip QA (a contact
-sheet for the main agent to look at, and a Gemini transcript of the clip's audio).
+"""Generate stills and video, split groups and prepare local review material.
 
 Every HappyWan submission's generation id is written to state.json before waiting, so a rerun resumes the wait instead
 of paying for a new generation (also a rerun of a `--force` command: force only replaces a generation that already
@@ -16,10 +15,8 @@ import time
 import traceback
 from pathlib import Path
 
-from lumos_api import lumos, net
-
-from boomer import codex_image, gemini
-from boomer.drama import creative, media
+from boomer import codex_image
+from boomer.drama import creative, dialogue, media
 from boomer.drama.project import Project, cache_dir, write
 
 NO_TEXT = "No subtitles, no captions, no watermark, no logo, no extra text anywhere except text explicitly requested above."
@@ -33,10 +30,6 @@ def _log(msg: str) -> None:
     print(time.strftime("%H:%M:%S"), msg, flush=True)
 
 
-def _image_aspect(p: Project) -> str:
-    return p.brief["aspect"]
-
-
 def _fingerprint(*parts) -> str:
     return hashlib.sha1("\n".join(str(x) for x in parts).encode("utf-8")).hexdigest()[:16]
 
@@ -46,48 +39,30 @@ def _content(path: Path) -> str:
     return hashlib.sha1(Path(path).read_bytes()).hexdigest()[:16]
 
 
-def _wait_download(p: Project, key: str, submit, dst: Path, suffix: str, timeout: float = 3600, retries: int = 1,
-                   fingerprint: str | None = None, reroll: bool = False) -> Path:
-    """Submit once (or reuse the stored id), wait, download to dst; a failed generation is resubmitted `retries` times.
-    A stored id is reused only for the same `fingerprint` (prompt + references), so an edited shot is never
-    answered with its old generation. `reroll` (a forced rerun) replaces a stored generation only once it has
-    finished: one still running was submitted by an interrupted forced run, and is waited for instead of paid twice."""
-    stored = p.state().get(key) or {}
-    if (reroll and stored.get("done")) or (
-            fingerprint and stored.get("generation_id") and stored.get("fingerprint") != fingerprint):
-        p.remember(key, None)
-    for attempt in range(retries + 1):
-        try:
-            return _wait_download_once(p, key, submit, dst, suffix, timeout, fingerprint)
-        except lumos.GenerationFailed as error:
-            p.remember(key, None)
-            if attempt == retries:
-                raise
-            _log(f"{key}: {str(error)[:160]} -- resubmitting")
-
-
-def _wait_download_once(p: Project, key: str, submit, dst: Path, suffix: str, timeout: float,
-                        fingerprint: str | None = None) -> Path:
+def _wait_download(p: Project, key: str, submit, dst: Path, *, fingerprint: str, reroll: bool = False) -> Path:
+    """Resume the saved job directly. Polling or download errors must not trigger a new paid submission."""
+    from lumos_api import lumos, net
     state = p.state().get(key) or {}
     gid = state.get("generation_id")
-    if gid:
-        try:
-            current = lumos.generation(gid)
-            if current.get("status") in ("Failed", "Cancelled"):
-                gid = None
-        except (RuntimeError, net.HttpError):
-            gid = None
-    if not gid:
+    if not gid or state.get("fingerprint") != fingerprint or (reroll and state.get("done")):
         submitted = submit()
         gid = submitted.get("generation_id") or submitted.get("id")
-        p.remember(key, {"generation_id": gid, "submitted": time.strftime("%H:%M:%S"), "fingerprint": fingerprint})
+        if not gid:
+            raise RuntimeError(f"{key}: submission returned no generation id")
+        state = {"generation_id": gid, "fingerprint": fingerprint}
+        p.remember(key, state)
         _log(f"{key}: submitted {gid}")
-    done = lumos.wait(gid, timeout=timeout, poll=8)
-    url = lumos.result_urls(done)[0]
-    tmp = dst.with_name(dst.stem + ".download" + suffix)
-    net.download(url, tmp, timeout=600)
+    else:
+        _log(f"{key}: resuming {gid}")
+    try:
+        done = lumos.wait(gid, timeout=3600, poll=8)
+    except lumos.GenerationFailed:
+        p.remember(key, None)
+        raise
+    tmp = dst.with_suffix(".download.mp4")
+    net.download(lumos.result_urls(done)[0], tmp, timeout=600)
     tmp.replace(dst)
-    p.remember(key, {"generation_id": gid, "done": True, "fingerprint": fingerprint or state.get("fingerprint")})
+    p.remember(key, {**state, "done": True})
     _log(f"{key}: saved {dst.name}")
     return dst
 
@@ -113,7 +88,14 @@ def _parallel(jobs: dict, workers: int) -> dict:
 
 
 _UPLOADS: dict = {}
-_UPLOAD_LOCK = threading.Lock()
+_LOCKS: dict = {}
+_LOCK_GUARD = threading.Lock()
+
+
+def _asset_lock(key):
+    """Parallel shots needing the same reference share just that reference's work."""
+    with _LOCK_GUARD:
+        return _LOCKS.setdefault(key, threading.Lock())
 
 
 def _light(path: Path, limit: int = 3_000_000) -> Path:
@@ -136,16 +118,14 @@ def _light(path: Path, limit: int = 3_000_000) -> Path:
 
 def _upload(path: Path, kind: str) -> dict:
     """Upload once per file version and kind (a redrawn keyframe at the same path goes up again)."""
+    from lumos_api import lumos
     path = _light(path)
     stat = path.stat()
     key = (str(path), stat.st_size, stat.st_mtime_ns, kind)
-    with _UPLOAD_LOCK:
-        cached = _UPLOADS.get(key)
-    if cached is None:
-        cached = lumos.upload(path, kind)
-        with _UPLOAD_LOCK:
-            _UPLOADS[key] = cached
-    return dict(cached)
+    with _asset_lock(("upload", key)):
+        if key not in _UPLOADS:
+            _UPLOADS[key] = lumos.upload(path, kind)
+        return dict(_UPLOADS[key])
 
 
 # ---------------------------------------------------------------- images
@@ -153,7 +133,7 @@ def _upload(path: Path, kind: str) -> dict:
 def _draw(p: Project, key: str, prompt: str, refs: list[Path], dst: Path) -> Path:
     """One Codex image_gen call: the prompt with the reference images attached in order, saved to dst."""
     threads = []
-    codex_image.generate(prompt, dst, [_light(r) for r in refs], aspect=_image_aspect(p), on_thread=threads.append)
+    codex_image.generate(prompt, dst, [_light(r) for r in refs], aspect=p.brief["aspect"], on_thread=threads.append)
     p.remember(key, {"codex_thread": threads[-1] if threads else None, "done": True,
                      "fingerprint": _fingerprint(prompt, *refs)})
     _log(f"{key}: saved {dst.name} (codex {threads[-1] if threads else '?'})")
@@ -161,7 +141,8 @@ def _draw(p: Project, key: str, prompt: str, refs: list[Path], dst: Path) -> Pat
 
 
 def _cast_map(p: Project, script: dict) -> dict:
-    return {c["id"]: {**c, "path": p.asset_path(c["asset"])} for c in script.get("cast", [])}
+    return {c["id"]: {"name": c["id"], "look_zh": c.get("name", c["id"]), **c, "path": p.asset_path(c["asset"])}
+            for c in script.get("cast", [])}
 
 
 def plate_prompt(s: dict, loc: dict) -> str:
@@ -172,7 +153,7 @@ def plates(p: Project, only: list[str] | None = None, force: bool = False, worke
     s = p.script()
     jobs = {}
     for loc in s.get("locations", []):
-        if only and loc["id"] not in only:
+        if not loc.get("plate_prompt") or (only and loc["id"] not in only):
             continue
         dst = p.path("plates", f"{loc['id']}.png")
         if dst.exists() and not force:
@@ -182,19 +163,13 @@ def plates(p: Project, only: list[str] | None = None, force: bool = False, worke
     return _parallel(jobs, workers)
 
 
-_PLATE_LOCKS: dict = {}
-_PLATE_GUARD = threading.Lock()
-
-
 def _ensure_plate(p: Project, s: dict, location: str | None) -> None:
     """Draw a missing location plate once, however many keyframe jobs of that location ask for it at the same time."""
     loc = next((l for l in s.get("locations", []) if l.get("id") == location), None)
     dst = p.path("plates", f"{location}.png")
     if not loc or not loc.get("plate_prompt") or dst.exists():
         return
-    with _PLATE_GUARD:
-        lock = _PLATE_LOCKS.setdefault((str(p.dir), location), threading.Lock())
-    with lock:
+    with _asset_lock(dst):
         if not dst.exists():
             _draw(p, f"plate:{location}", plate_prompt(s, loc), [], dst)
 
@@ -257,9 +232,7 @@ def _ensure_master(p: Project, s: dict, location: str | None) -> None:
     dst = p.path("masters", f"{location}.png")
     if not loc or not loc.get("plate_prompt") or not wants_master(s, location) or dst.exists():
         return
-    with _PLATE_GUARD:
-        lock = _PLATE_LOCKS.setdefault((str(p.dir), "master", location), threading.Lock())
-    with lock:
+    with _asset_lock(dst):
         if not dst.exists():
             draw_master(p, s, loc)
 
@@ -279,6 +252,8 @@ def masters(p: Project, only: list[str] | None = None, force: bool = False, work
 
 def draw_keyframe(p: Project, s: dict, shot: dict) -> Path:
     """A shot's keyframe; its location plate and staging master (references) are drawn first when missing."""
+    if not shot.get("keyframe_prompt"):
+        raise ValueError(f"{shot['id']}: add a keyframe_prompt or supply a keyframe image")
     _ensure_plate(p, s, shot.get("location"))
     if shot.get("cast"):
         _ensure_master(p, s, shot.get("location"))
@@ -357,13 +332,11 @@ def images(p: Project, workers: int = 8) -> dict:
     its plate and master exist) and the cover, then the review sheet (review/keyframes.jpg) with all of them."""
     s = p.script()
     jobs = _keyframe_jobs(p, s, None, False)
-    if not p.path("cover.png").exists():
+    if not p.path("cover.png").exists() and s.get("cover"):
         jobs["cover"] = lambda: cover(p)
     results = _parallel(jobs, workers)
-    try:
+    if any(not isinstance(result, Exception) for result in results.values()) or not results:
         results["sheet"] = contact_sheet(p)
-    except ValueError:                  # nothing drawn yet
-        pass
     return results
 
 
@@ -401,92 +374,86 @@ def cover(p: Project, force: bool = False) -> Path:
 
 # ---------------------------------------------------------------- clips
 
-GEN_MIN_SECONDS, GEN_MAX_SECONDS = 2, 12   # a solo shot (HappyWan takes 2-45 s; longer runs are clip groups)
+# The service accepts up to 45 s. Long takes have timed out, so auto-group more conservatively.
+GEN_MIN_SECONDS, GEN_MAX_SECONDS = 2, 45
+GROUP_MAX_SECONDS = 30
+
+
+def _spoken_seconds(shot: dict) -> float:
+    return sum(creative.chars(d["line"]) for d in shot.get("dialogue", [])) / 4.0
 
 
 def gen_seconds(shot: dict) -> int:
-    """Seconds a shot generated alone gets: its lines at ~4 c/s (HappyWan speaks at its own pace from the first
-    frame, it does not stretch lines over the clip) plus a beat to react, or its planned length plus a beat when
-    silent; 2 s at least. The script's gen_seconds may add time (an action that needs it), never take it away."""
-    chars = sum(creative.chars(d.get("line", "")) for d in shot.get("dialogue", []))
-    planned = float(shot.get("seconds", 2.5))
-    need = max(GEN_MIN_SECONDS, math.ceil(max(planned, chars / 4.0 if chars else 0) + 1.0))
+    """A solo take gets a beat after the action. An explicit duration takes precedence."""
     if shot.get("gen_seconds"):
-        return max(need, min(GEN_MAX_SECONDS, int(shot["gen_seconds"])))
-    return need
+        return int(shot["gen_seconds"])
+    planned = math.ceil(max(float(shot.get("seconds", 2.5)), _spoken_seconds(shot)))
+    return max(GEN_MIN_SECONDS, planned + 1 if planned < GEN_MAX_SECONDS else planned)
 
 
-def _style_tail(shots: list[dict], multi: bool = False, move: str = "") -> str:
-    """What every clip prompt ends with: realism, acting, speech pace, sound."""
-    talk = any(x.get("dialogue") for x in shots)
-    pace = ("台词用中文普通话说出，口型同步；像网剧短剧吵架一样语速快、节奏紧：一句接一句不停顿，"
-            "说完马上接动作反应；" if talk else "")
-    if any(len({d.get("who") for d in x.get("dialogue", [])}) > 1 for x in shots):
-        pace += "画面里的人按台词顺序轮流说话，说话的人嘴动，其他人不说话只做反应；"
-    if multi and talk:
-        pace += "每句台词只在它所属的镜头里说，不拖进下一个镜头；"
-    perform = ("表演像短剧演员：表情随台词实时变化、有起有落，眉毛、眼神、嘴角、头部和肩膀一直有细节动作，"
-               "说话时带手势；不要面无表情地念台词，不要僵住不动，不要一个表情从头摆到尾；不说话的人也要有明显的表情反应；"
-               if any(x.get("cast") for x in shots) else "")
-    return ("写实真人电影质感，真人演员表演，表情生动夸张但真实；保持人物外观、服装与场景一致；" + perform + move
-            + pace + "保留环境音；画面中不要出现字幕或任何新增文字。")
+def _style_tail(shots: list[dict], multi: bool = False) -> str:
+    parts = ["写实真人短剧，动作连贯，保留现场环境音，画面无字幕。"]
+    if any(x.get("cast") for x in shots):
+        parts.append("表情、眼神和手势跟着情绪变化，听的人自然反应。")
+    if any(x.get("dialogue") for x in shots):
+        parts.append("普通话同期声，口型同步，对话紧凑清楚。")
+        if multi:
+            parts.append("每句台词在所属镜头内说完。")
+    else:
+        parts.append("全程无台词。")
+    return "".join(parts)
 
 
 def must_show(shot: dict) -> str:
-    """The plot event a shot exists for (a cause, a change, a reveal), stated first so the model does not lose it among the
-    background, acting and staging notes: in the long prompts it is the action that went missing or half-done."""
-    return f"本镜必须拍清楚：{shot['must_show']}（动作完整做完、幅度大、一眼看得清）。"
+    return f"本镜拍清楚{shot['must_show']}。" if shot.get("must_show") else ""
 
 
-def voice_note(p: Project, s: dict, shots: list[dict]) -> str:
-    """Who speaks with what voice. Without it HappyWan guesses from the picture: a shouted, cracking line from
-    “a chubby young man” came out as a girl's voice in 3 of 6 solo reshoots (d2-01, 2026-12-11)."""
-    cast = _cast_map(p, s)
-    who = [cast[w] for w in dict.fromkeys(d.get("who") for x in shots for d in x.get("dialogue", [])) if w in cast]
-    said = "；".join(f"{c.get('look_zh') or c['name']}说话是{c['voice']}" for c in who if c.get("voice"))
-    return (f"声音：{said}。每个人从头到尾都是自己这一种声音，男人是男声、女人是女声，喊叫、破音时也不变成童声、"
-            f"女声或别人的声音。\n" if said else "")
+def voice_note(s: dict, shots: list[dict]) -> str:
+    """Use only the voices of the characters speaking in this take."""
+    cast = {c["id"]: c for c in s.get("cast", [])}
+    speakers = dict.fromkeys(d.get("who") for x in shots for d in x.get("dialogue", []))
+    voices = [f"{c.get('look_zh') or c.get('name') or who}用{c['voice']}"
+              for who in speakers if (c := cast.get(who, {})).get("voice")]
+    return "；".join(voices) + "，全段保持各自的声线。" if voices else ""
+
+
+def shot_action(s: dict, shot: dict) -> str:
+    """Write dialogue once. Older scripts can still place quoted lines directly inside the action."""
+    prompt = shot.get("video_prompt", "")
+    quoted = [creative.spoken(m[1]) for m in creative.QUOTED.finditer(prompt)]
+    names = {c["id"]: c.get("look_zh") or c.get("name") or c["id"] for c in s.get("cast", [])}
+    parts = [must_show(shot), prompt]
+    for d in shot.get("dialogue", []):
+        line = creative.spoken(d["line"])
+        if line in quoted:
+            quoted.remove(line)
+            continue
+        who = names.get(d.get("who")) or d.get("speaker") or "画面中的人"
+        parts.append(f"{who}{d.get('emotion', '')}说：“{d['line']}”")
+    for field, label in (("background", "背景"), ("acting", "表演"), ("end_state", "结束时")):
+        if shot.get(field):
+            parts.append(f"{label}：{shot[field]}")
+    return " ".join(filter(None, parts))
 
 
 def video_prompt(p: Project, s: dict, shot: dict) -> str:
     """The prompt of a shot generated alone."""
-    move = (f"镜头：{shot.get('shot', '')}，运镜：{shot['camera']}，从首帧构图开始，按写的顺序做完整，运动平稳连贯、不抖、"
-            f"不突然跳景别，不新增人物；" if shot.get("camera") else "")
-    acting = (f"表演节拍：{shot['acting']}\n" if shot.get("acting") else "")
-    if shot.get("end_state"):
-        acting += f"末态：这一镜结束时{shot['end_state']}；动作做完整，不提前停住。\n"
-    loc = next((l for l in s.get("locations", []) if l.get("id") == shot.get("location")), {})
-    if shot.get("background") or loc.get("background_motion"):
-        acting += f"背景：{shot.get('background') or loc['background_motion']}\n"
-    acting += voice_note(p, s, [shot])
-    tail = _style_tail([shot], move=move)
-    first = must_show(shot) + "\n" if shot.get("must_show") else ""
+    parts = []
     if shot.get("mode") == "reference":
         cast = _cast_map(p, s)
-        legend = "；".join(f"图{i + 1}是{cast[w]['look_zh']}（{cast[w]['name']}）" for i, w in enumerate(shot.get("cast", [])))
-        return f"{legend}。\n{first}{shot['video_prompt']}\n{acting}{tail}"
-    return f"{first}{shot['video_prompt']}\n{acting}{tail}"
-
-
-# A clip group is several consecutive shots of one location generated as ONE HappyWan clip with timed hard cuts, then
-# split at the cuts into clips/<shot>.mp4. Shots generated one by one each re-invent the room, so staging, props and
-# faces drift from cut to cut; inside one generation they stay put. HappyWan takes any number of shots; its page allows
-# 45 s, but it renders ~45 s per second of video and Lumos gives up after ~27 min ("HappyWan 查询超时"; 40 s groups twice
-# and a 45 s group once failed that way, 2026-12-10/11), so a group stays within GROUP_MAX_SECONDS. A 21 s group of 4 shots cut 0.25-0.5 s
-# after plan, kept every line in its shot and drew a sign in its 4th shot correctly. Long groups still restate each
-# character's look (LONG_GROUP; it was faces and outfits that drifted past ~15 s with Magi-2).
-GROUP_MAX_SECONDS = 30
-LONG_GROUP = 15
+        parts += [f"图{i + 1}是{cast[w]['look_zh']}（{cast[w]['name']}）" for i, w in enumerate(shot.get("cast", []))]
+    loc = next((l for l in s.get("locations", []) if l.get("id") == shot.get("location")), {})
+    if not shot.get("background") and loc.get("background_motion"):
+        parts.append(loc["background_motion"])
+    parts += [shot.get("shot"), shot.get("camera"), shot_action(s, shot), voice_note(s, [shot]), _style_tail([shot])]
+    return "\n".join(filter(None, parts))
 
 
 def shot_window(shot: dict) -> float:
-    """Seconds a shot gets inside a clip group: its planned length, or enough for its lines at ~4 c/s plus a beat,
-    1.5-6 s; `window` in the script overrides."""
+    """Space for a grouped shot's dialogue and action, with an optional explicit window."""
     if shot.get("window"):
         return float(shot["window"])
-    n = sum(creative.chars(d.get("line", "")) for d in shot.get("dialogue", []))
-    planned = float(shot.get("seconds", 2.5))
-    return round(min(6.0, max(1.5, planned, n / 4.0 + 0.7 if n else 0)), 2)
+    return round(max(1.5, float(shot.get("seconds", 2.5)), _spoken_seconds(shot) + 0.7), 2)
 
 
 def clip_groups(s: dict) -> list[dict]:
@@ -528,9 +495,12 @@ def clip_groups(s: dict) -> list[dict]:
 
 
 def group_timing(shots: list[dict]) -> tuple[int, list[tuple[float, float]]]:
-    """The generation length (whole seconds, GEN_MIN_SECONDS to GROUP_MAX_SECONDS) and each shot's (start, end)."""
+    """The generation length in whole seconds and each shot's (start, end)."""
+    if len(shots) == 1:
+        seconds = gen_seconds(shots[0])
+        return seconds, [(0, seconds)]
     windows = [shot_window(x) for x in shots]
-    total = max(GEN_MIN_SECONDS, min(GROUP_MAX_SECONDS, math.ceil(sum(windows) - 1e-6)))
+    total = max(GEN_MIN_SECONDS, math.ceil(sum(windows) - 1e-6))
     scale = total / sum(windows)
     spans, t = [], 0.0
     for w in windows:
@@ -544,10 +514,8 @@ def group_prompt(p: Project, s: dict, g: dict) -> str:
     shots = g["shots"]
     total, spans = group_timing(shots)
     loc = next((l for l in s.get("locations", []) if l.get("id") == shots[0].get("location")), {})
-    head = [f"这是一段 {total} 秒的连续短剧片段，共 {len(shots)} 个镜头，严格按下面的时间硬切换镜头（直接硬切，"
-            "不要转场、不要淡入淡出、不要多切或少切）。所有镜头是同一场景、同一时刻、同一批人：人物的左右站位、朝向、"
-            "相对高矮、服装、发型、手里的道具和光线在镜头之间完全一致；换镜头只换机位和景别，人不瞬移，不新增人物；"
-            "每个镜头的背景都是同一个地点（近景、仰拍时背后也是这个地点本身，和首帧一致），不要变成空白天空或别的地方。"]
+    head = [f"{total} 秒连续短剧，共 {len(shots)} 镜，按标注时间硬切。"
+            "同一场景连续拍摄，机位变化时人物站位、衣着、光线和道具状态接得上。"]
     if g["mode"] == "reference":
         cast = _cast_map(p, s)
         who = list(dict.fromkeys(w for x in shots for w in x.get("cast", [])))
@@ -557,14 +525,9 @@ def group_prompt(p: Project, s: dict, g: dict) -> str:
         head.append("；".join(legend) + "。")
     else:
         head.append("视频的第一帧就是镜头1的第一帧。")
-    if total > LONG_GROUP:
-        cast = _cast_map(p, s)
-        who = [cast[w] for w in dict.fromkeys(w for x in shots for w in x.get("cast", [])) if w in cast]
-        looks = "；".join(f"{c['name']}：{c['look_zh']}" for c in who if c.get("look_zh"))
-        head.append("这段较长，从头到尾每个人的脸型、五官、发型、服装颜色款式和手里的道具都和第一帧一模一样，"
-                    "后半段也不能变脸、变衣服、变道具" + (f"（{looks}）" if looks else "") + "。")
-    if voice_note(p, s, shots):
-        head.append(voice_note(p, s, shots).strip())
+    voices = voice_note(s, shots)
+    if voices:
+        head.append(voices)
     if loc.get("blocking"):
         head.append(f"固定站位：{loc['blocking']}")
     if loc.get("background_motion"):
@@ -574,22 +537,24 @@ def group_prompt(p: Project, s: dict, g: dict) -> str:
         part = f"镜头{k}（{a:g}–{b:g}秒）：{x.get('shot', '')}"
         if x.get("camera"):
             part += f"，运镜：{x['camera']}"
-        part += "。" + (must_show(x) if x.get("must_show") else "") + x.get("video_prompt", "")
-        if x.get("background"):
-            part += f" 背景：{x['background']}"
-        if x.get("acting"):
-            part += f" 表演：{x['acting']}"
-        if x.get("end_state"):
-            part += f" 这一镜结束时：{x['end_state']}"
-        body.append(part)
+        body.append(part + "。" + shot_action(s, x))
     return "\n".join(head + body + [_style_tail(shots, multi=True)])
 
 
 def group_problems(s: dict) -> list[str]:
     """Clip groups that cannot work: unknown or out-of-order shots, two locations, too long for one generation."""
     problems, order = [], [x["id"] for x in s.get("shots", [])]
+    seen = set()
     for g in s.get("clip_groups") or []:
         ids = list(g) if isinstance(g, list) else list(g.get("shots", []))
+        if not ids:
+            problems.append("empty clip group")
+            continue
+        if isinstance(g, dict) and g.get("mode", "frames") not in ("reference", "frames"):
+            problems.append(f"clip group {ids}: unknown mode {g['mode']}")
+        if seen.intersection(ids) or len(set(ids)) != len(ids):
+            problems.append(f"clip group {ids}: shot listed twice")
+        seen.update(ids)
         if any(i not in order for i in ids):
             problems.append(f"clip group {ids}: unknown shot")
             continue
@@ -597,11 +562,11 @@ def group_problems(s: dict) -> list[str]:
         if k != list(range(k[0], k[0] + len(k))):
             problems.append(f"clip group {ids}: shots must be consecutive and in script order")
     for g in clip_groups(s) if not problems else []:
-        total = sum(map(shot_window, g["shots"]))
+        total, _ = group_timing(g["shots"])
         if len({x.get("location") for x in g["shots"]}) > 1:
             problems.append(f"clip group {g['id']}: more than one location")
-        if total > GROUP_MAX_SECONDS:
-            problems.append(f"clip group {g['id']}: {total:.1f}s of shots; keep a generation to {GROUP_MAX_SECONDS}s")
+        if total > GEN_MAX_SECONDS:
+            problems.append(f"clip group {g['id']}: {total}s exceeds the {GEN_MAX_SECONDS}s generation limit")
     return problems
 
 
@@ -622,20 +587,20 @@ def split_group(p: Project, g: dict, src: Path) -> dict:
     diffs = media.motion(src)
     n_frames = len(diffs)
     peaks = cut_peaks(diffs)
-    cuts, report, blends = [0], [], set()   # blends: cuts whose frame before is a dissolve frame, dropped
+    if n_frames < len(shots):
+        raise ValueError(f"{g['id']}: only {n_frames} frames for {len(shots)} shots")
+    cuts, report = [0], []
     for k, (a, _) in enumerate(spans[1:], 1):
         want = round(a * fps)
-        near = [i for i in peaks if abs(i - want) <= 1.5 * fps and i > cuts[-1] + 0.5 * fps]
-        weak = [] if near else weak_cuts(diffs, want, fps, cuts[-1])
-        if near or weak:
-            i = min(near, key=lambda i: abs(i - want)) if near else max(weak, key=lambda i: diffs[i])
-            report.append({"cut": k, "planned": a, "found": round(i / fps, 3), "diff": round(diffs[i], 1),
-                           **({} if near else {"weak": True})})
-            if not near:
-                blends.add(i)
-                _log(f"{g['id']}: weak hard cut at {i / fps:.2f}s (planned {a:.2f}s, before {shots[k]['id']}) -- check it")
+        # Leave a frame for each remaining shot even if the service returned a short take.
+        last = n_frames - (len(shots) - k)
+        radius = min(1.5, (a - spans[k - 1][0]) / 2, (spans[k][1] - a) / 2) * fps
+        near = [i for i in peaks if cuts[-1] < i <= last and abs(i - want) <= radius]
+        if near:
+            i = min(near, key=lambda i: abs(i - want))
+            report.append({"cut": k, "planned": a, "found": round(i / fps, 3), "diff": round(diffs[i], 1)})
         else:
-            i = max(cuts[-1] + 1, min(n_frames - 1, want))
+            i = max(cuts[-1] + 1, min(last, want))
             report.append({"cut": k, "planned": a, "found": None})
             _log(f"{g['id']}: no hard cut near {a:.2f}s (before {shots[k]['id']}); split at the planned time -- check it")
         cuts.append(i)
@@ -646,14 +611,16 @@ def split_group(p: Project, g: dict, src: Path) -> dict:
 
     def cut(k: int, x: dict) -> None:
         dst = p.path("clips", f"{x['id']}.mp4")
-        a, b = cuts[k], cuts[k + 1] - (cuts[k + 1] in blends)
-        p.path("clips", f"{x['id']}.qa.json").unlink(missing_ok=True)          # the old QA is for the old clip
+        a, b = cuts[k], cuts[k + 1]
+        tmp = dst.with_suffix(".cut.mp4")
         # an intermediate (the final cut re-encodes it): visually lossless CRF 12, fast preset
         media.run([media.FFMPEG, "-v", "error", "-y", "-i", src,
                    "-vf", f"trim=start_frame={a}:end_frame={b},setpts=PTS-STARTPTS",
                    "-af", f"atrim=start={a / fps:.4f}:end={b / fps:.4f},asetpts=PTS-STARTPTS",
                    "-r", f"{fps:g}", "-c:v", "libx264", "-crf", "12", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-                   "-c:a", "aac", "-b:a", "192k", dst])
+                   "-c:a", "aac", "-b:a", "192k", tmp])
+        tmp.replace(dst)
+        _discard_review(dst)
         write(p.path("clips", f"{x['id']}.src.json"), {"group": g["id"], "index": k, "of": len(shots),
                                                         "start": round(a / fps, 3), "end": round(b / fps, 3)})
     with cf.ThreadPoolExecutor(max_workers=4) as pool:
@@ -686,59 +653,37 @@ def cut_peaks(diffs: list[float]) -> list[int]:
     return peaks
 
 
-def weak_cuts(diffs: list[float], want: int, fps: float, after: int) -> list[int]:
-    """When no clear cut is near a planned one: frames within 0.75 s of it that still spike (CUT_DIFF, the highest
-    within 3 frames, twice the calmer side and CUT_OVER x the busier one). Magi-2 sometimes cut between two dark,
-    similar shots (diff 21 over ~9 around it at 17.6 s of a 28 s group); splitting at the planned time instead left
-    frames of one shot in the next."""
-    out = []
-    for i in range(max(after + int(0.5 * fps), want - int(0.75 * fps)), min(len(diffs), want + int(0.75 * fps) + 1)):
-        d = diffs[i]
-        if d < CUT_DIFF or d < max(diffs[max(1, i - 3):i + 4]):
-            continue
-        sides = [sorted(w)[len(w) // 2] if w else 0.0 for w in (diffs[max(1, i - 6):i], diffs[i + 2:i + 8])]
-        if d >= 2 * min(sides) and d >= CUT_OVER * max(sides):
-            out.append(i)
-    return out
+def _discard_review(clip: Path) -> None:
+    """Called only after a successful replacement, including when local review is deferred."""
+    for suffix in (".qa.json", ".sheet.jpg", ".audio.wav"):
+        clip.with_suffix(suffix).unlink(missing_ok=True)
 
 
 def clips(p: Project, only: list[str] | None = None, force: bool = False, workers: int = 8, solo: bool = False,
           check: bool = True) -> dict:
-    """Generate the clips by clip group (see clip_groups). `only` picks the groups that hold those shots, and a group is
-    always generated whole; `solo` generates the picked shots one by one instead (see _solo_job for its first frame).
-    A missing first keyframe (and its plate) is drawn inside the clip's own job, so one gap never stops the others.
-    With `check` every new clip gets its QA (sheet + transcript) as soon as it is cut, while the other groups are still being
-    generated; existing clips without a qa.json get theirs too. Results: {group id: ..., "qa:Sxx": ...}."""
+    """Shoot selected groups. Start listening prep as soon as each group lands, including cached takes."""
     s = p.script()
-    aspect = p.brief["aspect"]
-    by_id = {x["id"]: x for x in s["shots"]}
+    groups = ([{"id": x["id"], "shots": [x], "mode": x.get("mode", "frames")} for x in s["shots"]]
+              if solo else clip_groups(s))
     p.path("clips", "groups").mkdir(parents=True, exist_ok=True)
-    groups = ([{"id": x["id"], "shots": [x], "mode": x.get("mode", "frames")} for x in s["shots"] if x["id"] in only]
-              if solo and only else clip_groups(s))
-    qa_pool = cf.ThreadPoolExecutor(max_workers=max(2, workers)) if check else None
+    selected = set(only or [])
+    groups = [g for g in groups if not selected or any(x["id"] in selected for x in g["shots"])]
     qa_futures, qa_lock = {}, threading.Lock()
 
-    def then_check(ids: list[str]) -> None:
-        if qa_pool:
+    def shoot(g: dict):
+        result = None
+        if force or any(not p.path("clips", f"{x['id']}.mp4").exists() for x in g["shots"]):
+            result = _shoot(p, s, g, force)
+        if check:
             with qa_lock:
-                qa_futures.update({qa_pool.submit(qa_one, p, by_id[i]): f"qa:{i}" for i in ids})
+                for x in g["shots"]:
+                    qa_futures[qa_pool.submit(qa_one, p, x)] = f"qa:{x['id']}"
+        return result
 
-    jobs = {}
-    for g in groups:
-        ids = [x["id"] for x in g["shots"]]
-        if only and not set(ids) & set(only):
-            continue
-        if not force and all(p.path("clips", f"{i}.mp4").exists() for i in ids):
-            then_check([i for i in ids if not p.path("clips", f"{i}.qa.json").exists()])
-            continue
-        make = _solo_job if len(ids) == 1 else _group_job
-        jobs[g["id"]] = make(p, s, g if len(ids) > 1 else g["shots"][0], aspect, force, then_check)
-    try:
-        results = _parallel(jobs, workers)
-    finally:
-        if qa_pool:
-            qa_pool.shutdown(wait=True)
-    results.update(_gather(dict(qa_futures)))
+    with cf.ThreadPoolExecutor(max_workers=max(1, workers)) as qa_pool:
+        results = _parallel({g["id"]: lambda g=g: shoot(g) for g in groups}, workers)
+    results = {k: v for k, v in results.items() if v is not None}
+    results.update(_gather(qa_futures))
     return results
 
 
@@ -748,146 +693,71 @@ def opening_frame(p: Project, sid: str) -> Path | None:
     clip = p.path("clips", f"{sid}.mp4")
     if not clip.exists():
         return None
-    start, _ = media.moving_range(clip)
+    start = media.motion_stats(clip)["start"]
     dst = p.path("clips", f"{sid}.first.png")
     media.run([media.FFMPEG, "-v", "error", "-y", "-ss", f"{start + 0.08:.3f}", "-i", clip, "-frames:v", "1",
                "-update", "1", dst])
     return dst
 
 
-def _solo_job(p: Project, s: dict, shot: dict, aspect: str, force: bool, then=None):
-    """One shot generated alone. Its first frame is its keyframe; a shot without one (any but the first of a clip
-    group) starts from the opening of its current clip, and only a shot with neither gets a new keyframe drawn."""
-    sid = shot["id"]
-    dst = p.path("clips", f"{sid}.mp4")
-    kf = p.path("keyframes", f"{sid}.png")
-    reference = shot.get("mode") == "reference"
-    # taken now, before this job (or a rerun of it) replaces the clip
-    first = kf if kf.exists() or reference else opening_frame(p, sid)
+def _shoot(p: Project, s: dict, g: dict, force: bool) -> Path | dict:
+    """Submit a single shot or a timed group with the same resume and download semantics."""
+    from lumos_api import lumos
+    shots, mode = g["shots"], g["mode"]
+    solo = len(shots) == 1
+    seconds, _ = group_timing(shots)
+    if not GEN_MIN_SECONDS <= seconds <= GEN_MAX_SECONDS:
+        raise ValueError(f"{g['id']}: {seconds}s is outside the {GEN_MIN_SECONDS}–{GEN_MAX_SECONDS}s generation range")
+    first = dict(shots[0], mode=mode)
+    frames = [p.path("keyframes", f"{x['id']}.png") for x in shots]
+    if mode == "reference":
+        cast = _cast_map(p, s)
+        people = dict.fromkeys(w for x in shots for w in x.get("cast", []))
+        refs = [cast[w]["path"] for w in people] + [f for f in frames if f.exists()]
+        if not refs:
+            refs = [draw_keyframe(p, s, first)]
+        if len(refs) > lumos.HAPPYWAN_LIMITS["images"]:
+            raise ValueError(f"{g['id']}: too many reference images, split this group")
+    else:
+        # A solo reshoot inside a group can reuse the actual take's opening, preserving its blocking.
+        image = frames[0] if frames[0].exists() else opening_frame(p, first["id"]) if solo else None
+        refs = [image or draw_keyframe(p, s, first)]
 
-    def job():
-        nonlocal first
-        if not reference and first is None:
-            _log(f"{sid}: no keyframe and no clip -- drawing a keyframe first (look at it on the sheet)")
-            first = draw_keyframe(p, s, shot)
-        prompt = video_prompt(p, s, shot)
-        write(p.path("clips", f"{sid}.prompt.txt"), prompt)
-        seconds = gen_seconds(shot)
-        if reference:
-            cast = _cast_map(p, s)
-            refs = [cast[w]["path"] for w in shot.get("cast", [])] + ([kf] if kf.exists() else [])
+    prompt = video_prompt(p, s, first) if solo else group_prompt(p, s, g)
+    folder = p.path("clips") if solo else p.path("clips", "groups")
+    dst = folder / f"{g['id']}.mp4"
+    write(dst.with_suffix(".prompt.txt"), prompt)
+    aspect = p.brief["aspect"]
 
-            def submit():
-                return lumos.submit_happywan_reference(prompt, [_upload(r, "image-to-video") for r in refs],
-                                                   duration=seconds, aspect_ratio=aspect)
-        else:
-            refs = [first]
+    def submit():
+        uploaded = [_upload(r, "image-to-video") for r in refs]
+        if mode == "reference":
+            return lumos.submit_happywan_reference(prompt, uploaded, duration=seconds, aspect_ratio=aspect)
+        return lumos.submit_happywan_frames(uploaded[0], None, prompt, duration=seconds, aspect_ratio=aspect)
 
-            def submit():
-                return lumos.submit_happywan_frames(_upload(first, "image-to-video"), None, prompt, duration=seconds,
-                                                    aspect_ratio=aspect)
-        fp = _fingerprint(prompt, seconds, shot.get("mode"), *[_content(r) for r in refs])
-        out = _wait_download(p, f"clip:{sid}", submit, dst, ".mp4", 3600, fingerprint=fp, reroll=force)
-        p.path("clips", f"{sid}.src.json").unlink(missing_ok=True)
-        p.path("clips", f"{sid}.qa.json").unlink(missing_ok=True)          # the old QA is for the old clip
-        if then:
-            then([sid])
-        return out
-    return job
-
-
-def _group_job(p: Project, s: dict, g: dict, aspect: str, force: bool, then=None):
-    key = f"clip:{g['id']}"
-
-    def job():
-        prompt = group_prompt(p, s, g)
-        write(p.path("clips", "groups", f"{g['id']}.prompt.txt"), prompt)
-        seconds, _ = group_timing(g["shots"])
-        first = p.path("keyframes", f"{g['shots'][0]['id']}.png")
-        if g["mode"] == "reference":
-            cast = _cast_map(p, s)
-            who = list(dict.fromkeys(w for x in g["shots"] for w in x.get("cast", [])))
-            frames = [kf for kf in (p.path("keyframes", f"{x['id']}.png") for x in g["shots"]) if kf.exists()]
-            refs = ([cast[w]["path"] for w in who] + frames)[:lumos.HAPPYWAN_LIMITS["images"]]
-
-            def submit():
-                return lumos.submit_happywan_reference(prompt, [_upload(r, "image-to-video") for r in refs],
-                                                   duration=seconds, aspect_ratio=aspect)
-        else:
-            if not first.exists():
-                _log(f"{g['id']}: first keyframe missing -- drawing it (look at it on the sheet)")
-                draw_keyframe(p, s, g["shots"][0])
-            refs = [first]
-
-            def submit():
-                return lumos.submit_happywan_frames(_upload(first, "image-to-video"), None, prompt, duration=seconds,
-                                                    aspect_ratio=aspect)
-        fp = _fingerprint(prompt, seconds, g["mode"], *[_content(r) for r in refs])
-        dst = p.path("clips", "groups", f"{g['id']}.mp4")
-        _wait_download(p, key, submit, dst, ".mp4", 3600, fingerprint=fp, reroll=force)
-        info = split_group(p, g, dst)
-        if then:
-            then(info["shots"])
-        return info
-    return job
+    fp = _fingerprint(prompt, seconds, mode, aspect, *(_content(r) for r in refs))
+    _wait_download(p, f"clip:{g['id']}", submit, dst, fingerprint=fp, reroll=force)
+    if not solo:
+        return split_group(p, g, dst)
+    dst.with_suffix(".src.json").unlink(missing_ok=True)
+    _discard_review(dst)
+    return dst
 
 
 # ---------------------------------------------------------------- QA
 
-# Gemini only listens: the clip's audio goes alone, and the picture (people, faces, hands, lip sync, who speaks, camera
-# move, background motion) is judged by the main agent on the contact sheet.
-QA_PROMPT = """你是 AI 视频的台词质检，只听声音。这是一个买量短剧镜头生成结果的音频。
-预期台词：{lines}
-预期声音：{voices}
-请：1) 逐字转写实际说出的中文台词，给出每句开始/结束秒数（精确到 0.05 秒）和说话人的声音（如：中年男声、年轻女声）；
-   若与预期台词读音一致，用预期台词的写法（避免同音错字）；读音不一致就按听到的写（如把「领主」读成「领祖」），不要照抄预期台词。
-2) 检查声音问题：有没有漏说或多说的句子、读错的字、最后一个字有没有被截断、是不是两句该由不同的人说却是同一个声音。
-   声音和预期声音对不上（该是男声却像女声或童声、该是女声却是男声、同一个人换了嗓子）也算问题，写清是哪一句。
-   背景人声、喘气、欢呼不算台词。没有问题就给空列表。
-只输出 JSON：{{"lines":[{{"text":"","start":0,"end":0,"voice":""}}],"matches_script":true,"audio_issues":["问题"]}}"""
-
-
-def qa_one(p: Project, shot: dict) -> dict:
-    """QA of one clip -> <shot>.qa.json and <shot>.sheet.jpg: the contact sheet the main agent judges the picture on,
-    and Gemini's transcript of the audio with times (snapped to the audio) and the problems it hears."""
-    sid = shot["id"]
-    clip = p.path("clips", f"{sid}.mp4")
-    media.sheet(clip, p.path("clips", f"{sid}.sheet.jpg"), fps=2, columns=6, width=320)
-    result = {"lines": [], "matches_script": True, "audio_issues": []}
-    if shot.get("dialogue"):
-        audio = media.audio_proxy(clip, p.path("clips", f"{sid}.audio.mp3"))
-        lines = "；".join(f"“{d['line']}”" for d in shot["dialogue"])
-        cast = {c["id"]: c for c in p.script().get("cast", [])}
-        voices = "；".join(f"“{d['line']}”是{cast[d['who']]['voice']}" for d in shot["dialogue"]
-                          if cast.get(d.get("who"), {}).get("voice")) or "（脚本没写）"
-        result = gemini.generate([QA_PROMPT.format(lines=lines, voices=voices), audio], json_out=True,
-                                 thinking="high")
-    rows = [l for l in result.get("lines", []) if isinstance(l, dict) and _number(l.get("start")) is not None
-            and _number(l.get("end")) is not None]
-    if len(rows) < len(result.get("lines", [])):
-        _log(f"{sid}: QA dropped {len(result['lines']) - len(rows)} line(s) without times -- rerun qa --force if a line is missing")
-    result["lines"] = media.snap_lines(media.energy(clip), [
-        {**l, "rough": [_number(l["start"]), _number(l["end"])]} for l in rows])
-    result["clip_seconds"] = media.duration(clip)
-    write(p.path("clips", f"{sid}.qa.json"), result)
-    _log(f"{sid}: QA {'matches' if result.get('matches_script', True) else 'DIFFERS from'} the script "
-         f"{[l.get('text') for l in result['lines']]} {result.get('audio_issues') or ''}")
+def qa_one(p: Project, shot: dict, force: bool = False) -> dict:
+    result = dialogue.prepare(p, shot, force=force)
+    _log(f"{shot['id']} {dialogue.status(result)}  {result['sheet']}  {result['audio'] or ''}")
     return result
 
 
-def _number(value) -> float | None:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def qa(p: Project, only: list[str] | None = None, force: bool = False, workers: int = 6) -> dict:
+    """Review existing clips without submitting any new work."""
     jobs = {}
     for shot in p.script()["shots"]:
         sid = shot["id"]
-        if (only and sid not in only) or not p.path("clips", f"{sid}.mp4").exists() \
-                or (p.path("clips", f"{sid}.qa.json").exists() and not force):
+        if (only and sid not in only) or (not only and not p.path("clips", f"{sid}.mp4").exists()):
             continue
-        jobs[sid] = lambda shot=shot: qa_one(p, shot)
+        jobs[sid] = lambda shot=shot: qa_one(p, shot, force)
     return _parallel(jobs, workers)

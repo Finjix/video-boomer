@@ -1,57 +1,93 @@
 # video-boomer
 
-批量生成 AI 剧情视频的工作流。视频来自 Lumos（Legil）的 HappyWan（图生视频、视频生视频），用户通过飞书扫码登录获得权限；图片用 Codex 内置的 image_gen（`imagegen` skill，无头运行 `codex exec`，走 Codex 应用的 ChatGPT 登录，不需要 API key）。
+批量制作《无尽冬日》真人剧情广告。主创在当前对话里看画面、听声音、写脚本和决定怎么剪。Codex image_gen 生成画面参考，Lumos HappyWan 生成带同期声的视频，FFmpeg 负责剪辑、混音、字幕和导出。
 
 ## 准备
 
-运行环境和依赖都用系统级的，不建虚拟环境：
+用系统 Python 运行，把 `ffmpeg` 和 `ffprobe` 加入 PATH。分析、听审和剪辑已有素材时，Python 只需安装 Pillow，无需登录。要生成新素材，再安装项目依赖并登录。
 
-```
+```powershell
 python -m pip install -r requirements.txt
+python -m boomer login
+python -m boomer auth
 ```
-另需系统 PATH 中的 ffmpeg / ffprobe。扫码登录需要本机装有 Microsoft Edge 或 Google Chrome。
 
-## 使用
+视频生成用 Edge 或 Chrome 打开飞书扫码登录，与其他使用 `lumos-api` 的项目共享登录。生图用 Codex 应用的登录，无需单独的密钥。若找不到 `codex`，可设置 `CODEX_EXE`。
 
+## 做一条片
+
+项目可以传完整路径，也可用 `--data` 或 `VIDEO_BOOMER_DATA` 指定工作目录。以下命令从仓库根目录运行。示例和素材均为可选输入。
+
+```powershell
+$env:VIDEO_BOOMER_DATA = 'D:\本批剧情'
+python -m boomer.drama new demo --direction 'D:\方向.txt' --sample-video 'D:\样片.mp4' --assets 'D:\角色' --aspect 16:9
+python -m boomer.drama analyze demo
+# 主创看示例、听同期声、选择素材，写 demo/script.json
+python -m boomer.drama check demo
+python -m boomer.drama images demo
+python -m boomer.drama clips demo
+# 听看新镜头，按需修正台词或切点，准备好项目 BGM
+python -m boomer.drama final demo
 ```
-python -m boomer login          # 弹出飞书二维码，扫码登录
-python -m boomer auth           # 查看登录状态（登录由 lumos-api 包管理，与 video-reskin 共用一份）
-python -m boomer v2v "提示词" --video src.mp4 --duration 5 --aspect 9:16 [--mode reference|edit|extend]
-python -m boomer i2v "提示词" --image a.png b.png [--audio voice.mp3]
+
+- `check` 生成 `script.md`，有变更时保留一份脚本快照。输入错误和创作建议分开显示。无需审批文件。
+- `images` 补齐各组首帧所需的场景、站位母版和封面，汇总到 `review/keyframes.jpg`。`clips` 也能自行补缺失的首帧。
+- `clips` 按地点和时长自动合组到 30 秒，手动分组和单拍可到 45 秒。切开后立即准备音画材料。`groups` 可预览分组。中断后重跑可续接已提交的任务。改稿后重拍某一镜用 `clips demo --shots S05 --solo --force`，去掉 `--solo` 会重拍该镜所在的整组。
+- `final` 缺少剪辑表时会先建表，已有 `edl.json` 时沿用。要先看切点可运行 `edl demo`。修改台词、片段或 `review/edl_overrides.json` 后用 `final demo --rebuild` 重新剪辑并导出。`review demo` 只重新提取成片复核材料。
+
+## 直接听原声
+
+本地命令只准备可听的 WAV、联系表和时间草稿。主创通过原生音频输入核对实际对白、声线、首尾字、配乐和接缝。无需另配语音服务。
+
+| 阶段 | 画面 | 声音 |
+|---|---|---|
+| `analyze` | `analysis/sample_sheets/*.jpg` | `analysis/sample_audio.wav` |
+| `clips` 或 `qa` | `clips/S01.sheet.jpg` | `clips/S01.audio.wav`，含无台词镜头的环境声 |
+| `final` 或 `review` | `review/final_sheet_*.jpg` | `review/final_audio/mix.wav` 和同目录逐镜 WAV，取自最终编码的 MP4 |
+
+在 Codex Node REPL 中，从仓库根目录加载[听审助手](boomer/drama/listen.mjs)。以下每行可单独运行。
+
+```js
+const { openReview } = await import("./boomer/drama/listen.mjs")
+const film = openReview(nodeRepl, "D:/本批剧情/demo")
+await film.sample()
+await film.clips("S01", "S02")   // 按镜号听原声、看带时间的联系表
+await film.final()              // 连听成片
+await film.final("S02")         // 单听一镜
+await film.range(2.5, 4.2)      // 按成片时间连续听切点前后
+await film.range(0, 1.2, "S02") // 按源片时间回听首字，样片用 "sample"
+```
+
+`clips/S01.qa.json` 的 `draft_lines` 来自剧本和音频能量，`matches_script: null` 表示待听。听后用 `film.note(...)` 批量记结果或直接编辑 JSON。`lines` 是听后校正，优先于草稿，`lines: []` 表示这镜确实没有对白。没有音轨、近静音或听者已标记不符时，剪辑不会套用脚本字幕。详见[脚本与听审格式](docs/drama-script-spec.md)。
+
+## 批量和交付
+
+```powershell
+python -m boomer.drama variant demo demo_v --aspect 9:16
+# 按新画幅调整构图，保留故事、台词和配乐
+python -m boomer.drama check demo demo_v
+python -m boomer.drama images demo demo_v --workers 6
+python -m boomer.drama clips demo demo_v --workers 6
+python -m boomer.drama final demo demo_v --rebuild
+```
+
+生成任务共享 `--workers` 预算。默认成片上限 60 秒，全片 1.2 倍速，1080p、24 fps、H.264 CRF 22、AAC 192 kbps / 44.1 kHz，目标 −12 LUFS。成片含字幕、警示语，配置封面后加首帧和内嵌缩略图。视频和 SRT 在项目的 `final/`，工作目录根下另有一份 MP4。`review/final_review.md` 列出成片实测响度、节奏和可疑切点。
+
+字体为思源黑体 SC Heavy（SIL OFL）。配乐用项目的 `bgm/library.json` 记录来源和授权。团队内部经验保留在本机 `%USERPROFILE%\.video-boomer\playbook-private.md`，不随公开仓库分发。
+
+## 单独生成素材
+
+```powershell
+python -m boomer v2v "提示词" --video src.mp4 --duration 5 --aspect 9:16 --mode reference
+python -m boomer i2v "提示词" --image a.png b.png --audio voice.mp3
 python -m boomer frames first.png last.png --prompt "提示词"
-python -m boomer image "提示词" [--image ref.png] --aspect 9:16 --data D:\工作目录 [--out out.png]
+python -m boomer image "提示词" --image ref.png --aspect 9:16 --out out.png
 python -m boomer status <generation_id>
 ```
-生成命令会上传素材、提交、轮询并把结果下载到工作目录的 `output/`（工作目录用 `--data DIR` 指定，`--out` 可改输出路径）；`--no-wait` 只提交。视频选项：`--duration 2-45` 或 `auto`（模型定时长）、`--resolution 480P/720P/1080P`（默认 1080P）、`--no-audio`。`image` 调用 Codex 生图（约 1 分钟一张），输出按画幅居中裁成精确比例；找不到 Codex 时用环境变量 `CODEX_EXE` 指向 `codex.exe`（默认用 PATH 上的 `codex`，或已安装的 Codex 应用里最新版本自带的那个）。
 
-接口细节和实测特性（同期声、24fps、背景动态、语速等）见 [docs/lumos-happywan.md](docs/lumos-happywan.md)。`probe/` 中是探测脚本：`drive.py` 驱动页面并拦截提交请求（不消耗额度），`capture.py` 记录页面接口调用。
+视频支持 `--duration 2–45` 或 `auto`、`--resolution 480P|720P|1080P`、`--no-audio`。`--no-wait` 只提交。默认下载到工作目录的 `output/`，也可用 `--out` 指定位置。
 
-## AI 剧情买量视频工作流
+## 进一步阅读和验证
 
-流程：给出方向 → 主 agent 拆解示例、发散创意、先用大白话写通故事再写分镜并自审（创作文件规范见 [docs/drama-script-spec.md](docs/drama-script-spec.md)）→ 盲读：不带上下文的子代理只读观众能看到的画面和台词，复述故事，通过了才开始生成 → Codex image_gen 生成场景空镜、站位母版（每个地点一张主机位全景，人物按站位图站好，同地点首帧都参考它）、首帧关键帧和封面 → HappyWan 首帧生视频（含同期声；同一地点连续的镜头合成一次生成，再按硬切切开）→ 逐镜质检：主 agent 看抽帧联系表，Gemini 只转写台词并给出时间（每组生成完就质检）→ ffmpeg 合成成片 → 每秒 2 帧抽帧终审（主 agent 逐张看，Gemini 逐镜盲转写台词，再开一个新子代理只看联系表和字幕做成片盲看）。Gemini 只做语音转写，创意和画面判断都由主 agent 完成。成片规格：≤60 秒（剧情多长就多长），整体 1.2 倍速，1080p，24fps，CRF 22，AAC 192kbps 44.1kHz，-12 LUFS；带字幕、警示语贴片和 BGM，封面内嵌。转横竖版按原脚本用另一画幅重新生成（`variant` 命令复制脚本，主 agent 只改构图字段），剧情、台词和 BGM 不变；横竖版可以并发出。
-
-```
-python -m boomer.drama new demo --direction D:\方向.txt --sample-video D:\示例视频.mp4 --assets D:\角色 --aspect 16:9
-python -m boomer.drama analyze demo           # 示例视频抽帧联系表 + 台词转写；主 agent 据此写 analysis/*.json
-                                               # 主 agent 写 concepts.md、script.json
-python -m boomer.drama check demo              # 机械检查 + script.md 审阅表 + review/viewer.md 盲读材料，每次存一版 script.v<N>.json
-# 开一个新子代理盲读 review/viewer.md，结果记进 review/blind_script.md（结论：通过）后 images 才会跑
-python -m boomer.drama variant demo demo_v --aspect 9:16   # 要竖版时：复制脚本，主 agent 按 9:16 改构图后再 check
-python -m boomer.drama images demo demo_v      # 空镜、站位母版、首帧、封面一次画完，生成 review/keyframes.jpg
-python -m boomer.drama clips demo demo_v       # 片段组生成、切开，并逐镜质检
-python -m boomer.drama edl demo demo_v
-python -m boomer.drama final demo demo_v       # 渲染，并自动做成片审核（review）
-```
-每条命令都要加 `--data D:\工作目录`（上面为简洁省略了），或者把项目写成完整路径。生成和剪辑命令可以一次写多个项目（一条片的两个画幅、或一批片），它们并发运行、共用 `--workers`。
-
-- 完整步骤和各环节的审阅要点见 [.claude/skills/drama-ad/SKILL.md](.claude/skills/drama-ad/SKILL.md)。
-- 创作规范见 [docs/drama-playbook.md](docs/drama-playbook.md)，创作文件格式见 [docs/drama-script-spec.md](docs/drama-script-spec.md)。
-- 工作目录：没有固定位置，每次由用户指定。项目、临时文件和成片都在 `<工作目录>/<name>/` 下，不放进仓库。每条命令加 `--data <工作目录>`，或者把项目写成完整路径（`D:\工作目录\demo`，工作目录取它的上一级），也可以设环境变量 `VIDEO_BOOMER_DATA`；都没给时命令报错退出。`final` 还会把成片复制一份放在工作目录根下，方便查看。
-- 仓库是公开的：团队内部资料（飞书内部文档、组长反馈）提炼的经验只放在本机的 `%USERPROFILE%\.video-boomer\playbook-private.md`，主 agent 写脚本前自己读，不要写进仓库。
-
-资源：
-- 字体：思源黑体 SC Heavy（SIL OFL）。
-- 警示语贴片：`assets/overlay/`。
-- BGM：仓库不带曲库。每个项目用用户提供的曲目，或现找免费开源曲目（CC0 优先，CC BY 需署名），放在 `<工作目录>/<name>/bgm/`，授权记录在同目录 `library.json`。
-- 成片台词里至少提到一次「无尽冬日」（哪一镜都行），结尾不固定口号镜头。
-- Gemini key（只用于语音转写）：`python -m boomer gemini-key <key>`（DPAPI 加密存储），也可以用环境变量 `GEMINI_NEON_KEY` 提供。
+- [主创操作步骤](.claude/skills/drama-ad/SKILL.md) · [创作手册](docs/drama-playbook.md) · [脚本和听审格式](docs/drama-script-spec.md) · [HappyWan 接口与实测](docs/lumos-happywan.md)
+- `python -m unittest discover -v` 运行本地测试。媒体测试通过 FFmpeg 生成短样本，听审助手测试使用 Node.js。测试不提交付费任务。

@@ -1,4 +1,4 @@
-"""ffmpeg helpers: probing, audio proxies for Gemini transcription, contact sheets and speech-energy spans."""
+"""Local media tools for contact sheets, listening copies, audio levels and motion."""
 from __future__ import annotations
 
 import json
@@ -6,10 +6,13 @@ import math
 import re
 import struct
 import subprocess
+import tempfile
+import wave
 from pathlib import Path
 
 FFMPEG = "ffmpeg"
 FFPROBE = "ffprobe"
+AUDIO_RATE = 24000          # PCM samples per second, exactly 1000 samples per 24 fps frame
 
 
 def run(args: list, cwd: Path | None = None) -> None:
@@ -38,25 +41,64 @@ def has_audio(path: Path) -> bool:
     return any(s.get("codec_type") == "audio" for s in probe(path)["streams"])
 
 
-def audio_proxy(src: Path, dst: Path, start: float | None = None, length: float | None = None) -> Path:
-    """Small mono copy of the sound for Gemini, optionally only [start, start + length]."""
-    window = (["-ss", f"{start:.3f}"] if start else []) + (["-t", f"{length:.3f}"] if length else [])
-    run([FFMPEG, "-v", "error", "-y", *window, "-i", src, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", dst])
+def audio_proxy(src: Path, dst: Path, *, info: dict | None = None) -> Path | None:
+    """Decode the first soundtrack once, with its original timing. No track is distinct from a quiet track."""
+    if not any(s["codec_type"] == "audio" for s in (info or probe(src))["streams"]):
+        dst.unlink(missing_ok=True)
+        return None
+    run([FFMPEG, "-v", "error", "-y", "-i", src, "-map", "0:a:0", "-ac", "1",
+         "-af", f"aresample={AUDIO_RATE}:first_pts=0", "-c:a", "pcm_s16le", dst])
     return dst
+
+
+def audio_slices(audio: Path, spans: list[tuple[Path, float, float]]) -> None:
+    """Slice a decoded WAV at exact timeline boundaries. Adjacent shots share no samples."""
+    with wave.open(str(audio), "rb") as source:
+        rate = source.getframerate()
+        for dst, start, end in spans:
+            a, b = round(start * rate), round(end * rate)
+            source.setpos(min(a, source.getnframes()))
+            with wave.open(str(dst), "wb") as out:
+                out.setparams(source.getparams())
+                out.writeframes(source.readframes(b - a))
+
+
+def _frames(src: Path, folder: Path, fps: float, width: int) -> list[Path]:
+    folder.mkdir(parents=True, exist_ok=True)
+    for old in folder.glob("f_*.jpg"):
+        old.unlink()
+    # Keep frame zero (the cover on a final cut), then the first frame at each labelled time.
+    run([FFMPEG, "-v", "error", "-y", "-i", src, "-map", "0:v:0", "-vf",
+         f"setpts=PTS-STARTPTS,select=gte(t+0.00001\\,selected_n/{fps}),scale={width}:-2",
+         "-fps_mode", "passthrough", "-q:v", "3", folder / "f_%04d.jpg"])
+    return sorted(folder.glob("f_*.jpg"))
+
+
+def frame_sheets(src: Path, folder: Path, prefix: Path, width: int = 480, shot_at=None) -> list[Path]:
+    """Six seconds per sheet. Absolute times are shared with the listening copy."""
+    frames = _frames(src, folder, 2, width)
+    for old in prefix.parent.glob(f"{prefix.name}_*.jpg"):
+        old.unlink()
+    sheets = []
+    for n in range(0, len(frames), 12):
+        batch = frames[n:n + 12]
+        times = [k / 2 for k in range(n, n + len(batch))]
+        labels = [f"{t:.1f}s" + (f" {shot_at(t)}" if shot_at else "") for t in times]
+        dst = prefix.with_name(f"{prefix.name}_{n // 12 + 1:02d}.jpg")
+        sheets.append(image_grid(batch, dst, width=width, labels=labels))
+    return sheets
 
 
 def sheet(src: Path, dst: Path, fps: float = 2, columns: int = 5, width: int = 400) -> Path:
-    """A contact sheet of a clip (frames every 1/fps seconds)."""
-    seconds = duration(src)
-    rows = max(1, math.ceil(seconds * fps / columns))
-    run([FFMPEG, "-v", "error", "-y", "-i", src, "-vf", f"fps={fps},scale={width}:-2,tile={columns}x{rows}",
-         "-frames:v", "1", "-q:v", "4", dst])
-    return dst
+    """One time-labelled sheet for a short source clip."""
+    with tempfile.TemporaryDirectory(dir=dst.parent) as folder:
+        frames = _frames(src, Path(folder), fps, width)
+        return image_grid(frames, dst, columns, width, [f"{i / fps:.1f}s" for i in range(len(frames))])
 
 
 def image_grid(images: list[Path], dst: Path, columns: int = 4, width: int = 480, labels: list[str] | None = None) -> Path:
     """Images side by side with labels, for reviewing keyframes at a glance."""
-    from PIL import Image, ImageDraw
+    from PIL import Image, ImageDraw, ImageFont
     thumbs = []
     for p in images:
         with Image.open(p) as im:
@@ -67,74 +109,40 @@ def image_grid(images: list[Path], dst: Path, columns: int = 4, width: int = 480
         raise ValueError("no images")
     cell_w = max(t.width for t in thumbs)
     cell_h = max(t.height for t in thumbs) + 28
+    columns = min(columns, len(thumbs))
     rows = math.ceil(len(thumbs) / columns)
     grid = Image.new("RGB", (cell_w * columns, cell_h * rows), "black")
     draw = ImageDraw.Draw(grid)
+    try:
+        font = ImageFont.truetype("arial.ttf", 20)
+    except OSError:
+        font = ImageFont.load_default()
     for i, t in enumerate(thumbs):
         x, y = (i % columns) * cell_w, (i // columns) * cell_h
         grid.paste(t, (x, y + 28))
         if labels:
-            draw.text((x + 6, y + 6), labels[i], fill="white")
+            draw.text((x + 6, y + 6), labels[i], fill="white", font=font)
     dst.parent.mkdir(parents=True, exist_ok=True)
     grid.save(dst, quality=88)
     return dst
 
 
 def energy(src: Path, frame: float = 0.02) -> list[float]:
-    """Per-frame RMS level (dBFS) of the audio, mono 16 kHz."""
-    out = subprocess.run([FFMPEG, "-v", "error", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
-                         capture_output=True)
-    if out.returncode:
-        raise RuntimeError(f"could not decode audio of {src}")
-    samples = struct.unpack(f"<{len(out.stdout) // 2}h", out.stdout[: len(out.stdout) // 2 * 2])
-    hop = int(16000 * frame)
-    levels = []
-    for i in range(0, len(samples) - hop + 1, hop):
-        chunk = samples[i:i + hop]
-        rms = math.sqrt(sum(s * s for s in chunk) / hop) / 32768
-        levels.append(20 * math.log10(max(rms, 1e-6)))
-    return levels
+    """RMS in dBFS per 20 ms. Reuse the clip's PCM listening copy when available."""
+    if src.suffix.lower() == ".wav":
+        with wave.open(str(src), "rb") as wav:
+            if wav.getsampwidth() == 2 and wav.getnchannels() == 1:
+                return _levels(wav.readframes(wav.getnframes()), int(wav.getframerate() * frame))
+    result = subprocess.run([FFMPEG, "-v", "error", "-i", str(src), "-map", "0:a:0", "-ac", "1",
+                             "-af", f"aresample={AUDIO_RATE}:first_pts=0", "-f", "s16le", "-"], capture_output=True)
+    if result.returncode:
+        raise RuntimeError(f"could not decode audio of {src}: {result.stderr.decode(errors='replace')}")
+    return _levels(result.stdout, int(AUDIO_RATE * frame))
 
 
-def snap_speech(levels: list[float], start: float, end: float, frame: float = 0.02, limit: float = 0.6,
-                lo_bound: float = 0.0, hi_bound: float = 1e9) -> tuple[float, float]:
-    """Fine-tune a rough speech span (e.g. from a transcript) to the loud run of audio around it.
-
-    Runs of frames above max(noise floor + 9 dB, local peak - 24 dB), with gaps up to 0.15 s bridged, that overlap the
-    rough span are taken as the speech. Each edge moves at most `limit` seconds and never past the neighbouring lines
-    (lo_bound / hi_bound); when the audio gives no clear answer the rough span is kept."""
-    if not levels or end <= start:
-        return start, end
-    lo, hi = max(0, int((start - limit) / frame)), min(len(levels), int((end + limit) / frame) + 1)
-    window = levels[lo:hi]
-    if not window:
-        return start, end
-    floor = sorted(levels)[len(levels) // 10]
-    threshold = max(floor + 9, max(window) - 24)
-    runs, current, gap = [], None, 0
-    for i, v in enumerate(window):
-        if v >= threshold:
-            current = [i, i] if current is None else [current[0], i]
-            gap = 0
-        elif current is not None:
-            gap += 1
-            if gap * frame > 0.15:
-                runs.append(current); current, gap = None, 0
-    if current is not None:
-        runs.append(current)
-    s0, e0 = (start / frame) - lo, (end / frame) - lo
-    overlap = lambda r: min(r[1] + 1, e0) - max(r[0], s0)
-    # a run that only grazes the span belongs to a neighbouring line
-    hit = [r for r in runs if overlap(r) * frame >= min(0.2, 0.5 * (r[1] + 1 - r[0]) * frame)]
-    if not hit:
-        return start, end
-    s = (lo + hit[0][0]) * frame
-    e = (lo + hit[-1][1] + 1) * frame
-    s = min(max(s, start - limit, lo_bound), start + limit)
-    e = max(min(e, end + limit, hi_bound), end - limit)
-    if e - s < 0.3:
-        return start, end
-    return round(s, 2), round(e, 2)
+def _levels(pcm: bytes, hop: int) -> list[float]:
+    frames = struct.iter_unpack(f"<{hop}h", pcm[:len(pcm) // (2 * hop) * (2 * hop)])
+    return [10 * math.log10(max(1e-12, sum(x * x for x in chunk) / (hop * 32768**2))) for chunk in frames]
 
 
 def speech_threshold(levels: list[float]) -> float:
@@ -147,11 +155,7 @@ def speech_threshold(levels: list[float]) -> float:
 
 def speech_bounds(levels: list[float], start: float, end: float, frame: float = 0.02,
                   gap: float = 0.35) -> tuple[float, float]:
-    """Where the voice really starts and stops around a transcribed span [start, end].
-
-    Gemini's timestamps often stop before the last syllable has died away (a held or shouted final word), so a cut made
-    at its `end` clips the word. From the span, walk outwards while loud frames keep coming with silences shorter than
-    `gap`; the result is never inside [start, end]."""
+    """Extend rough boundaries over nearby loud syllables, allowing short pauses inside a word."""
     if not levels:
         return start, end
     thr = speech_threshold(levels)
@@ -198,38 +202,52 @@ def find_pause(levels: list[float], start: float, end: float, expect: float, fra
         return expect
     n = max(1, int(width / frame))
     best, best_t = None, expect
-    i = int(lo / frame)
-    while i * frame <= hi and i + n <= len(levels):
+    i = max(0, math.ceil(lo / frame - n / 2))
+    while (i + n / 2) * frame <= hi and i + n <= len(levels):
+        centre = (i + n / 2) * frame
         level = sum(levels[i:i + n]) / n
-        if best is None or level < best - 0.5 or (abs(level - best) <= 0.5 and abs(i * frame - expect) < abs(best_t - expect)):
-            best, best_t = level, i * frame + width / 2
+        if best is None or level < best - 0.5 or (abs(level - best) <= 0.5 and abs(centre - expect) < abs(best_t - expect)):
+            best, best_t = level, centre
         i += 1
     return round(best_t, 2)
 
 
-def snap_lines(levels: list[float], lines: list[dict]) -> list[dict]:
-    """Snap every line's rough span (its "rough" field, else start/end) without crossing its neighbours."""
-    lines = sorted(lines, key=lambda l: float((l.get("rough") or [l.get("start", 0)])[0]))
-    rough = [tuple(float(x) for x in (l.get("rough") or [l["start"], l["end"]])) for l in lines]
-    out = []
-    for i, line in enumerate(lines):
-        lo = rough[i - 1][1] if i else 0.0
-        hi = rough[i + 1][0] if i + 1 < len(rough) else 1e9
-        start, end = snap_speech(levels, *rough[i], lo_bound=lo, hi_bound=hi)
-        out.append({**line, "rough": list(rough[i]), "start": start, "end": end})
-    for a, b in zip(out, out[1:]):              # never overlap: meet in the middle of any remaining overlap
-        if a["end"] > b["start"]:
-            mid = round((a["end"] + b["start"]) / 2, 2)
-            a["end"], b["start"] = mid, mid
-    return out
+def draft_spans(levels: list[float], weights: list[int], duration: float, frame: float = 0.02) -> list[tuple[float, float]]:
+    """Estimate line windows from activity and pauses. Sound alone cannot say which words were spoken."""
+    if not weights or not levels or max(levels) < -70:
+        return []
+    threshold = speech_threshold(levels)
+    active = [i for i, v in enumerate(levels) if v >= threshold]
+    # A constant sound bed can obscure the voice. In that case leave the whole range available to the editor.
+    if len(active) < 3:
+        active = list(range(len(levels)))
+    start, end = active[0] * frame, min(duration, (active[-1] + 1) * frame)
+    cuts, done = [start], 0
+    unit = (end - start) / sum(weights)
+    for i, weight in enumerate(weights[:-1]):
+        done += weight
+        expected = start + unit * done
+        pause = find_pause(levels, start, end, expected, frame, search=min(0.65, unit * min(weight, weights[i + 1]) / 2))
+        # Leave space for each neighbour even when several lines share one deep pause.
+        cuts.append(max(expected - unit * weight * 0.4, min(expected + unit * weights[i + 1] * 0.4, pause)))
+    cuts.append(end)
+    spans = []
+    for a, b in zip(cuts, cuts[1:]):
+        local = [i for i in active if a <= (i + 0.5) * frame < b]
+        if local:
+            a, b = max(a, local[0] * frame), min(b, (local[-1] + 1) * frame)
+        spans.append((round(a, 3), round(b, 3)))
+    return spans
 
 
 def motion(src: Path) -> list[float]:
     """Per-frame luma difference to the previous frame (YDIF, on a small proxy); index 0 is always 0."""
-    out = subprocess.run([FFMPEG, "-hide_banner", "-nostats", "-i", str(src), "-map", "0:v:0", "-vf",
+    result = subprocess.run([FFMPEG, "-hide_banner", "-nostats", "-i", str(src), "-map", "0:v:0", "-vf",
                           "scale=320:-2,signalstats,metadata=print:key=lavfi.signalstats.YDIF:file=-", "-an", "-f", "null", "-"],
-                         capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
-    return [float(v) for v in re.findall(r"YDIF=([0-9.]+)", out)]
+                         capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if result.returncode:
+        raise RuntimeError(f"could not measure motion of {src}: {result.stderr[-500:]}")
+    return [float(v) for v in re.findall(r"YDIF=([0-9.]+)", result.stdout)]
 
 
 def fps(src: Path) -> float:
@@ -239,31 +257,19 @@ def fps(src: Path) -> float:
     return num / den
 
 
-def repeated_frames(src: Path) -> float:
-    """Share of frames that repeat the one before (luma difference < 0.2). HappyWan's reference mode rendered a 21 s
-    group as 18 fps padded to 24 (every 4th frame a copy, ~23%), which judders; first-frame clips have none."""
+def motion_stats(src: Path) -> dict:
+    """One scan for motion bounds and the periodic repeats seen in reference-mode video."""
     diffs = motion(src)
-    return sum(1 for d in diffs[1:] if d < 0.2) / max(1, len(diffs) - 1)
-
-
-def moving_range(src: Path, fps: float | None = None) -> tuple[float, float]:
-    """(first, last) seconds of real motion: generators often open on a held keyframe and end on ~0.2 s of
-    near-still frames, which read as a stutter right before a cut."""
-    diffs = motion(src)
+    rate = fps(src)
     if len(diffs) < 4:
-        return 0.0, duration(src)
-    if fps is None:
-        fps = globals()["fps"](src)
+        return {"start": 0.0, "end": duration(src), "dedup": False, "fps": rate}
     body = sorted(diffs[1:])
     still = max(0.6, 0.15 * body[len(body) // 2])
-    moving = [i for i, d in enumerate(diffs) if i > 0 and d >= still]
-    if not moving:
-        return 0.0, len(diffs) / fps
-    first = max(0, moving[0] - 1) / fps          # the frame before the first change is where motion starts
-    last = (moving[-1] + 1) / fps                # include the last frame that still changed
-    return round(first, 3), round(last, 3)
-
-
-def _lighter(a, b):
-    from PIL import ImageChops
-    return ImageChops.lighter(a, b)
+    moving = [i for i, d in enumerate(diffs[1:], 1) if d >= still]
+    # Look for a repeated frame every fourth frame (18 fps padded to 24), not a stationary shot.
+    repeated = [i for i, d in enumerate(diffs[1:], 1) if d < 0.2]
+    periodic = sum(b - a == 4 for a, b in zip(repeated, repeated[1:]))
+    return {"start": round((moving[0] - 1) / rate, 3) if moving else 0.0,
+            "end": round(((moving[-1] + 1) if moving else len(diffs)) / rate, 3),
+            "dedup": len(repeated) > 0.1 * len(body) and periodic >= len(repeated) / 2,
+            "fps": rate}

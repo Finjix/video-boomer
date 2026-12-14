@@ -15,7 +15,6 @@ import re
 import shutil
 import subprocess
 import tempfile
-import time
 from pathlib import Path
 
 ASPECTS = ("16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3")
@@ -80,7 +79,7 @@ def fit_aspect(path: Path, aspect: str) -> None:
 
 
 def generate(prompt: str, dst: Path, refs: list[Path] | None = None, aspect: str = "16:9", timeout: float = 1200,
-             retries: int = 1, effort: str = "low", on_thread=None) -> Path:
+             effort: str = "low", on_thread=None) -> Path:
     """Generate one image to `dst` (PNG). `on_thread(thread_id)` gets each Codex thread id (for logging)."""
     if aspect not in ASPECTS:
         raise ValueError(f"aspect must be one of {ASPECTS}")
@@ -90,15 +89,10 @@ def generate(prompt: str, dst: Path, refs: list[Path] | None = None, aspect: str
             raise FileNotFoundError(r)
     dst = Path(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    last_error = None
-    for attempt in range(retries + 1):
-        try:
-            return _generate_once(prompt, dst, refs, aspect, timeout, effort, on_thread)
-        except (ImageFailed, subprocess.TimeoutExpired) as error:
-            last_error = error
-            if attempt < retries:
-                time.sleep(5)
-    raise ImageFailed(f"{dst.name}: {last_error}")
+    try:
+        return _generate_once(prompt, dst, refs, aspect, timeout, effort, on_thread)
+    except subprocess.TimeoutExpired as error:
+        raise ImageFailed(f"{dst.name}: timed out after {timeout:g}s") from error
 
 
 def _generate_once(prompt, dst: Path, refs: list[Path], aspect: str, timeout: float, effort: str, on_thread) -> Path:

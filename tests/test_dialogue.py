@@ -1,0 +1,165 @@
+import io
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from boomer.drama import dialogue, edit, media
+from boomer.drama.project import Project, write
+
+
+class TimingTest(unittest.TestCase):
+    def test_quiet_and_no_script_make_no_captions(self):
+        for levels, weights in [([], [4]), ([-120] * 20, [2]), ([-12] * 20, [])]:
+            self.assertEqual(media.draft_spans(levels, weights, 1), [])
+
+    def test_pause_separates_two_lines(self):
+        levels = [-70] * 10 + [-12] * 40 + [-65] * 20 + [-14] * 40 + [-65] * 5
+        self.assertEqual(media.draft_spans(levels, [4, 4], 2.3), [(0.2, 1.0), (1.4, 2.2)])
+
+    def test_continuous_bed_is_only_a_timing_guess(self):
+        spans = media.draft_spans([-20] * 100, [1, 3], 2)
+        self.assertAlmostEqual(spans[0][1], 0.5, delta=0.08)
+        self.assertEqual(spans[1][1], 2)
+        self.assertLessEqual(spans[0][1], spans[1][0])
+
+    def test_never_accelerate_a_pause_between_voices_as_if_it_were_speech(self):
+        lines = [{"text": "我知道了", "start": 0, "end": 0.7},
+                 {"text": "那就走吧", "start": 2, "end": 2.76}]
+        self.assertEqual(edit.speech_speed(lines), 1.0)
+        self.assertLessEqual(edit.speech_speed([dict(lines[0], end=5)]) * edit.FINAL_SPEED, edit.MAX_SPEED)
+
+    def test_short_subtitles_survive_and_never_overlap(self):
+        row = {"in": 0, "out": 1.5, "speed": 1.5, "subs": [
+            {"start": 0, "end": 0.18, "text": "哎"},
+            {"start": 0.16, "end": 0.7, "text": "快看"},
+            {"start": 1.22, "end": 1.5, "text": "停"}]}
+        events = edit.subtitle_events({"shots": [row, row]})
+        self.assertEqual([e[2] for e in events], ["哎", "快看", "停"] * 2)
+        for a, b, _ in events:
+            self.assertLess(a, b)
+        for left, right in zip(events, events[1:]):
+            self.assertLessEqual(left[1], right[0])
+
+    def test_dedup_only_for_periodic_repeats(self):
+        for diffs, expected in [([0.0] * 24, False), ([0.0, 3.0, 2.0, 5.0] * 6, True)]:
+            with patch.object(media, "motion", return_value=diffs), patch.object(media, "fps", return_value=24):
+                self.assertEqual(media.motion_stats(Path("clip.mp4"))["dedup"], expected)
+
+    def test_only_manual_lines_override_draft(self):
+        draft = [{"text": "抬手", "start": 0, "end": 1.1}]
+        self.assertEqual(dialogue.lines({"draft_lines": draft}), draft)
+        self.assertEqual(dialogue.lines({"draft_lines": draft, "lines": []}), [])
+        self.assertEqual(dialogue.lines({"draft_lines": draft, "lines": [{"text": "停手"}]}), [{"text": "停手"}])
+
+
+class LocalReviewTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.p = Project(Path(folder.name))
+        self.shot = {"id": "S01", "seconds": 2, "dialogue": [{"who": "extra", "line": "无尽冬日"}], "music": "silence"}
+        self.clip = self.p.path("clips", "S01.mp4")
+        self.clip.parent.mkdir()
+        self.clip.write_bytes(b"first")
+        self.qa = self.clip.with_suffix(".qa.json")
+        write(self.p.path("script.json"), {"shots": [self.shot]})
+        write(self.p.path("brief.json"), {"aspect": "16:9", "max_seconds": 60})
+        self.mock_media("probe", return_value={"format": {"duration": "3"}})
+        self.sheet = self.mock_media("sheet", side_effect=lambda src, dst, **kw: dst.touch())
+        self.audio = self.mock_media("audio_proxy", side_effect=lambda src, dst, **kw: dst.touch() or dst)
+        self.levels = self.mock_media("energy", return_value=[-90] * 4 + [-14] * 70 + [-90] * 76)
+        self.mock_media("motion_stats", return_value={"start": 0.4, "end": 2.8, "dedup": False, "fps": 24})
+
+    def mock_media(self, name, **kw):
+        mock = patch.object(media, name, **kw)
+        self.addCleanup(mock.stop)
+        return mock.start()
+
+    def test_prepare_is_local_and_reruns_are_cheap(self):
+        qa = dialogue.prepare(self.p, self.shot)
+        self.assertNotIn("lines", qa)
+        self.assertIsNone(qa["matches_script"])
+        self.assertEqual(dialogue.status(qa), "待听")
+        self.assertEqual(qa["draft_lines"][0]["start"], 0.08)
+        self.assertEqual(dialogue.prepare(self.p, self.shot), qa)
+        self.sheet.assert_called_once()
+        self.audio.assert_called_once()
+
+    def test_silent_video_and_silent_audio_are_distinct(self):
+        self.levels.return_value = [-120] * 150
+        quiet = dialogue.prepare(self.p, self.shot)
+        self.assertEqual(dialogue.status(quiet), "近静音")
+        self.assertFalse(dialogue.lines(quiet))
+        self.audio.side_effect = None
+        self.audio.return_value = None
+        missing = dialogue.prepare(self.p, self.shot, force=True)
+        self.assertEqual(dialogue.status(missing), "无音轨")
+        self.assertFalse(dialogue.lines(missing))
+        self.assertIsNone(missing["matches_script"])
+
+    def test_no_scripted_lines_still_get_listening_material(self):
+        qa = dialogue.prepare(self.p, dict(self.shot, dialogue=[]))
+        self.assertTrue(self.p.path(qa["audio"]).exists())
+        self.assertEqual(qa["draft_lines"], [])
+        self.assertEqual(dialogue.status(qa), "待听")
+
+    def test_reviewed_text_survives_refresh_but_not_a_new_take(self):
+        qa = dialogue.prepare(self.p, self.shot)
+        actual = [{"text": "快过来", "start": 0.2, "end": 1.32}]
+        write(self.qa, dict(qa, lines=actual, matches_script=False, audio_issues=["改词"]))
+        refreshed = dialogue.prepare(self.p, self.shot, force=True)
+        self.assertEqual(refreshed["lines"], actual)
+        self.assertEqual(dialogue.status(refreshed), "有差异")
+        self.clip.write_bytes(b"replacement")
+        updated = dialogue.prepare(self.p, self.shot)
+        self.assertNotIn("lines", updated)
+        self.assertEqual(dialogue.status(updated), "待听")
+
+    def test_script_changes_refresh_the_draft_not_the_media(self):
+        qa = dialogue.prepare(self.p, self.shot)
+        write(self.qa, dict(qa, matches_script=True))
+        self.shot["dialogue"][0]["line"] = "改了台词"
+        refreshed = dialogue.prepare(self.p, self.shot)
+        self.assertEqual(refreshed["draft_lines"][0]["text"], "改了台词")
+        self.assertIsNone(refreshed["matches_script"])
+        self.audio.assert_called_once()
+
+    def test_edl_keeps_early_voice_even_on_a_held_frame(self):
+        edl = edit.build_edl(self.p)
+        row = edl["shots"][0]
+        self.assertLess(row["in"], 0.08)
+        self.assertGreater(row["out"], 1.48)
+        self.assertEqual(row["qa"]["status"], "待听")
+        self.assertIn("无尽冬日", row["subs"][0]["text"])
+
+    def test_existing_hand_edited_times_are_not_realigned(self):
+        actual = [{"text": "机位二", "start": 0.8, "end": 1.4}]
+        write(self.qa, {"lines": actual, "best_in": 0.3})
+        with redirect_stdout(io.StringIO()):
+            row = edit.build_edl(self.p)["shots"][0]
+        self.assertEqual(row["voice"], [0.8, 1.4])
+        self.assertEqual(row["subs"][0]["text"], "机位二")
+
+    def test_rejected_text_keeps_speech_until_corrected(self):
+        qa = dialogue.prepare(self.p, self.shot)
+        write(self.qa, dict(qa, matches_script=False))
+        with redirect_stdout(io.StringIO()):
+            row = edit.build_edl(self.p)["shots"][0]
+        self.assertTrue(edit.has_speech(row))
+        self.assertLess(row["in"], 0.08)
+        self.assertGreater(row["out"], 1.48)
+        self.assertEqual(row["subs"], [])
+        self.assertIn("lines", row["qa"]["audio_issues"][0])
+        actual = [{"text": "听见了吗", "start": 0.25, "end": 1.25}]
+        write(self.qa, dict(qa, matches_script=False, lines=actual))
+        with redirect_stdout(io.StringIO()):
+            row = edit.build_edl(self.p)["shots"][0]
+        self.assertEqual(row["subs"][0]["text"], "听见了吗")
+        self.assertEqual(row["qa"]["audio_issues"], [])
+
+    def test_keep_and_speed_override_survive_rebuild(self):
+        write(self.p.path("review", "edl_overrides.json"), {"S01": {"keep": [0, 2.75], "speed": 1.05}})
+        row = edit.build_edl(self.p)["shots"][0]
+        self.assertEqual((row["in"], row["out"], row["speed"]), (0, 2.75, 1.26))

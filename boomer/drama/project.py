@@ -3,22 +3,16 @@ r"""A drama-ad project folder: the brief, the creative files, generated media an
 <work folder>/<name>/   (the work folder is named for each job: --data DIR / VIDEO_BOOMER_DATA, or a project
                          given as a full path; see boomer.common.data_dir)
   brief.json                 inputs: direction text, aspect, length limit, sample video/script, asset images
-  analysis/sample_sheets/    the sample video at 2 fps on labelled sheets, sample_transcript.json its dialogue (Gemini ASR)
-  analysis/sample.json       the main agent's breakdown of the sample video (reference only, never copied)
-  analysis/assets.json       the main agent's description of every asset image (who/what it is, how it can be used)
-  concepts.md                divergent concepts (the main agent)
-  review/*.md                the main agent's review notes; review/viewer.md (written by check) is the script as a
-                             first-time viewer gets it, for a blind read by a fresh subagent, recorded in
-                             review/blind_script.md (images runs only once the current version passed);
-                             review/viewer_final.md (written by review) the same for the cut, recorded in
-                             review/blind_final.md
+  analysis/                   sample_sheets/, sample_audio.wav and any reference notes
+  script.md                   readable shot list from check
+  review/                     review sheets, final_audio/, final_review.md and optional edl_overrides.json
   script.json                current shot script, written by the main agent (docs/drama-script-spec.md); every
                              checked version is kept as script.v<N>.json
   plates/<location>.png      location plates (Codex image_gen), reused as references for keyframes
   masters/<location>.png     staging masters: the location's people in its blocking, wide (character sheets + plate
                              as references); a reference for every keyframe there with people in it
   keyframes/<shot>.png       first frames (Codex image_gen, character sheets + plate + master as references)
-  clips/<shot>.mp4           HappyWan clips (+ <shot>.qa.json speech timing and checks, <shot>.src.json when cut out
+  clips/<shot>.mp4           HappyWan clips (+ <shot>.audio.wav, <shot>.qa.json and <shot>.src.json when cut out
                              of a clip group, <shot>.first.png when a solo re-shoot starts from the old clip's opening)
   clips/groups/              clip-group generations, their prompts and cut reports
   cover.png                  cover (Codex image_gen)
@@ -84,7 +78,7 @@ def file_lock(path: Path, timeout: float = 120):
 def read(path: Path, default=None):
     for attempt in range(20):       # Windows briefly refuses the open while another process replaces the file
         try:
-            return json.loads(Path(path).read_text(encoding="utf-8"))
+            return json.loads(Path(path).read_text(encoding="utf-8-sig"))
         except FileNotFoundError:
             if default is not None:
                 return default
@@ -115,7 +109,8 @@ def write(path: Path, value) -> Path:
 class Project:
     def __init__(self, name_or_path: str | Path):
         path = Path(name_or_path)
-        self.dir = path.resolve() if path.is_absolute() or path.exists() else data_dir() / str(name_or_path)
+        explicit = path.is_absolute() or any(c in str(name_or_path) for c in "/\\")
+        self.dir = path.resolve() if explicit else data_dir() / path
         self.name = self.dir.name
 
     def path(self, *parts) -> Path:

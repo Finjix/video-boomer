@@ -1,47 +1,32 @@
-"""Drama-ad workflow stages (see .claude/skills/drama-ad/SKILL.md for the full procedure).
+"""Drama-ad workflow. Give projects as paths, or use --data DIR / VIDEO_BOOMER_DATA.
 
-The main agent writes every creative file itself (analysis/*.json, concepts.md, script.json; see
-docs/drama-script-spec.md) and judges every picture; Gemini only transcribes audio (sample, clips, final cut).
+  new NAME --direction TEXT_OR_FILE [--assets DIR ...] [--sample-video MP4] [--aspect 16:9|9:16]
+  analyze NAME              sample sheets, audio for direct listening and asset paths
+  check NAME...             check inputs and write script.md, keeping changed script versions
+  variant SRC NAME --aspect 9:16    copy the story and music for reframing
+  groups NAME               show generation lengths and shot timing
+  images NAME...            draw missing plates, masters, first frames and covers
+  plates|masters|keyframes NAME... [--shots ID ...] [--force]
+  sheet|cover NAME...       make a contact sheet or generate a cover
+  clips NAME... [--shots ID ...] [--force] [--solo] [--no-qa]
+                            shoot by group, split and prepare each shot for review
+  qa NAME... [--shots ID ...] [--force]    local audio, sheets and subtitle timing drafts
+  edl NAME...               edit from dialogue timings and review/edl_overrides.json
+  final NAME... [--rebuild] [--no-review]  render, then export review material
+  review NAME...            sheets, pacing, cut checks and audio from the final MP4
 
-  python -m boomer.drama new NAME --direction D:/方向.txt [--sample-video v.mp4] [--sample-script s.txt]
-                                  --assets D:/角色 [more dirs/files] --aspect 16:9 [--max-seconds 60] [--notes "..."]
-  python -m boomer.drama variant SRC NAME --aspect 9:16   the same film in the other aspect: copies brief, analysis,
-                                 script and bgm/ from SRC (and the script as source_script.json); the main agent then
-                                 re-frames the framing fields by hand, and check keeps the story as it was
-  python -m boomer.drama analyze NAME            the sample video as 2 fps frame sheets + its dialogue (Gemini ASR),
-                                 and the asset list, for the main agent to write analysis/sample.json and assets.json
-  python -m boomer.drama check NAME...           mechanical checks + script.md table for review (keeps script.v<N>.json)
-                                 + review/viewer.md, the film as a first-time viewer gets it, for a blind read
-  python -m boomer.drama images NAME...          every missing plate, staging master, keyframe and the cover, then
-                                 review/keyframes.jpg
-  python -m boomer.drama plates|masters|keyframes|clips|qa NAME... [--shots S01 S02] [--force] [--workers 8]
-                                 masters: one wide frame per location with its people in the blocking, a reference for
-                                 every keyframe there (plates/masters take location ids in --shots);
-                                 clips: consecutive shots of a location are generated together (clip groups, <=30 s, any number of shots);
-                                 --shots regenerates the groups holding them, --solo those shots alone; QA runs as each
-                                 group lands (--no-qa to skip): contact sheet + Gemini transcript of the audio
-  python -m boomer.drama groups NAME             list the clip groups and their timing
-  python -m boomer.drama cover NAME... [--force]
-  python -m boomer.drama sheet NAME...           plates + masters + keyframes + cover on one sheet (review/keyframes.jpg)
-  python -m boomer.drama edl NAME...             edit decision list from script + QA (+ review/edl_overrides.json)
-  python -m boomer.drama final NAME...           render final/<name>_16x9.mp4, then the review below
-  python -m boomer.drama review NAME... [--no-listen]  2 fps frame sheets + pacing metrics + per-shot listening (Gemini ASR)
-
-Every command takes --data DIR, this job's work folder (projects are DIR/NAME). There is no fixed default: name
-it each time, or give the projects as full paths (D:/folder/NAME), whose folder is then used.
-
-NAME... takes several projects (e.g. a film and its other-aspect variant, or a batch): they run side by side, and the
-generation commands share one --workers budget between them.
+Generation commands share --workers across the named projects.
 """
 from __future__ import annotations
 
 import argparse
 import concurrent.futures as cf
 import json
-import math
 import os
 import shutil
+import subprocess
 import sys
+import threading
 import traceback
 from pathlib import Path
 
@@ -71,23 +56,29 @@ def _text(path_or_text: str | None) -> str:
     if not path_or_text:
         return ""
     p = Path(path_or_text)
-    return p.read_text(encoding="utf-8") if p.exists() else path_or_text
+    return p.read_text(encoding="utf-8-sig") if p.is_file() else path_or_text
 
 
-def _print_check(p: Project) -> None:
+def _print_check(p: Project) -> bool:
+    problems = creative.check(p)
+    if problems:
+        print("CHECK:\n  " + "\n  ".join(problems))
+        return False
     p.snapshot_script()
     write(p.path("script.md"), creative.script_markdown(p.script()))
-    write(p.path("review", "viewer.md"), creative.viewer_markdown(p, p.script()))
-    problems = creative.check(p)
-    print("CHECK:", "ok" if not problems else "\n  " + "\n  ".join(problems))
+    print(f"CHECK: ok  {p.path('script.md')}")
+    for note in creative.notes(p):
+        print("note:", note)
+    return True
 
 
 def _generate(a, p: Project, workers: int) -> bool:
-    """plates/masters/keyframes/clips/qa/images/cover for one project; prints its results; True when all succeeded."""
-    if a.cmd in ("images", "plates", "masters", "keyframes", "clips", "cover"):
-        problem = creative.blind_problem(p, strict=a.cmd == "images")
-        if problem:
-            print("refused:", problem)
+    """Run the requested stage directly. Only explicit stage inputs are needed."""
+    if getattr(a, "shots", None):
+        key = "locations" if a.cmd in ("plates", "masters") else "shots"
+        unknown = set(a.shots) - {x["id"] for x in p.script().get(key, [])}
+        if unknown:
+            print(f"unknown {key}: {', '.join(sorted(unknown))}")
             return False
     if a.cmd == "cover":
         print(render.cover(p, force=a.force))
@@ -100,37 +91,29 @@ def _generate(a, p: Project, workers: int) -> bool:
     failed = {k: str(v) for k, v in results.items() if isinstance(v, Exception)}
     print(json.dumps({"done": sorted(k for k in results if k not in failed), "failed": failed}, ensure_ascii=False,
                      indent=1, default=str))
-    if a.cmd in ("qa", "clips"):
-        for f in sorted(p.path("clips").glob("*.qa.json")):
-            q = json.loads(f.read_text(encoding="utf-8"))
-            print(f.stem.split(".")[0], "matches" if q.get("matches_script") else "DIFFERS",
-                  [l.get("text") for l in q.get("lines", [])], q.get("audio_issues") or "")
     if a.cmd == "images" and "sheet" in results and not isinstance(results["sheet"], Exception):
         print("sheet:", results["sheet"])
     return not failed
 
 
 def _final(a, p: Project) -> bool:
+    if a.rebuild or not p.path("edl.json").exists():
+        edit.build_edl(p)
     out = edit.render(p)
     info = media.probe(out)
     v = next(s for s in info["streams"] if s["codec_type"] == "video")
     print(f"{out}  {v['width']}x{v['height']} {v['r_frame_rate']} {float(info['format']['duration']):.2f}s "
           f"{int(info['format']['size']) / 1e6:.1f} MB")
-    if a.no_review:
-        cuts, speech = edit.check_cuts(p, out), edit.check_speech_cuts(p)
-    else:
-        r = review.run(p, out)
-        cuts, speech = r["cuts"], r["speech_cuts"]
+    if not a.no_review:
+        review.run(p, out)
         print(p.path("review", "final_review.md").read_text(encoding="utf-8"))
-    print("cuts: clean" if not cuts else "cuts:\n  " + "\n  ".join(cuts))
-    print("speech at cuts: clean" if not speech else "speech at cuts:\n  " + "\n  ".join(speech))
     return True
 
 
 def _one(a, p: Project, workers: int) -> bool:
     """One project's run of a MULTI command."""
     if a.cmd == "check":
-        _print_check(p)
+        return _print_check(p)
     elif a.cmd in ("plates", "masters", "keyframes", "clips", "qa", "images", "cover"):
         return _generate(a, p, workers)
     elif a.cmd == "sheet":
@@ -140,14 +123,14 @@ def _one(a, p: Project, workers: int) -> bool:
         for problem in edit.check_speech_cuts(p, e):
             print("warning:", problem)
         for r in e["shots"]:
-            print(f"{r['id']} {r['in']:.2f}-{r['out']:.2f} x{r.get('speed', 1.0):.2f} = {edit.span(r):.2f}s {r['music']:9} "
+            print(f"{r['id']} {r['in']:.2f}-{r['out']:.2f} x{r.get('speed', 1.0):.2f} = {edit.span(r):.2f}s {r['music']:9} {r['qa']['status']} "
                   + " | ".join(x["text"] for x in r["subs"]))
         print(f"total {edit.total_seconds(e):.2f}s; bgm: " + ", ".join(
             f"{b['mood']}:{b.get('track')}@{b['start']:.1f}-{b['end']:.1f}" for b in e["bgm"]))
     elif a.cmd == "final":
         return _final(a, p)
     elif a.cmd == "review":
-        review.run(p, listen=not a.no_listen)
+        review.run(p)
         print(p.path("review", "final_review.md").read_text(encoding="utf-8"))
     return True
 
@@ -157,7 +140,7 @@ def _options(a, workers: int) -> list[str]:
     out = []
     if getattr(a, "shots", None):
         out += ["--shots", *a.shots]
-    for flag in ("force", "solo", "no_qa", "no_review", "no_listen"):
+    for flag in ("force", "solo", "no_qa", "no_review", "rebuild"):
         if getattr(a, flag, False):
             out.append("--" + flag.replace("_", "-"))
     if hasattr(a, "workers"):
@@ -166,43 +149,45 @@ def _options(a, workers: int) -> list[str]:
 
 
 def _many(a) -> None:
-    """A MULTI command over one or more projects. Quick commands (check, sheet, edl) run one after another; the others
-    run side by side, one child process per project with its output lines prefixed [NAME], and the generation
-    commands split --workers between them."""
-    workers = max(1, math.ceil(getattr(a, "workers", 8) / len(a.names)))
-    if len(a.names) == 1:
-        ok = _one(a, Project(a.names[0]), workers)
-    elif a.cmd in ("check", "sheet", "edl"):
+    """Bound total workers even for uneven batches. Child processes keep each project's output identifiable."""
+    projects = list(dict.fromkeys(Project(name).dir for name in a.names))
+    budget = max(1, getattr(a, "workers", 2))
+    if len(projects) == 1:
+        if not _one(a, Project(projects[0]), budget):
+            raise SystemExit(3)
+        return
+    if a.cmd in ("check", "sheet"):
         ok = True
-        for name in a.names:
-            print(f"\n======== {name} ========", flush=True)
+        for folder in projects:
+            print(f"\n======== {folder.name} ========", flush=True)
             try:
-                ok = _one(a, Project(name), workers) and ok
+                ok = _one(a, Project(folder), 1) and ok
             except Exception:
                 traceback.print_exc()
                 ok = False
-    else:
-        import subprocess
-        import threading
-        lock = threading.Lock()
-        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
-        procs = {name: subprocess.Popen([sys.executable, "-m", "boomer.drama", a.cmd, str(Project(name).dir),
-                                         *_options(a, workers)],
-                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, encoding="utf-8",
-                                        errors="replace", cwd=Path(__file__).resolve().parents[2])
-                 for name in a.names}
+        if not ok:
+            raise SystemExit(3)
+        return
 
-        def relay(name: str, proc) -> int:
+    lock = threading.Lock()
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+    share, extra = divmod(budget, len(projects))
+
+    def relay(job: tuple[int, Path]) -> int:
+        index, folder = job
+        workers = max(1, share + (index < extra))
+        cmd = [sys.executable, "-m", "boomer.drama", a.cmd, str(folder), *_options(a, workers)]
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env, encoding="utf-8",
+                              errors="replace", cwd=Path(__file__).resolve().parents[2]) as proc:
             for line in proc.stdout:
                 with lock:
-                    print(f"[{name}] {line}", end="", flush=True)
+                    print(f"[{folder.name}] {line}", end="", flush=True)
             return proc.wait()
-        with cf.ThreadPoolExecutor(max_workers=len(procs)) as pool:
-            codes = dict(zip(procs, pool.map(relay, procs, procs.values())))
-        failed = [n for n, c in codes.items() if c]
-        print("all done" if not failed else f"failed: {', '.join(failed)}", flush=True)
-        ok = not failed
-    if not ok:
+
+    with cf.ThreadPoolExecutor(max_workers=min(budget, len(projects))) as pool:
+        failed = [p.name for p, code in zip(projects, pool.map(relay, enumerate(projects))) if code]
+    if failed:
+        print(f"failed: {', '.join(failed)}")
         raise SystemExit(3)
 
 
@@ -228,11 +213,13 @@ def main() -> None:
         add(name).add_argument("name")
     for name in ("check", "sheet", "edl"):
         add(name).add_argument("names", nargs="+")
-    fi = add("final"); fi.add_argument("names", nargs="+"); fi.add_argument("--no-review", action="store_true")
-    rw = add("review"); rw.add_argument("names", nargs="+")
-    rw.add_argument("--no-listen", action="store_true", help="skip the per-shot Gemini transcription")
+    fi = add("final")
+    fi.add_argument("names", nargs="+")
+    fi.add_argument("--no-review", action="store_true", help="skip local review material")
+    fi.add_argument("--rebuild", action="store_true", help="rebuild an existing edl.json from current clips and timings")
+    add("review").add_argument("names", nargs="+")
     for name in ("plates", "masters", "keyframes", "clips", "qa"):
-        g = add(name); g.add_argument("names", nargs="+"); g.add_argument("--shots", nargs="*")
+        g = add(name); g.add_argument("names", nargs="+"); g.add_argument("--shots", nargs="+")
         g.add_argument("--force", action="store_true")
         g.add_argument("--workers", type=int, default=8, help="parallel jobs, shared by all the named projects")
         if name == "clips":
@@ -275,8 +262,7 @@ def main() -> None:
               "横竖版), then check and images")
     elif a.cmd == "analyze":
         print(json.dumps(creative.prepare_analysis(p), ensure_ascii=False, indent=1))
-        print("now look at the sheets and asset images and write analysis/sample.json and analysis/assets.json "
-              "(docs/drama-script-spec.md)")
+
     elif a.cmd == "groups":
         for g in render.clip_groups(p.script()):
             total, spans = render.group_timing(g["shots"])
