@@ -103,6 +103,17 @@ class WorkflowTest(unittest.TestCase):
             render.cover(self.p)
             self.assertIn(render.SCALE, draw.call_args.args[2])
 
+    def test_empty_shot_is_flagged_as_a_note_only(self):
+        write(self.p.path("assets", "a.png"), "x")
+        write(self.p.path("brief.json"), {"max_seconds": 60, "aspect": "16:9",
+                                          "assets": [{"id": "a", "path": str(self.p.path("assets", "a.png"))}]})
+        write(self.script, {"cast": [{"id": "a", "asset": "a"}], "locations": [{"id": "L"}],
+                            "shots": [shot("A", "无尽冬日", location="L", cast=["a"]), shot("B", location="L")]})
+        notes = creative.notes(self.p)
+        self.assertTrue(any(n.startswith("B: no cast in frame") for n in notes))
+        self.assertFalse(any(n.startswith("A: no cast") for n in notes))
+        self.assertEqual(creative.check(self.p), [])
+
     def test_references_stay_within_image_gen_limit(self):
         names = [f"p{i}" for i in range(6)]
         for name in names:

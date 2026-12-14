@@ -121,6 +121,8 @@ def notes(p: Project) -> list[str]:
         if seconds > render.GROUP_MAX_SECONDS:
             out.append(f"{group['id']}: {seconds}s take, past generations over {render.GROUP_MAX_SECONDS}s have timed out")
     for x in shots:
+        if not x.get("cast"):
+            out.append(f"{x['id']}: no cast in frame -- keep an empty shot only if a shot with people can't show this")
         lines = [spoken(d["line"]) for d in x.get("dialogue", [])]
         if x.get("window") and sum(map(len, lines)) / 4 > x["window"]:
             out.append(f"{x['id']}: the dialogue may run past the {x['window']}s window")
