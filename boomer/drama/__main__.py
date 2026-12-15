@@ -20,7 +20,8 @@
   final NAME... [--rebuild] [--no-review]  render, then export review material
   review NAME...            sheets, pacing, cut checks and audio from the final MP4
 
-Generation commands share --workers across the named projects.
+Generation commands share --workers across the named projects. `clips` runs every named project's groups from one
+queue in this process, all at once unless --workers caps it.
 """
 from __future__ import annotations
 
@@ -39,7 +40,7 @@ from boomer.common import DATA_ENV, data_dir, use_data_dir
 from boomer.drama import creative, edit, listen, media, render, review
 from boomer.drama.project import Project, collect_assets, write
 
-MULTI = ("check", "images", "plates", "masters", "keyframes", "clips", "qa", "cover", "sheet", "edl", "final", "review")
+MULTI = ("check", "images", "plates", "masters", "keyframes", "qa", "cover", "sheet", "edl", "final", "review")
 
 
 def _work_folder(a) -> None:
@@ -91,8 +92,7 @@ def _generate(a, p: Project, workers: int) -> bool:
     if a.cmd == "images":
         results = render.images(p, workers=workers)
     else:
-        extra = {"solo": a.solo, "check": not a.no_qa} if a.cmd == "clips" else {}
-        results = getattr(render, a.cmd)(p, only=a.shots, force=a.force, workers=workers, **extra)
+        results = getattr(render, a.cmd)(p, only=a.shots, force=a.force, workers=workers)
     failed = {k: str(v) for k, v in results.items() if isinstance(v, Exception)}
     print(json.dumps({"done": sorted(k for k in results if k not in failed), "failed": failed}, ensure_ascii=False,
                      indent=1, default=str))
@@ -119,7 +119,7 @@ def _one(a, p: Project, workers: int) -> bool:
     """One project's run of a MULTI command."""
     if a.cmd == "check":
         return _print_check(p)
-    elif a.cmd in ("plates", "masters", "keyframes", "clips", "qa", "images", "cover"):
+    elif a.cmd in ("plates", "masters", "keyframes", "qa", "images", "cover"):
         return _generate(a, p, workers)
     elif a.cmd == "sheet":
         print(render.contact_sheet(p))
@@ -145,12 +145,34 @@ def _options(a, workers: int) -> list[str]:
     out = []
     if getattr(a, "shots", None):
         out += ["--shots", *a.shots]
-    for flag in ("force", "solo", "no_qa", "no_review", "rebuild"):
+    for flag in ("force", "no_review", "rebuild"):
         if getattr(a, flag, False):
             out.append("--" + flag.replace("_", "-"))
     if hasattr(a, "workers"):
         out += ["--workers", str(workers)]
     return out
+
+
+def _clips(a) -> None:
+    """Every named project's groups from one shared queue (render.clips_many), reported per project."""
+    projects = [Project(d) for d in dict.fromkeys(Project(name).dir for name in a.names)]
+    for p in projects:
+        unknown = set(a.shots or []) - {x["id"] for x in p.script().get("shots", [])}
+        if unknown:
+            raise SystemExit(f"{p.name}: unknown shots: {', '.join(sorted(unknown))}")
+    results = render.clips_many(projects, only=a.shots, force=a.force, workers=a.workers, solo=a.solo,
+                                check=not a.no_qa)
+    ok = True
+    for p in projects:
+        r = results[p.dir]
+        failed = {k: str(v) for k, v in r.items() if isinstance(v, Exception)}
+        ok = ok and not failed
+        if len(projects) > 1:
+            print(f"\n======== {p.name} ========")
+        print(json.dumps({"done": sorted(k for k in r if k not in failed), "failed": failed}, ensure_ascii=False,
+                         indent=1, default=str), flush=True)
+    if not ok:
+        raise SystemExit(3)
 
 
 def _listen(a) -> None:
@@ -245,7 +267,11 @@ def main() -> None:
     for name in ("plates", "masters", "keyframes", "clips", "qa"):
         g = add(name); g.add_argument("names", nargs="+"); g.add_argument("--shots", nargs="+")
         g.add_argument("--force", action="store_true")
-        g.add_argument("--workers", type=int, default=8, help="parallel jobs, shared by all the named projects")
+        if name == "clips":
+            g.add_argument("--workers", type=int, default=0,
+                           help="generations at once across all the named projects (default 0: every group at once)")
+        else:
+            g.add_argument("--workers", type=int, default=8, help="parallel jobs, shared by all the named projects")
         if name == "clips":
             g.add_argument("--solo", action="store_true", help="generate the --shots one by one, not with their clip group")
             g.add_argument("--no-qa", action="store_true", help="do not run QA on the new clips")
@@ -269,6 +295,8 @@ def main() -> None:
         return _many(a)
     if a.cmd == "listen":
         return _listen(a)
+    if a.cmd == "clips":
+        return _clips(a)
     p = Project(a.name)
 
     if a.cmd == "new":

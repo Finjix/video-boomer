@@ -118,10 +118,6 @@ def notes(p: Project) -> list[str]:
     limit = p.brief["max_seconds"]
     if total > limit:
         out.append(f"planned {total:g}s, target {limit:g}s before checking the actual cut")
-    for group in render.clip_groups(s):
-        seconds, _ = render.group_timing(group["shots"])
-        if seconds > render.GROUP_MAX_SECONDS:
-            out.append(f"{group['id']}: {seconds}s take, past generations over {render.GROUP_MAX_SECONDS}s have timed out")
     for x in shots:
         if not x.get("cast"):
             out.append(f"{x['id']}: no cast in frame -- keep an empty shot only if a shot with people can't show this")

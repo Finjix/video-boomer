@@ -246,6 +246,32 @@ class WorkflowTest(unittest.TestCase):
             render.clips(self.p, only=["B"], force=True, solo=True, check=False)
         self.assertEqual(shoot.call_args.args[2]["mode"], "frames")
 
+    def test_projects_share_one_queue_with_no_cap_by_default(self):
+        import threading, time
+        other = Project(self.p.dir.parent / "第二条")
+        write(other.path("brief.json"), self.p.brief)
+        write(self.script, {"shots": [shot("A", location="L1"), shot("B", location="L2"), shot("C", location="L3")]})
+        write(other.path("script.json"), {"shots": [shot("A")]})
+        running, peak, lock = [0], [0], threading.Lock()
+
+        def take(p, s, g, force):
+            with lock:
+                running[0] += 1
+                peak[0] = max(peak[0], running[0])
+            time.sleep(0.2)
+            with lock:
+                running[0] -= 1
+            return f"{p.name}:{g['id']}"
+
+        with patch.object(render, "_shoot", side_effect=take), redirect_stdout(io.StringIO()):
+            results = render.clips_many([self.p, other], check=False)
+            self.assertEqual(peak[0], 4)                    # every group of both projects at once
+            self.assertEqual(results[self.p.dir], {k: f"测试:{k}" for k in "ABC"})
+            self.assertEqual(results[other.dir], {"A": "第二条:A"})
+            peak[0] = 0
+            render.clips_many([self.p, other], check=False, workers=2)
+            self.assertEqual(peak[0], 2)
+
     def test_paid_reshoots_need_named_shots(self):
         for flags in (["--force"], ["--solo"], ["--solo", "--force"]):
             with self.subTest(flags=flags):
@@ -260,19 +286,19 @@ class WorkflowTest(unittest.TestCase):
             with self.subTest(plan=plan):
                 self.assertTrue(render.group_problems(dict(s, clip_groups=plan)))
 
-    def test_long_manual_take_warns_only_until_service_limit(self):
-        s = {"shots": [shot("A", window=25), shot("B", window=20)]}
-        self.assertEqual(len(render.clip_groups(s)), 2)
+    def test_every_take_stops_at_30_seconds(self):
+        s = {"shots": [shot("A", window=15), shot("B", window=15)]}
         s["clip_groups"] = [["A", "B"]]
         write(self.script, s)
         self.assertEqual(creative.check(self.p), [])
-        self.assertTrue(any("45s" in warning for warning in creative.notes(self.p)))
-        s["shots"][1]["window"] = 21
+        s["shots"][1]["window"] = 16
         write(self.script, s)
-        self.assertIn("46s", " ".join(creative.check(self.p)))
-        self.assertEqual(render.gen_seconds({"seconds": 45}), 45)
-        write(self.script, {"shots": [shot("A", gen_seconds=41)]})
+        self.assertIn("31s exceeds the 30s", " ".join(creative.check(self.p)))
+        self.assertEqual(render.gen_seconds({"seconds": 30}), 30)
+        write(self.script, {"shots": [shot("A", gen_seconds=30)]})
         self.assertEqual(creative.check(self.p), [])
+        write(self.script, {"shots": [shot("A", gen_seconds=31)]})
+        self.assertIn("gen_seconds", " ".join(creative.check(self.p)))
 
     def test_project_name_does_not_shadow_work_folder(self):
         with patch.dict(os.environ, {DATA_ENV: str(self.p.dir)}):

@@ -57,7 +57,7 @@ def _wait_download(p: Project, key: str, submit, dst: Path, *, fingerprint: str,
     errors, last = [], None
     for attempt in range(LUMOS_RETRIES + 1):
         if attempt:
-            _log(f"{key}: retry {attempt}/{LUMOS_RETRIES} in {LUMOS_RETRY_DELAY // 60} min after: {errors[-1]}")
+            _log(f"{p.name} {key}: retry {attempt}/{LUMOS_RETRIES} in {LUMOS_RETRY_DELAY // 60} min after: {errors[-1]}")
             time.sleep(LUMOS_RETRY_DELAY)
         try:
             return _wait_download_once(p, key, submit, dst, fingerprint=fingerprint, reroll=reroll and not attempt)
@@ -82,9 +82,9 @@ def _wait_download_once(p: Project, key: str, submit, dst: Path, *, fingerprint:
             raise RuntimeError(f"{key}: submission returned no generation id")
         state = {"generation_id": gid, "fingerprint": fingerprint}
         p.remember(key, state)
-        _log(f"{key}: submitted {gid}")
+        _log(f"{p.name} {key}: submitted {gid}")
     else:
-        _log(f"{key}: resuming {gid}")
+        _log(f"{p.name} {key}: resuming {gid}")
     try:
         done = lumos.wait(gid, timeout=LUMOS_WAIT_TIMEOUT, poll=LUMOS_POLL)
     except lumos.GenerationFailed:
@@ -94,7 +94,7 @@ def _wait_download_once(p: Project, key: str, submit, dst: Path, *, fingerprint:
     net.download(lumos.result_urls(done)[0], tmp, timeout=600)
     tmp.replace(dst)
     p.remember(key, {**state, "done": True})
-    _log(f"{key}: saved {dst.name}")
+    _log(f"{p.name} {key}: saved {dst.name}")
     return dst
 
 
@@ -167,7 +167,7 @@ def _draw(p: Project, key: str, prompt: str, refs: list[Path], dst: Path) -> Pat
     codex_image.generate(prompt, dst, [_light(r) for r in refs], aspect=p.brief["aspect"], on_thread=threads.append)
     p.remember(key, {"codex_thread": threads[-1] if threads else None, "done": True,
                      "fingerprint": _fingerprint(prompt, *refs)})
-    _log(f"{key}: saved {dst.name} (codex {threads[-1] if threads else '?'})")
+    _log(f"{p.name} {key}: saved {dst.name} (codex {threads[-1] if threads else '?'})")
     return dst
 
 
@@ -423,8 +423,9 @@ def cover(p: Project, force: bool = False) -> Path:
 
 # ---------------------------------------------------------------- clips
 
-# The service accepts up to 45 s. Long takes have timed out, so auto-group more conservatively.
-GEN_MIN_SECONDS, GEN_MAX_SECONDS = 2, 45
+# The service accepts up to 45 s, but takes over 30 s timed out at ~27 min (40 s twice, 45 s once), so every take of
+# the pipeline -- auto group, manual group or solo -- is capped at 30 s.
+GEN_MIN_SECONDS, GEN_MAX_SECONDS = 2, 30
 GROUP_MAX_SECONDS = 30
 
 # HappyWan takes run in 参考图片 mode unless a group or shot asks for "frames": the take is given the people's
@@ -702,12 +703,12 @@ def split_group(p: Project, g: dict, src: Path) -> dict:
         else:
             i = max(cuts[-1] + 1, min(last, want))
             report.append({"cut": k, "planned": a, "found": None})
-            _log(f"{g['id']}: no hard cut near {a:.2f}s (before {shots[k]['id']}); split at the planned time -- check it")
+            _log(f"{p.name} {g['id']}: no hard cut near {a:.2f}s (before {shots[k]['id']}); split at the planned time -- check it")
         cuts.append(i)
     cuts.append(n_frames)
     extra = [round(i / fps, 2) for i in peaks if all(abs(i - c) > 2 for c in cuts[1:-1])]
     if extra:
-        _log(f"{g['id']}: extra cuts inside the clip at {extra}s -- check the shot sheets")
+        _log(f"{p.name} {g['id']}: extra cuts inside the clip at {extra}s -- check the shot sheets")
 
     def cut(k: int, x: dict) -> None:
         dst = p.path("clips", f"{x['id']}.mp4")
@@ -759,34 +760,66 @@ def _discard_review(clip: Path) -> None:
         clip.with_suffix(suffix).unlink(missing_ok=True)
 
 
-def clips(p: Project, only: list[str] | None = None, force: bool = False, workers: int = 8, solo: bool = False,
-          check: bool = True) -> dict:
-    """Shoot selected groups. Start listening prep as soon as each group lands, including cached takes."""
-    s = p.script()
+QA_WORKERS = 6      # local FFmpeg work per landed group; only the remote generations run wide
+
+
+def _selected_groups(p: Project, s: dict, only: list[str] | None, solo: bool) -> list[dict]:
     # a solo re-shoot keeps the mode of the group the shot belongs to
     modes = {x["id"]: g["mode"] for g in clip_groups(s) for x in g["shots"]}
     groups = ([{"id": x["id"], "shots": [x], "mode": modes[x["id"]]} for x in s["shots"]]
               if solo else clip_groups(s))
-    p.path("clips", "groups").mkdir(parents=True, exist_ok=True)
     selected = set(only or [])
-    groups = [g for g in groups if not selected or any(x["id"] in selected for x in g["shots"])]
+    return [g for g in groups if not selected or any(x["id"] in selected for x in g["shots"])]
+
+
+def clips_many(projects: list[Project], only: list[str] | None = None, force: bool = False, workers: int = 0,
+               solo: bool = False, check: bool = True) -> dict:
+    """Shoot the selected groups of several projects from one queue: a free slot takes the next group of any
+    project, so no project waits behind another and no slot idles while work is left. workers=0 runs every group
+    at once (Lumos has no concurrency cap). Listening prep starts as soon as each group lands, including cached
+    takes. Returns {project folder: {group id or "qa:<shot>": result or Exception}}."""
+    plans = []
+    for p in projects:
+        s = p.script()
+        p.path("clips", "groups").mkdir(parents=True, exist_ok=True)
+        plans.append((p, s, _selected_groups(p, s, only, solo)))
+    owner = {}
+
+    def name(p: Project, key: str) -> str:
+        label = f"{p.name}/{key}" if len(projects) > 1 else key
+        owner[label] = (p, key)
+        return label
+
     qa_futures, qa_lock = {}, threading.Lock()
 
-    def shoot(g: dict):
+    def shoot(p: Project, s: dict, g: dict):
         result = None
         if force or any(not p.path("clips", f"{x['id']}.mp4").exists() for x in g["shots"]):
             result = _shoot(p, s, g, force)
         if check:
             with qa_lock:
                 for x in g["shots"]:
-                    qa_futures[qa_pool.submit(qa_one, p, x)] = f"qa:{x['id']}"
+                    qa_futures[qa_pool.submit(qa_one, p, x)] = name(p, f"qa:{x['id']}")
         return result
 
-    with cf.ThreadPoolExecutor(max_workers=max(1, workers)) as qa_pool:
-        results = _parallel({g["id"]: lambda g=g: shoot(g) for g in groups}, workers)
-    results = {k: v for k, v in results.items() if v is not None}
+    total = sum(len(groups) for _, _, groups in plans)
+    with cf.ThreadPoolExecutor(max_workers=QA_WORKERS) as qa_pool:
+        with cf.ThreadPoolExecutor(max_workers=max(1, workers or total)) as pool:
+            jobs = {pool.submit(shoot, p, s, g): name(p, g["id"]) for p, s, groups in plans for g in groups}
+            results = _gather(jobs)
     results.update(_gather(qa_futures))
-    return results
+    out = {p.dir: {} for p in projects}
+    for label, result in results.items():
+        p, key = owner[label]
+        if result is not None:
+            out[p.dir][key] = result
+    return out
+
+
+def clips(p: Project, only: list[str] | None = None, force: bool = False, workers: int = 0, solo: bool = False,
+          check: bool = True) -> dict:
+    """One project's clips_many."""
+    return clips_many([p], only, force, workers, solo, check)[p.dir]
 
 
 def opening_frame(p: Project, sid: str) -> Path | None:
@@ -882,7 +915,7 @@ def _shoot(p: Project, s: dict, g: dict, force: bool) -> Path | dict:
 
 def qa_one(p: Project, shot: dict, force: bool = False) -> dict:
     result = dialogue.prepare(p, shot, force=force)
-    _log(f"{shot['id']} {dialogue.status(result)}  {result['sheet']}  {result['audio'] or ''}")
+    _log(f"{p.name} {shot['id']} {dialogue.status(result)}  {result['sheet']}  {result['audio'] or ''}")
     return result
 
 

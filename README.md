@@ -36,7 +36,7 @@ python -m boomer.drama final demo
 
 - `check` 生成 `script.md`，有变更时保留一份脚本快照。输入错误和创作建议分开显示。无需审批文件。
 - `images` 补齐各组首帧所需的场景、站位母版和封面，汇总到 `review/keyframes.jpg`。按[参考图检查](docs/drama-script-spec.md#参考图检查)看原图，核对人和物比例是否真实协调、表情和遮挡是否自然。新提交前会检查记录，换图或自动补图后需复看。
-- `clips` 默认用 HappyWan 参考图片模式，上传本组人物定妆照（三视图）、场景空镜、站位母版和已有关键帧，提示词按图号指认。按地点和时长自动合组到 30 秒，手动分组和单拍可到 45 秒。切开后立即准备音画材料。`groups` 可预览分组。中断后重跑可续接已提交的任务。Lumos 请求失败时间隔 3 分钟重试，最多 3 次，仍失败的组跳过并在 `failed` 里报告。改稿后重拍某一镜用 `clips demo --shots S05 --solo --force`，单拍沿用该镜所在组的模式，去掉 `--solo` 会重拍该镜所在的整组。`--force` 和 `--solo` 必须带 `--shots`。带 `at` 时间的一镜到底总是单独生成。
+- `clips` 默认用 HappyWan 参考图片模式，上传本组人物定妆照（三视图）、场景空镜、站位母版和已有关键帧，提示词按图号指认。按地点和时长自动合组到 30 秒，所有组同时提交（`--workers N` 可设上限），手动分组和单拍也不超过 30 秒。切开后立即准备音画材料。`groups` 可预览分组。中断后重跑可续接已提交的任务。Lumos 请求失败时间隔 3 分钟重试，最多 3 次，仍失败的组跳过并在 `failed` 里报告。改稿后重拍某一镜用 `clips demo --shots S05 --solo --force`，单拍沿用该镜所在组的模式，去掉 `--solo` 会重拍该镜所在的整组。`--force` 和 `--solo` 必须带 `--shots`。带 `at` 时间的一镜到底总是单独生成。
 - `final` 缺少剪辑表时会先建表，已有 `edl.json` 时沿用。要先看切点可运行 `edl demo`。修改台词、片段或 `review/edl_overrides.json` 后用 `final demo --rebuild` 重新剪辑并导出。`review demo` 只重新提取成片复核材料。
 
 ## 听原声
@@ -67,11 +67,11 @@ python -m boomer.drama variant demo demo_v --aspect 9:16
 python -m boomer.drama check demo demo_v
 python -m boomer.drama images demo demo_v --workers 6
 # 分别核对两个画幅的参考图并记录
-python -m boomer.drama clips demo demo_v --workers 6
+python -m boomer.drama clips demo demo_v
 python -m boomer.drama final demo demo_v --rebuild
 ```
 
-生成任务共享 `--workers` 预算。默认成片上限 60 秒，全片 1.2 倍速，1080p、24 fps、H.264 CRF 22、AAC 192 kbps / 44.1 kHz，目标 −12 LUFS。成片含字幕、警示语，配置封面后加首帧和内嵌缩略图。视频和 SRT 在项目的 `final/`，工作目录根下另有一份 MP4。`review/final_review.md` 列出成片实测响度、节奏和可疑切点。
+`clips` 把各项目的组放进同一个队列，默认全部同时生成。生图命令在项目间分配 `--workers`。批量时哪个项目的参考图记录完就先拍哪个。默认成片上限 60 秒，全片 1.2 倍速，1080p、24 fps、H.264 CRF 22、AAC 192 kbps / 44.1 kHz，目标 −12 LUFS。成片含字幕、警示语，配置封面后加首帧和内嵌缩略图。视频和 SRT 在项目的 `final/`，工作目录根下另有一份 MP4。`review/final_review.md` 列出成片实测响度、节奏和可疑切点。
 
 字体为思源黑体 SC Heavy（SIL OFL）。配乐用项目的 `bgm/library.json` 记录来源和授权。团队内部经验保留在本机 `%USERPROFILE%\.video-boomer\playbook-private.md`，不随公开仓库分发。
 
@@ -85,7 +85,7 @@ python -m boomer image "提示词" --image ref.png --aspect 9:16 --out out.png
 python -m boomer status <generation_id>
 ```
 
-视频支持 `--duration 2–45` 或 `auto`、`--resolution 480P|720P|1080P`、`--no-audio`。`--no-wait` 只提交。默认下载到工作目录的 `output/`，也可用 `--out` 指定位置。
+单独生成不经过剧情流水线，视频支持服务的 `--duration 2–45` 或 `auto`、`--resolution 480P|720P|1080P`、`--no-audio`。`--no-wait` 只提交。默认下载到工作目录的 `output/`，也可用 `--out` 指定位置。
 
 ## 进一步阅读和验证
 
