@@ -420,6 +420,8 @@ def _style_tail(shots: list[dict], multi: bool = False) -> str:
         parts.append("普通话同期声，口型同步，对话紧凑清楚。")
         if multi:
             parts.append("每句台词在所属镜头内说完。")
+        if any(d.get("at") for x in shots for d in x.get("dialogue", [])):
+            parts.append("每句在标注的时间开口，镜头一直不切，用推拉摇移跟着说话的人。")
     else:
         parts.append("全程无台词。")
     return "".join(parts)
@@ -450,7 +452,8 @@ def shot_action(s: dict, shot: dict) -> str:
             quoted.remove(line)
             continue
         who = names.get(d.get("who")) or d.get("speaker") or "画面中的人"
-        parts.append(f"{who}{d.get('emotion', '')}说：“{d['line']}”")
+        when = f"{d['at'][0]:g}–{d['at'][1]:g}秒，" if d.get("at") else ""
+        parts.append(f"{when}{who}{d.get('emotion', '')}说：“{d['line']}”")
     for field, label in (("background", "背景"), ("acting", "表演"), ("end_state", "结束时")):
         if shot.get(field):
             parts.append(f"{label}：{shot[field]}")

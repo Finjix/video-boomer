@@ -83,6 +83,23 @@ class WorkflowTest(unittest.TestCase):
                 self.assertEqual(result.count("低沉男声"), 1)
                 self.assertIn("红衣人", result)
 
+    def test_one_take_lines_carry_their_time(self):
+        take = dict(shot("S01", "让一让！", camera="从左慢慢横移到右"), seconds=12)
+        take["dialogue"].append({"who": "extra", "speaker": "胖婶", "line": "挤什么挤！", "at": [4, 6.5]})
+        take["dialogue"][0]["at"] = [0.5, 2]
+        s = {"shots": [take]}
+        write(self.script, s)
+        self.assertEqual(creative.check(self.p), [])
+        prompt = render.video_prompt(self.p, s, take)
+        self.assertIn("0.5–2秒，画面中的人说：“让一让！”", prompt)
+        self.assertIn("4–6.5秒，胖婶说：“挤什么挤！”", prompt)
+        self.assertIn("镜头一直不切", prompt)
+        for bad in ([6, 4], [0, 99], "4秒"):
+            take["dialogue"][1]["at"] = bad
+            write(self.script, s)
+            with self.subTest(at=bad):
+                self.assertIn("dialogue at", " ".join(creative.check(self.p)))
+
     def test_group_plan_does_not_shorten_long_dialogue(self):
         s = {"shots": [shot("A", "一" * 28), shot("B", window=22), shot("C"), shot("D", solo=True, gen_seconds=5)]}
         groups = render.clip_groups(s)

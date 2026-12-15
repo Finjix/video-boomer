@@ -65,6 +65,13 @@ def check(p: Project) -> list[str]:
                 errors.append(f"{sid}: unknown speaker {d.get('who')!r}")
             if not chars(d.get("line", "")):
                 errors.append(f"{sid}: empty line")
+            at = d.get("at")
+            length = x.get("seconds")
+            length = render.gen_seconds(x) if isinstance(length, (int, float)) and length > 0 else render.GEN_MAX_SECONDS
+            if at is not None and not (isinstance(at, list) and len(at) == 2
+                                       and all(isinstance(v, (int, float)) and math.isfinite(v) for v in at)
+                                       and 0 <= at[0] < at[1] <= length):
+                errors.append(f"{sid}: dialogue at must be [start, end] seconds inside the take")
         for key in ("seconds", "window", "gen_seconds"):
             if key not in x and key != "seconds":
                 continue
