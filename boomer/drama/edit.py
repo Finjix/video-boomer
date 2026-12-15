@@ -198,9 +198,6 @@ def build_edl(p: Project) -> dict:
                     subs.append({"text": part, "start": round(cuts[k], 2), "end": round(cuts[k + 1], 2)})
             row["subs"] = subs
             rows.append(row)
-    said = "".join(x["text"] for r in rows for x in r["subs"])
-    if said and creative.GAME_NAME not in creative.spoken(said):
-        print(f"warning: no subtitle says the game name 「{creative.GAME_NAME}」")
     edl = {"shots": rows, "cover_frame": bool(s.get("cover") or p.path("cover.png").exists()), "tail": TAIL}
     # a reviewer's speed or out-point is final; a shot whose override only moves the in-point still gets fitted
     fixed = {sid for sid, o in overrides.items() if {"speed", "out", "segments"} & set(o)}

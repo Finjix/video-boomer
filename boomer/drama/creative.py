@@ -8,9 +8,6 @@ from pathlib import Path
 from boomer.drama import media
 from boomer.drama.project import Project, read
 
-GAME_NAME = "无尽冬日"
-
-
 def spoken(text: str) -> str:
     return re.sub(r"[\W_]+", "", text)
 
@@ -121,8 +118,6 @@ def notes(p: Project) -> list[str]:
     limit = p.brief["max_seconds"]
     if total > limit:
         out.append(f"planned {total:g}s, target {limit:g}s before checking the actual cut")
-    if not any(GAME_NAME in d["line"] for x in shots for d in x.get("dialogue", [])):
-        out.append(f"no line mentions 「{GAME_NAME}」")
     for group in render.clip_groups(s):
         seconds, _ = render.group_timing(group["shots"])
         if seconds > render.GROUP_MAX_SECONDS:
