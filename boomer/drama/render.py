@@ -20,9 +20,10 @@ from boomer.drama import creative, dialogue, media
 from boomer.drama.project import Project, cache_dir, read, write
 
 NO_TEXT = "No subtitles, no captions, no watermark, no logo, no extra text anywhere except text explicitly requested above."
-SCALE = ("Balance people and props so expressions and the action both read at a glance. Keep the visual scale "
-         "coherent across this scene, allowing tasteful exaggeration for the composition. Show convincing poses, "
-         "contact and occlusion. Avoid uncanny floating heads, truncated bodies or people dwarfed by props.")
+SCALE = ("Keep people and props in realistic, coherent proportion, as in a real photo, with no size exaggeration for "
+         "effect, and keep the scale the same across this scene. Anything a person sits in must be big enough for their "
+         "whole body, with knees, legs or hands on the rim visible so they clearly sit inside it. Show convincing poses, "
+         "contact and occlusion. Avoid busts, floating heads, truncated bodies or people dwarfed by props.")
 # 9:16: subtitles sit at y~1530-1610 and the warning banner at y~1818-1894 of 1920, so faces and key props stay in the
 # middle band (vertical films are also framed this way in their prompts; see the skill's 竖版 notes)
 VERTICAL_SAFE = ("Vertical 9:16 frame: all faces sit in the middle band of the frame; keep the top 15% and the bottom "
