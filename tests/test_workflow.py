@@ -109,6 +109,39 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(render.group_timing(groups[-1]["shots"]), (5, [(0, 5)]))
         self.assertEqual(render.group_problems(s), [])
 
+    def test_takes_default_to_reference_images_named_in_the_prompt(self):
+        for name in "ab":
+            write(self.p.path("assets", f"{name}.png"), name)
+        write(self.p.path("brief.json"), dict(self.p.brief, assets=[
+            {"id": name, "path": str(self.p.path("assets", f"{name}.png"))} for name in "ab"]))
+        s = {"cast": [{"id": "a", "asset": "a", "name": "小胖", "look_zh": "穿蓝棉袄的胖小伙"},
+                      {"id": "b", "asset": "b", "name": "金少"}, {"id": "c", "name": "路人"}],
+             "locations": [{"id": "L"}],
+             "shots": [shot("A", location="L", cast=["a"], keyframe_prompt="open"),
+                       shot("B", location="L", cast=["a", "b", "c"]),
+                       shot("C", location="L", cast=["b"], keyframe_prompt="pinned"),
+                       shot("D", location="L", mode="frames", keyframe_prompt="first frame")]}
+        groups = render.clip_groups(s)
+        self.assertEqual([(g["id"], g["mode"]) for g in groups], [("A-C", "reference"), ("D", "frames")])
+        self.assertEqual(render.needed_keyframes(s), {"A", "C", "D"})
+        for name in ("plates/L.png", "masters/L.png", "keyframes/A.png", "keyframes/C.png"):
+            write(self.p.path(name), name)
+        images = render.reference_images(self.p, s, groups[0]["shots"])
+        # Character sheets, then the place and its staging, then the compositions; only generated images need notes.
+        self.assertEqual([path.relative_to(self.p.dir).as_posix() for path, _, _ in images],
+                         ["assets/a.png", "assets/b.png", "plates/L.png", "masters/L.png",
+                          "keyframes/A.png", "keyframes/C.png"])
+        self.assertEqual([made for _, _, made in images], [False, False, True, True, True, True])
+        prompt = render.group_prompt(self.p, s, groups[0], images)
+        self.assertIn("图1是穿蓝棉袄的胖小伙（小胖）的定妆照（三视图和脸部特写）", prompt)
+        self.assertIn("图3是这个地点的空景", prompt)
+        self.assertIn("图4是这个地点的站位母版", prompt)
+        self.assertIn("图5是镜头1的构图；图6是镜头3的构图。", prompt)
+        self.assertNotIn("第一帧", prompt)
+        s["clip_groups"] = [{"shots": ["A", "B", "C"], "mode": "frames"}]
+        self.assertIn("视频的第一帧就是镜头1的第一帧", render.group_prompt(self.p, s, render.clip_groups(s)[0]))
+        self.assertEqual(render.needed_keyframes(s), {"A", "D"})
+
     def test_scale_in_master_keyframe_and_cover(self):
         scene = {"id": "L"}
         first = shot("A", location="L", keyframe_prompt="A seated man")
@@ -328,9 +361,9 @@ class GenerationTest(unittest.TestCase):
             self.api.wait.side_effect = [TimeoutError()] * 4 + [{}]
             # B is not an input in frames mode.
             with self.assertRaisesRegex(RuntimeError, "Lumos failed 4 times"):
-                render._shoot(self.p, s, group, True)
+                render._shoot(self.p, s, dict(group, mode="frames"), True)
             notes.unlink()
-            render._shoot(self.p, s, group, True)
+            render._shoot(self.p, s, dict(group, mode="frames"), True)
             upload.assert_called_once()
             self.api.submit_happywan_frames.assert_called_once()
 

@@ -33,7 +33,7 @@ python -m boomer.drama final demo
 
 - `check` 生成 `script.md`，有变更时保留一份脚本快照。输入错误和创作建议分开显示。无需审批文件。
 - `images` 补齐各组首帧所需的场景、站位母版和封面，汇总到 `review/keyframes.jpg`。按[参考图检查](docs/drama-script-spec.md#参考图检查)看原图，核对同场人物和道具是否协调、表情和遮挡是否自然，允许适度夸张。新提交前会检查记录，换图或自动补图后需复看。
-- `clips` 按地点和时长自动合组到 30 秒，手动分组和单拍可到 45 秒。切开后立即准备音画材料。`groups` 可预览分组。中断后重跑可续接已提交的任务。Lumos 请求失败时间隔 3 分钟重试，最多 3 次，仍失败的组跳过并在 `failed` 里报告。改稿后重拍某一镜用 `clips demo --shots S05 --solo --force`，去掉 `--solo` 会重拍该镜所在的整组。
+- `clips` 默认用 HappyWan 参考图片模式，上传本组人物定妆照（三视图）、场景空镜、站位母版和已有关键帧，提示词按图号指认。按地点和时长自动合组到 30 秒，手动分组和单拍可到 45 秒。切开后立即准备音画材料。`groups` 可预览分组。中断后重跑可续接已提交的任务。Lumos 请求失败时间隔 3 分钟重试，最多 3 次，仍失败的组跳过并在 `failed` 里报告。改稿后重拍某一镜用 `clips demo --shots S05 --solo --force`，去掉 `--solo` 会重拍该镜所在的整组。
 - `final` 缺少剪辑表时会先建表，已有 `edl.json` 时沿用。要先看切点可运行 `edl demo`。修改台词、片段或 `review/edl_overrides.json` 后用 `final demo --rebuild` 重新剪辑并导出。`review demo` 只重新提取成片复核材料。
 
 ## 直接听原声

@@ -427,6 +427,13 @@ def cover(p: Project, force: bool = False) -> Path:
 GEN_MIN_SECONDS, GEN_MAX_SECONDS = 2, 45
 GROUP_MAX_SECONDS = 30
 
+# HappyWan takes run in 参考图片 mode unless a group or shot asks for "frames": the take is given the people's
+# character sheets (three views and a face), the location's plate and staging master and the keyframes it has, all
+# named in the prompt, and keeps to them from start to end. 首尾帧 mode ("frames") only fixes the opening frame, so
+# later shots of a long group drift to another place or costume.
+DEFAULT_MODE = "reference"
+MODES = ("reference", "frames")
+
 
 def _spoken_seconds(shot: dict) -> float:
     return sum(creative.chars(d["line"]) for d in shot.get("dialogue", [])) / 4.0
@@ -488,12 +495,45 @@ def shot_action(s: dict, shot: dict) -> str:
     return " ".join(filter(None, parts))
 
 
-def video_prompt(p: Project, s: dict, shot: dict) -> str:
-    """The prompt of a shot generated alone."""
+def reference_images(p: Project, s: dict, shots: list[dict], solo: bool = False) -> list[tuple[Path, str, bool]]:
+    """A reference-mode take's images in upload order: (path, what the prompt calls it, whether it was generated and
+    so needs a viewer's note). The people's character sheets come first, then the location's plate and staging
+    master, then each shot's keyframe; a solo reshoot without one uses its current clip's opening."""
+    cast = _cast_map(p, {"cast": [c for c in s.get("cast", []) if c.get("asset")]})
+    images = []
+    for who in dict.fromkeys(w for x in shots for w in x.get("cast", []) if w in cast):
+        c = cast[who]
+        images.append((c["path"], f"{c['look_zh']}（{c['name']}）的定妆照（三视图和脸部特写），脸、发型、体型和服装都照这张，"
+                       "图里手上拿的东西不用带", False))
+    location = shots[0].get("location")
+    if location:
+        for folder, text in (("plates", "这个地点的空景，场地布局、陈设、光线和色调都照这张"),
+                             ("masters", "这个地点的站位母版，每个人站在哪、朝哪边、谁高谁矮，门窗和主要道具在哪都照这张，"
+                                         "只出现镜头里写到的人")):
+            path = p.path(folder, f"{location}.png")
+            if path.exists():
+                images.append((path, text, True))
+    for k, x in enumerate(shots, 1):
+        frame = p.path("keyframes", f"{x['id']}.png")
+        if not frame.exists() and solo:
+            frame = opening_frame(p, x["id"])
+        if frame and frame.exists():
+            images.append((frame, f"镜头{k}的构图" if len(shots) > 1 else "这个镜头开头的构图", True))
+    return images
+
+
+def reference_legend(images: list[tuple[Path, str, bool]]) -> str:
+    if not images:
+        return ""
+    return ("；".join(f"图{n}是{text}" for n, (_, text, _) in enumerate(images, 1))
+            + "。全程人物外观和场景都照参考图，不换地方，不换衣服。")
+
+
+def video_prompt(p: Project, s: dict, shot: dict, images: list | None = None) -> str:
+    """The prompt of a shot generated alone; `images` are its reference images (reference_images)."""
     parts = []
-    if shot.get("mode") == "reference":
-        cast = _cast_map(p, s)
-        parts += [f"图{i + 1}是{cast[w]['look_zh']}（{cast[w]['name']}）" for i, w in enumerate(shot.get("cast", []))]
+    if shot.get("mode", DEFAULT_MODE) == "reference":
+        parts.append(reference_legend(reference_images(p, s, [shot]) if images is None else images))
     loc = next((l for l in s.get("locations", []) if l.get("id") == shot.get("location")), {})
     if not shot.get("background") and loc.get("background_motion"):
         parts.append(loc["background_motion"])
@@ -510,9 +550,9 @@ def shot_window(shot: dict) -> float:
 
 def clip_groups(s: dict) -> list[dict]:
     """[{"id", "shots": [shot dicts], "mode"}] in script order. The script may list them itself
-    ("clip_groups": [["S01", "S02"], {"shots": ["S03", "S04"], "mode": "reference"}, ...]; unlisted shots go alone);
+    ("clip_groups": [["S01", "S02"], {"shots": ["S03", "S04"], "mode": "frames"}, ...]; unlisted shots go alone);
     otherwise consecutive shots in the same location join up to GROUP_MAX_SECONDS. A shot with
-    "solo": true, or the old per-shot "mode": "reference", is generated alone."""
+    "solo": true, or a "mode" other than DEFAULT_MODE, is generated alone."""
     shots = s.get("shots", [])
     by_id = {x["id"]: x for x in shots}
     groups = []
@@ -520,25 +560,26 @@ def clip_groups(s: dict) -> list[dict]:
         listed = {}
         for g in s["clip_groups"]:
             ids = list(g) if isinstance(g, list) else list(g.get("shots", []))
-            mode = "frames" if isinstance(g, list) else g.get("mode", "frames")
+            mode = DEFAULT_MODE if isinstance(g, list) else g.get("mode", DEFAULT_MODE)
             for sid in ids:
                 listed[sid] = (tuple(ids), mode)
         seen = set()
         for x in shots:
-            ids, mode = listed.get(x["id"], ((x["id"],), x.get("mode", "frames")))
+            ids, mode = listed.get(x["id"], ((x["id"],), x.get("mode", DEFAULT_MODE)))
             if ids in seen:
                 continue
             seen.add(ids)
             groups.append({"shots": [by_id[i] for i in ids], "mode": mode})
     else:
         for x in shots:
-            alone = bool(x.get("solo")) or x.get("mode") == "reference"
+            mode = x.get("mode", DEFAULT_MODE)
+            alone = bool(x.get("solo")) or mode != DEFAULT_MODE
             g = groups[-1] if groups else None
             if (g and not alone and not g["alone"] and x.get("location") == g["shots"][0].get("location")
                     and sum(map(shot_window, g["shots"])) + shot_window(x) <= GROUP_MAX_SECONDS):
                 g["shots"].append(x)
             else:
-                groups.append({"shots": [x], "mode": x.get("mode", "frames"), "alone": alone})
+                groups.append({"shots": [x], "mode": mode, "alone": alone})
     for g in groups:
         g.pop("alone", None)
         ids = [x["id"] for x in g["shots"]]
@@ -561,20 +602,16 @@ def group_timing(shots: list[dict]) -> tuple[int, list[tuple[float, float]]]:
     return total, spans
 
 
-def group_prompt(p: Project, s: dict, g: dict) -> str:
-    """One prompt for several shots: the shared space first, then each shot with its time, size, move, action and lines."""
+def group_prompt(p: Project, s: dict, g: dict, images: list | None = None) -> str:
+    """One prompt for several shots: the shared space first, then each shot with its time, size, move, action and
+    lines; `images` are a reference-mode group's reference images (reference_images)."""
     shots = g["shots"]
     total, spans = group_timing(shots)
     loc = next((l for l in s.get("locations", []) if l.get("id") == shots[0].get("location")), {})
     head = [f"{total} 秒连续短剧，共 {len(shots)} 镜，按标注时间硬切。"
             "同一场景连续拍摄，机位变化时人物站位、衣着、光线和道具状态接得上。"]
     if g["mode"] == "reference":
-        cast = _cast_map(p, s)
-        who = list(dict.fromkeys(w for x in shots for w in x.get("cast", [])))
-        legend = [f"图{i + 1}是{cast[w]['look_zh']}（{cast[w]['name']}）的定妆照" for i, w in enumerate(who)]
-        frames = [k for k, x in enumerate(shots, 1) if p.path("keyframes", f"{x['id']}.png").exists()]
-        legend += [f"图{len(who) + j + 1}是镜头{k}的构图" for j, k in enumerate(frames)]
-        head.append("；".join(legend) + "。")
+        head.append(reference_legend(reference_images(p, s, shots) if images is None else images))
     else:
         head.append("视频的第一帧就是镜头1的第一帧。")
     voices = voice_note(s, shots)
@@ -602,7 +639,7 @@ def group_problems(s: dict) -> list[str]:
         if not ids:
             problems.append("empty clip group")
             continue
-        if isinstance(g, dict) and g.get("mode", "frames") not in ("reference", "frames"):
+        if isinstance(g, dict) and g.get("mode", DEFAULT_MODE) not in MODES:
             problems.append(f"clip group {ids}: unknown mode {g['mode']}")
         if seen.intersection(ids) or len(set(ids)) != len(ids):
             problems.append(f"clip group {ids}: shot listed twice")
@@ -623,10 +660,13 @@ def group_problems(s: dict) -> list[str]:
 
 
 def needed_keyframes(s: dict) -> set:
-    """Shots whose keyframe a clip uses: the first shot of a frames group, every shot of a reference group."""
+    """Shots whose keyframe a clip uses: the first shot of every group, and in a reference group also each later
+    shot that has its own keyframe_prompt (a composition worth pinning)."""
     out = set()
     for g in clip_groups(s):
-        out |= {x["id"] for x in (g["shots"] if g["mode"] == "reference" else g["shots"][:1])}
+        out.add(g["shots"][0]["id"])
+        if g["mode"] == "reference":
+            out |= {x["id"] for x in g["shots"][1:] if x.get("keyframe_prompt")}
     return out
 
 
@@ -715,7 +755,7 @@ def clips(p: Project, only: list[str] | None = None, force: bool = False, worker
           check: bool = True) -> dict:
     """Shoot selected groups. Start listening prep as soon as each group lands, including cached takes."""
     s = p.script()
-    groups = ([{"id": x["id"], "shots": [x], "mode": x.get("mode", "frames")} for x in s["shots"]]
+    groups = ([{"id": x["id"], "shots": [x], "mode": x.get("mode", DEFAULT_MODE)} for x in s["shots"]]
               if solo else clip_groups(s))
     p.path("clips", "groups").mkdir(parents=True, exist_ok=True)
     selected = set(only or [])
@@ -760,6 +800,7 @@ def check_references(p: Project, location: str | None, frames: list[Path]) -> No
             path = p.path(folder, f"{location}.png")
             if path.exists():
                 images.append(path)
+    images = list(dict.fromkeys(images))
     if not images:
         return
     notes = read(p.path("review", "references.json"), {})
@@ -785,21 +826,26 @@ def _shoot(p: Project, s: dict, g: dict, force: bool) -> Path | dict:
         raise ValueError(f"{g['id']}: {seconds}s is outside the {GEN_MIN_SECONDS}–{GEN_MAX_SECONDS}s generation range")
     first = dict(shots[0], mode=mode)
     frames = [p.path("keyframes", f"{x['id']}.png") for x in shots]
+    images = None
     if mode == "reference":
-        cast = _cast_map(p, s)
-        people = dict.fromkeys(w for x in shots for w in x.get("cast", []))
-        generated = [f for f in frames if f.exists()]
-        refs = [cast[w]["path"] for w in people] + generated
-        if not refs:
-            generated = refs = [draw_keyframe(p, s, first)]
-        if len(refs) > lumos.HAPPYWAN_LIMITS["images"]:
+        # The opening keyframe is drawn when missing, except for a solo reshoot, which starts from its clip.
+        if not frames[0].exists() and first.get("keyframe_prompt") and not (
+                solo and p.path("clips", f"{first['id']}.mp4").exists()):
+            draw_keyframe(p, s, first)
+        images = reference_images(p, s, shots, solo)
+        if not images:
+            draw_keyframe(p, s, first)      # without a keyframe_prompt this says what to add
+            images = reference_images(p, s, shots, solo)
+        if len(images) > lumos.HAPPYWAN_LIMITS["images"]:
             raise ValueError(f"{g['id']}: too many reference images, split this group")
+        refs = [path for path, _, _ in images]
+        generated = [path for path, _, made in images if made]
     else:
         # A solo reshoot inside a group can reuse the actual take's opening, preserving its blocking.
         image = frames[0] if frames[0].exists() else opening_frame(p, first["id"]) if solo else None
         generated = refs = [image or draw_keyframe(p, s, first)]
 
-    prompt = video_prompt(p, s, first) if solo else group_prompt(p, s, g)
+    prompt = video_prompt(p, s, first, images) if solo else group_prompt(p, s, g, images)
     folder = p.path("clips") if solo else p.path("clips", "groups")
     dst = folder / f"{g['id']}.mp4"
     write(dst.with_suffix(".prompt.txt"), prompt)

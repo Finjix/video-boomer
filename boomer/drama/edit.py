@@ -112,6 +112,8 @@ def build_edl(p: Project) -> dict:
     s = p.script()
     style = SUB_STYLE[p.brief["aspect"]]
     overrides = read(p.path("review", "edl_overrides.json"), {})
+    from boomer.drama import render
+    modes = {x["id"]: g["mode"] for g in render.clip_groups(s) for x in g["shots"]}
     rows = []
     for shot in s["shots"]:
         sid = shot["id"]
@@ -122,8 +124,9 @@ def build_edl(p: Project) -> dict:
         dur = qa["clip_seconds"]
         motion = media.motion_stats(clip)
         src = read(clip.with_suffix(".src.json"), {})
-        # Only the first shot of a generated group opens on a held image.
-        lead_in = 0.0 if src.get("index") else 0.25 if shot.get("mode", "frames") == "frames" else 0.1
+        # Only a take started from a first frame opens on a held image, and only its first shot.
+        mode = read(p.path("clips", "groups", f"{src['group']}.json"), {}).get("mode") if src.get("group") else None
+        lead_in = 0.0 if src.get("index") else 0.25 if (mode or modes.get(sid)) == "frames" else 0.1
         still_end = min(dur, motion["end"])
         first = max(0.0, min(max(lead_in, motion["start"]), still_end - 1 / FPS))
         target = float(shot.get("seconds", 2.5))

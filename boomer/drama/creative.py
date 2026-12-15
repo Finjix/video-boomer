@@ -77,7 +77,7 @@ def check(p: Project) -> list[str]:
                 errors.append(f"{sid}: {key} must be a positive number")
             elif key == "gen_seconds" and not (render.GEN_MIN_SECONDS <= value <= render.GEN_MAX_SECONDS and int(value) == value):
                 errors.append(f"{sid}: gen_seconds must be a whole number from {render.GEN_MIN_SECONDS} to {render.GEN_MAX_SECONDS}")
-        if x.get("mode", "frames") not in ("frames", "reference"):
+        if x.get("mode", "reference") not in ("frames", "reference"):
             errors.append(f"{sid}: unknown mode {x['mode']}")
     if not errors:
         errors += render.group_problems(s)

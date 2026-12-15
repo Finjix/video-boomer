@@ -149,7 +149,8 @@ class MediaTest(unittest.TestCase):
             write(path, records)
 
         api, net = Mock(), Mock()
-        api.submit_happywan_frames.side_effect = [{"generation_id": "group"}, {"generation_id": "solo"}]
+        api.submit_happywan_reference.side_effect = [{"generation_id": "group"}, {"generation_id": "solo"}]
+        api.HAPPYWAN_LIMITS = {"images": 50}
         api.result_urls.return_value = ["file"]
         api.upload.return_value = {"id": "ref"}
         net.download.side_effect = lambda url, dst, timeout: shutil.copyfile(video, dst)
@@ -163,25 +164,31 @@ class MediaTest(unittest.TestCase):
             first = render.clips(self.p)
             self.assertEqual(set(first), {"S01-S02", "qa:S01", "qa:S02"})
             self.assertTrue(self.p.path(first["qa:S02"]["audio"]).is_file())
-            prompt = api.submit_happywan_frames.call_args.args[2]
+            prompt, uploaded = api.submit_happywan_reference.call_args.args
             self.assertIn("守夜人压低声音说", prompt)
             self.assertEqual(prompt.count(sample["shots"][0]["dialogue"][0]["line"]), 1)
-            self.assertEqual(api.submit_happywan_frames.call_args.kwargs["duration"], seconds)
+            # The take is shown the empty location and the opening composition, both named in the prompt.
+            self.assertEqual(len(uploaded), 2)
+            self.assertIn("图1是这个地点的空景", prompt)
+            self.assertIn("图2是镜头1的构图", prompt)
+            self.assertEqual(api.submit_happywan_reference.call_args.kwargs["duration"], seconds)
             qa = self.second.with_suffix(".qa.json")
             write(qa, dict(read(qa), matches_script=True))
             again = render.clips(self.p)
             self.assertTrue(again["qa:S02"]["matches_script"])
-            api.submit_happywan_frames.assert_called_once()
+            api.submit_happywan_reference.assert_called_once()
             with patch.object(render.traceback, "print_exception"):
                 pending = render.clips(self.p, only=["S02"], force=True, solo=True)
             self.assertIn("clips/S02.first.png", str(pending["S02"]))
-            api.submit_happywan_frames.assert_called_once()
+            api.submit_happywan_reference.assert_called_once()
             record_fixture("clips/S02.first.png")
             take = render.clips(self.p, only=["S02"], force=True, solo=True)
             self.assertTrue(self.second.with_suffix(".first.png").is_file())
             self.assertFalse(self.second.with_suffix(".src.json").exists())
             self.assertIsNone(take["qa:S02"]["matches_script"])
-            self.assertEqual(api.submit_happywan_frames.call_count, 2)
+            self.assertEqual(api.submit_happywan_reference.call_count, 2)
+            self.assertIn("图2是这个镜头开头的构图", api.submit_happywan_reference.call_args.args[0])
+            api.submit_happywan_frames.assert_not_called()
             self.assertEqual(generate.call_count, 3)
 
     @unittest.skipUnless(shutil.which("node"), "requires node for the listening helper")
