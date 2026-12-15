@@ -257,31 +257,52 @@ class GenerationTest(unittest.TestCase):
         self.addCleanup(modules.stop)
         self.submit = Mock(return_value={"generation_id": "new"})
 
+        self.sleep = patch.object(render.time, "sleep").start()
+        self.addCleanup(patch.stopall)
+
     def run_clip(self, **kwargs):
         with redirect_stdout(io.StringIO()):
             return render._wait_download(self.p, "clip", self.submit, self.dst, fingerprint="same", **kwargs)
 
     def test_forced_retry_after_network_error_keeps_same_generation(self):
         self.api.wait.side_effect = [TimeoutError(), {}]
-        with self.assertRaises(TimeoutError):
-            self.run_clip(reroll=True)
-        self.assertEqual(self.p.state()["clip"]["generation_id"], "new")
         self.assertEqual(self.run_clip(reroll=True).read_bytes(), b"result")
         self.submit.assert_called_once()
+        self.assertEqual(self.api.wait.call_args_list[-1].args, ("new",))
+        self.assertEqual(self.api.wait.call_args.kwargs, {"timeout": 3600, "poll": 60})
         self.assertTrue(self.p.state()["clip"]["done"])
+        self.sleep.assert_called_once_with(180)
+
+    def test_failed_generation_is_resubmitted_three_minutes_apart_then_skipped(self):
+        self.submit.side_effect = [{"generation_id": f"g{n}"} for n in range(4)]
+        self.api.wait.side_effect = self.api.GenerationFailed("moderation")
+        with self.assertRaisesRegex(RuntimeError, "clip: Lumos failed 4 times, skipped.*#4 GenerationFailed"):
+            self.run_clip()
+        self.assertEqual(self.submit.call_count, 4)
+        self.assertEqual([c.args for c in self.sleep.call_args_list], [(180,)] * 3)
+        self.assertFalse(self.dst.exists())
+        self.assertIsNone(read(self.p.path("state.json"))["clip"])
+
+    def test_recovers_within_retries(self):
+        self.submit.side_effect = [RuntimeError("network error"), {"generation_id": "g1"}, {"generation_id": "g2"}]
+        self.api.wait.side_effect = [self.api.GenerationFailed(), {}]
+        self.assertEqual(self.run_clip().read_bytes(), b"result")
+        self.assertEqual(self.submit.call_count, 3)
+        self.assertEqual(self.sleep.call_count, 2)
+        self.assertEqual(self.p.state()["clip"], {"generation_id": "g2", "fingerprint": "same", "done": True})
+
+    def test_own_checks_are_not_retried(self):
+        self.submit.side_effect = ValueError("参考图待检查")
+        with self.assertRaises(ValueError):
+            self.run_clip()
+        self.submit.assert_called_once()
+        self.sleep.assert_not_called()
 
     def test_failed_image_is_not_automatically_paid_for_again(self):
         with patch.object(codex_image, "_generate_once", side_effect=codex_image.ImageFailed("no image")) as run:
             with self.assertRaises(codex_image.ImageFailed):
                 codex_image.generate("test", self.p.path("image.png"))
             run.assert_called_once()
-
-    def test_terminal_failure_does_not_resubmit(self):
-        self.api.wait.side_effect = self.api.GenerationFailed()
-        with self.assertRaises(self.api.GenerationFailed):
-            self.run_clip()
-        self.submit.assert_called_once()
-        self.assertIsNone(read(self.p.path("state.json"))["clip"])
 
     def test_new_jobs_check_used_images_before_upload_but_resume_does_not(self):
         self.api.HAPPYWAN_LIMITS = {"images": 50}
@@ -304,9 +325,9 @@ class GenerationTest(unittest.TestCase):
                     render._shoot(self.p, s, dict(group, mode=mode), True)
             upload.assert_not_called()
             self.api.submit_happywan_frames.return_value = {"id": "started"}
-            self.api.wait.side_effect = [TimeoutError(), {}]
+            self.api.wait.side_effect = [TimeoutError()] * 4 + [{}]
             # B is not an input in frames mode.
-            with self.assertRaises(TimeoutError):
+            with self.assertRaisesRegex(RuntimeError, "Lumos failed 4 times"):
                 render._shoot(self.p, s, group, True)
             notes.unlink()
             render._shoot(self.p, s, group, True)

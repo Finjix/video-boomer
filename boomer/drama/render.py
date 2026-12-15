@@ -2,13 +2,15 @@
 
 Every HappyWan submission's generation id is written to state.json before waiting, so a rerun resumes the wait instead
 of paying for a new generation (also a rerun of a `--force` command: force only replaces a generation that already
-finished). Work runs in parallel threads and streams: a keyframe starts as soon as its plate and master exist, and a clip's QA
-as soon as its group is split. Existing outputs are skipped unless forced.
+finished). A failed request is retried 3 times, 3 minutes apart (LUMOS_RETRIES), resubmitting only after the
+generation itself failed; then the clip is skipped and reported. Work runs in parallel threads and streams: a
+keyframe starts as soon as its plate and master exist, and a clip's QA as soon as its group is split. Existing outputs are skipped unless forced.
 """
 from __future__ import annotations
 
 import concurrent.futures as cf
 import hashlib
+import json
 import math
 import threading
 import time
@@ -28,6 +30,10 @@ SCALE = ("Keep people and props in realistic, coherent proportion, as in a real 
 # middle band (vertical films are also framed this way in their prompts; see the skill's 竖版 notes)
 VERTICAL_SAFE = ("Vertical 9:16 frame: all faces sit in the middle band of the frame; keep the top 15% and the bottom "
                  "quarter free of faces and key props (subtitles and a banner go there).")
+LUMOS_RETRIES = 3          # retries after a failed Lumos request, then the clip is skipped and reported
+LUMOS_RETRY_DELAY = 180    # seconds between them
+LUMOS_POLL = 60            # seconds between status checks of a submitted generation
+LUMOS_WAIT_TIMEOUT = 3600  # seconds one wait lasts before it counts as a failed request
 
 
 def _log(msg: str) -> None:
@@ -44,6 +50,27 @@ def _content(path: Path) -> str:
 
 
 def _wait_download(p: Project, key: str, submit, dst: Path, *, fingerprint: str, reroll: bool = False) -> Path:
+    """A failed Lumos request is retried LUMOS_RETRIES times, LUMOS_RETRY_DELAY seconds apart. Each retry resumes the
+    saved job if it is still alive (a polling or download error) and submits again only after the generation itself
+    failed. Our own checks (ValueError) are not retried. When the retries are used up the error names the clip, the
+    caller skips it and the command reports it as failed."""
+    errors, last = [], None
+    for attempt in range(LUMOS_RETRIES + 1):
+        if attempt:
+            _log(f"{key}: retry {attempt}/{LUMOS_RETRIES} in {LUMOS_RETRY_DELAY // 60} min after: {errors[-1]}")
+            time.sleep(LUMOS_RETRY_DELAY)
+        try:
+            return _wait_download_once(p, key, submit, dst, fingerprint=fingerprint, reroll=reroll and not attempt)
+        except Exception as error:
+            if isinstance(error, ValueError) and not isinstance(error, (json.JSONDecodeError, UnicodeError)):
+                raise   # our own checks, e.g. unreviewed references or out-of-range durations
+            last = error
+            errors.append(f"{type(error).__name__}: {error}")
+    raise RuntimeError(f"{key}: Lumos failed {len(errors)} times, skipped. "
+                       + "; ".join(f"#{n} {e}" for n, e in enumerate(errors, 1))) from last
+
+
+def _wait_download_once(p: Project, key: str, submit, dst: Path, *, fingerprint: str, reroll: bool = False) -> Path:
     """Resume the saved job directly. Polling or download errors must not trigger a new paid submission."""
     from lumos_api import lumos, net
     state = p.state().get(key) or {}
@@ -59,7 +86,7 @@ def _wait_download(p: Project, key: str, submit, dst: Path, *, fingerprint: str,
     else:
         _log(f"{key}: resuming {gid}")
     try:
-        done = lumos.wait(gid, timeout=3600, poll=8)
+        done = lumos.wait(gid, timeout=LUMOS_WAIT_TIMEOUT, poll=LUMOS_POLL)
     except lumos.GenerationFailed:
         p.remember(key, None)
         raise
