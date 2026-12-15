@@ -548,11 +548,16 @@ def shot_window(shot: dict) -> float:
     return round(max(1.5, float(shot.get("seconds", 2.5)), _spoken_seconds(shot) + 0.7), 2)
 
 
+def one_take(shot: dict) -> bool:
+    """A shot whose lines carry their own times (`at`) is a one-take: it is generated alone, never cut."""
+    return any(d.get("at") for d in shot.get("dialogue", []))
+
+
 def clip_groups(s: dict) -> list[dict]:
     """[{"id", "shots": [shot dicts], "mode"}] in script order. The script may list them itself
     ("clip_groups": [["S01", "S02"], {"shots": ["S03", "S04"], "mode": "frames"}, ...]; unlisted shots go alone);
     otherwise consecutive shots in the same location join up to GROUP_MAX_SECONDS. A shot with
-    "solo": true, or a "mode" other than DEFAULT_MODE, is generated alone."""
+    "solo": true, a "mode" other than DEFAULT_MODE or timed lines (one_take) is generated alone."""
     shots = s.get("shots", [])
     by_id = {x["id"]: x for x in shots}
     groups = []
@@ -573,7 +578,7 @@ def clip_groups(s: dict) -> list[dict]:
     else:
         for x in shots:
             mode = x.get("mode", DEFAULT_MODE)
-            alone = bool(x.get("solo")) or mode != DEFAULT_MODE
+            alone = bool(x.get("solo")) or mode != DEFAULT_MODE or one_take(x)
             g = groups[-1] if groups else None
             if (g and not alone and not g["alone"] and x.get("location") == g["shots"][0].get("location")
                     and sum(map(shot_window, g["shots"])) + shot_window(x) <= GROUP_MAX_SECONDS):
@@ -647,6 +652,9 @@ def group_problems(s: dict) -> list[str]:
         if any(i not in order for i in ids):
             problems.append(f"clip group {ids}: unknown shot")
             continue
+        timed = [i for i in ids if one_take(next(x for x in s["shots"] if x["id"] == i))]
+        if timed and len(ids) > 1:
+            problems.append(f"clip group {ids}: {', '.join(timed)} has timed lines (at), a one-take shot; shoot it alone")
         k = [order.index(i) for i in ids]
         if k != list(range(k[0], k[0] + len(k))):
             problems.append(f"clip group {ids}: shots must be consecutive and in script order")
@@ -747,7 +755,7 @@ def cut_peaks(diffs: list[float]) -> list[int]:
 
 def _discard_review(clip: Path) -> None:
     """Called only after a successful replacement, including when local review is deferred."""
-    for suffix in (".qa.json", ".sheet.jpg", ".audio.wav"):
+    for suffix in (".qa.json", ".sheet.jpg", ".audio.wav", ".asr.json"):
         clip.with_suffix(suffix).unlink(missing_ok=True)
 
 
@@ -755,7 +763,9 @@ def clips(p: Project, only: list[str] | None = None, force: bool = False, worker
           check: bool = True) -> dict:
     """Shoot selected groups. Start listening prep as soon as each group lands, including cached takes."""
     s = p.script()
-    groups = ([{"id": x["id"], "shots": [x], "mode": x.get("mode", DEFAULT_MODE)} for x in s["shots"]]
+    # a solo re-shoot keeps the mode of the group the shot belongs to
+    modes = {x["id"]: g["mode"] for g in clip_groups(s) for x in g["shots"]}
+    groups = ([{"id": x["id"], "shots": [x], "mode": modes[x["id"]]} for x in s["shots"]]
               if solo else clip_groups(s))
     p.path("clips", "groups").mkdir(parents=True, exist_ok=True)
     selected = set(only or [])
@@ -812,8 +822,8 @@ def check_references(p: Project, location: str | None, frames: list[Path]) -> No
             pending.append(name)
     if pending:
         names = ", ".join(repr(name) for name in pending)
-        raise ValueError(f"参考图待检查，尚未提交。用 await film.references({names}) 看原图，"
-                         "核对同场比例、表情和遮挡是否自然，合格后用 film.noteReferences 记录并重跑 clips。")
+        raise ValueError(f"参考图待检查，尚未提交：{names}。用 refs {p.name} 列出后打开原图，核对人和物比例是否真实"
+                         f"协调、表情和遮挡是否自然，合格后用 note-refs {p.name} 记录依据并重跑 clips。")
 
 
 def _shoot(p: Project, s: dict, g: dict, force: bool) -> Path | dict:

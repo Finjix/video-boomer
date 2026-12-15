@@ -11,6 +11,11 @@
   clips NAME... [--shots ID ...] [--force] [--solo] [--no-qa]
                             shoot by group, split and prepare each shot for review
   qa NAME... [--shots ID ...] [--force]    local audio, sheets and subtitle timing drafts
+  listen NAME... [--shots ID ...] [--force]  hear the takes with local ASR (Qwen3-ASR), beside the script
+  listen NAME --sample | --final [--shots ID ...] | --range START END [--source final|sample|ID]
+  note NAME JSON_OR_FILE    record what was heard in clips/<shot>.qa.json
+  refs NAME [FILE ...] [--all]   list reference images to open (default: those without a valid record)
+  note-refs NAME JSON_OR_FILE    record what was seen on the listed images
   edl NAME...               edit from dialogue timings and review/edl_overrides.json
   final NAME... [--rebuild] [--no-review]  render, then export review material
   review NAME...            sheets, pacing, cut checks and audio from the final MP4
@@ -31,7 +36,7 @@ import traceback
 from pathlib import Path
 
 from boomer.common import DATA_ENV, data_dir, use_data_dir
-from boomer.drama import creative, edit, media, render, review
+from boomer.drama import creative, edit, listen, media, render, review
 from boomer.drama.project import Project, collect_assets, write
 
 MULTI = ("check", "images", "plates", "masters", "keyframes", "clips", "qa", "cover", "sheet", "edl", "final", "review")
@@ -148,6 +153,25 @@ def _options(a, workers: int) -> list[str]:
     return out
 
 
+def _listen(a) -> None:
+    """In this process, one project after another: the ASR model loads once."""
+    try:
+        for name in a.names:
+            p = Project(name)
+            if len(a.names) > 1:
+                print(f"\n======== {p.name} ========", flush=True)
+            if a.sample:
+                listen.sample(p)
+            elif a.final:
+                listen.final(p, a.shots)
+            elif a.range:
+                listen.span(p, *a.range, source=a.source)
+            else:
+                listen.clips(p, a.shots, force=a.force)
+    except (ValueError, FileNotFoundError) as error:
+        raise SystemExit(f"error: {error}") from None
+
+
 def _many(a) -> None:
     """Bound total workers even for uneven batches. Child processes keep each project's output identifiable."""
     projects = list(dict.fromkeys(Project(name).dir for name in a.names))
@@ -227,10 +251,24 @@ def main() -> None:
             g.add_argument("--no-qa", action="store_true", help="do not run QA on the new clips")
     im = add("images"); im.add_argument("names", nargs="+"); im.add_argument("--workers", type=int, default=8)
     cv = add("cover"); cv.add_argument("names", nargs="+"); cv.add_argument("--force", action="store_true")
+    li = add("listen"); li.add_argument("names", nargs="+"); li.add_argument("--shots", nargs="+")
+    li.add_argument("--force", action="store_true", help="transcribe again even if this take was heard")
+    li.add_argument("--sample", action="store_true", help="the sample video's sound")
+    li.add_argument("--final", action="store_true", help="each shot of the exported mix, beside its subtitles")
+    li.add_argument("--range", nargs=2, type=float, metavar=("START", "END"), help="a stretch, in seconds")
+    li.add_argument("--source", default="final", help="for --range: final (timeline), sample or a shot id")
+    for name in ("note", "note-refs"):
+        g = add(name); g.add_argument("name"); g.add_argument("observations", help="JSON text or a .json file")
+    rf = add("refs"); rf.add_argument("name"); rf.add_argument("files", nargs="*")
+    rf.add_argument("--all", action="store_true", help="also images that already have a valid record")
     a = ap.parse_args()
+    if a.cmd == "clips" and (a.force or a.solo) and not a.shots:
+        ap.error("clips --force / --solo re-shoots (and pays for) every group: name them with --shots")
     _work_folder(a)
     if a.cmd in MULTI:
         return _many(a)
+    if a.cmd == "listen":
+        return _listen(a)
     p = Project(a.name)
 
     if a.cmd == "new":
@@ -262,6 +300,15 @@ def main() -> None:
               "横竖版), then check and images")
     elif a.cmd == "analyze":
         print(json.dumps(creative.prepare_analysis(p), ensure_ascii=False, indent=1))
+
+    elif a.cmd in ("note", "note-refs", "refs"):
+        try:
+            if a.cmd == "refs":
+                listen.refs(p, a.files, everything=a.all)
+            else:
+                (listen.note if a.cmd == "note" else listen.note_refs)(p, listen.read_observations(a.observations))
+        except (ValueError, FileNotFoundError) as error:
+            raise SystemExit(f"error: {error}") from None
 
     elif a.cmd == "groups":
         for g in render.clip_groups(p.script()):

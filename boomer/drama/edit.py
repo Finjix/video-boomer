@@ -547,7 +547,7 @@ def render(p: Project, out_name: str | None = None) -> Path:
              "-metadata", f"title={p.script().get('title', p.name)}", tmp]
     media.run(args, cwd=p.dir)
     tmp.replace(dst)
-    shutil.copy2(dst, p.dir.parent / dst.name)     # the deliverable also sits directly in the data folder (D:\test)
+    shutil.copy2(dst, p.dir.parent / dst.name)     # a copy of the deliverable sits directly in the work folder
     return dst
 
 

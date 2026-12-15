@@ -1,0 +1,5 @@
+# local listening (boomer.drama listen); install a CUDA build of torch first for a GPU
+qwen-asr
+modelscope
+soundfile
+librosa

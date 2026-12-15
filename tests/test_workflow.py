@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 from boomer import codex_image
 from boomer.common import DATA_ENV
 from boomer.drama import __main__ as cli
-from boomer.drama import creative, render
+from boomer.drama import creative, listen, render
 from boomer.drama.project import Project, read, write
 
 
@@ -204,33 +204,55 @@ class WorkflowTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             codex_image.generate("x", self.p.path("out.png"), [plate] * 6)
 
-    @unittest.skipUnless(shutil.which("node"), "requires node for the review helper")
-    def test_visual_observations_bound_to_displayed_files(self):
+    def test_visual_observations_bound_to_listed_files(self):
         frame = self.p.path("keyframes", "A.png")
         write(frame, "first")
         write(self.script, {"shots": [shot("A")]})
-        js = """
-            import { openReview } from './boomer/drama/listen.mjs';
-            import { writeFile } from 'node:fs/promises';
-            import assert from 'node:assert/strict';
-            const root = process.argv[1], file = 'keyframes/A.png';
-            const shown = [];
-            const film = openReview({write() {}, emitImage(b) {shown.push(b.toString())}}, root);
-            const note = { [file]: '膝盖在桌下，脚踩到地面' };
-            await assert.rejects(film.noteReferences(note));
-            await film.references();
-            await assert.rejects(film.noteReferences({[file]: ' '}));
-            await writeFile(root + '/' + file, 'second');
-            await assert.rejects(film.noteReferences(note));
-            await film.references(file);
-            assert.deepEqual(shown, ['first', 'second']);
-            await film.noteReferences(note);
-        """
-        subprocess.run(["node", "--input-type=module", "-e", js, str(self.p.dir)], check=True)
+        note = {"keyframes/A.png": "膝盖在桌下，脚踩到地面"}
+        with redirect_stdout(io.StringIO()) as out:
+            with self.assertRaisesRegex(ValueError, "未列出"):
+                listen.note_refs(self.p, note)
+            self.assertEqual(listen.refs(self.p), [frame])
+            self.assertIn(listen.REFERENCE_QUESTION, out.getvalue())
+            with self.assertRaisesRegex(ValueError, "依据"):
+                listen.note_refs(self.p, {"keyframes/A.png": " "})
+            write(frame, "second")
+            with self.assertRaisesRegex(ValueError, "已换图"):
+                listen.note_refs(self.p, note)
+            listen.refs(self.p, ["keyframes/A.png"])
+            listen.note_refs(self.p, note)
+            self.assertEqual(listen.refs(self.p), [])           # nothing left to look at
+            self.assertEqual(listen.refs(self.p, everything=True), [frame])
         render.check_references(self.p, "L", [frame])
         write(frame, "third")
-        with self.assertRaisesRegex(ValueError, "keyframes/A.png"):
+        with self.assertRaisesRegex(ValueError, "refs 测试"):
             render.check_references(self.p, "L", [frame])
+
+    def test_one_take_shot_is_never_grouped(self):
+        take = dict(shot("S02", "你来了", camera="跟拍"), seconds=14)
+        take["dialogue"][0]["at"] = [1, 2]
+        s = {"shots": [shot("S01", "开门"), take, shot("S03")]}
+        self.assertEqual([g["id"] for g in render.clip_groups(s)], ["S01", "S02", "S03"])
+        self.assertEqual(render.group_problems(s), [])
+        self.assertIn("one-take", " ".join(render.group_problems(dict(s, clip_groups=[["S01", "S02"]]))))
+        plain = {"shots": [shot("S01", "开门"), shot("S02", "你来了"), shot("S03")]}
+        group = render.clip_groups(plain)[0]
+        self.assertNotIn("镜头一直不切", render.group_prompt(self.p, plain, group, images=[]))
+
+    def test_solo_reshoot_keeps_its_group_mode(self):
+        s = {"shots": [shot("A"), shot("B")], "clip_groups": [{"shots": ["A", "B"], "mode": "frames"}]}
+        write(self.script, s)
+        with patch.object(render, "_shoot", return_value="ok") as shoot:
+            render.clips(self.p, only=["B"], force=True, solo=True, check=False)
+        self.assertEqual(shoot.call_args.args[2]["mode"], "frames")
+
+    def test_paid_reshoots_need_named_shots(self):
+        for flags in (["--force"], ["--solo"], ["--solo", "--force"]):
+            with self.subTest(flags=flags):
+                result = subprocess.run([sys.executable, "-m", "boomer.drama", "clips", str(self.p.dir), *flags],
+                                        capture_output=True, encoding="utf-8", errors="replace")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--shots", result.stderr)
 
     def test_bad_groups_reported_without_partial_work(self):
         s = {"shots": [shot("A"), shot("B"), shot("C")]}

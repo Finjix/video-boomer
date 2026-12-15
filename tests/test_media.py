@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -14,7 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from boomer.drama import creative, dialogue, edit, media, render, review
+from boomer.drama import creative, dialogue, edit, listen, media, render, review
 from boomer.drama.project import Project, read, write
 
 
@@ -191,50 +192,58 @@ class MediaTest(unittest.TestCase):
             api.submit_happywan_frames.assert_not_called()
             self.assertEqual(generate.call_count, 3)
 
-    @unittest.skipUnless(shutil.which("node"), "requires node for the listening helper")
-    def test_native_audio_bridge_and_editable_timing(self):
+    def test_local_ear_hears_blind_and_records_only_current_takes(self):
         self.clips()
-        sample = creative.prepare_analysis(self.p)
+        creative.prepare_analysis(self.p)
+        tone = [{"text": ch, "start": 0.35 + 0.22 * k, "end": 0.55 + 0.22 * k} for k, ch in enumerate("无尽冬日")]
+        ghost = [{"text": "啊", "start": 2.1, "end": 2.3}]          # over silence: ASR made it up
+
+        def fake(files):
+            return [{"text": "无尽冬日啊", "chars": [dict(c) for c in tone + ghost]} for _ in files]
+
         for shot in self.shots:
             dialogue.prepare(self.p, shot)
-        file = self.p.path("review", "final_review.json")
-        mix = self.p.path("review", "final_audio", "mix.wav")
-        mix.parent.mkdir(parents=True)
-        shutil.copy2(sample["sample_audio"], mix)
-        write(file, {"audio": {"mix": sample["sample_audio"], "shots": [
-            {"id": "S01.1", "audio": sample["sample_audio"], "start": 0, "end": 2.5}]}})
-        js = """
-            import { openReview } from './boomer/drama/listen.mjs';
-            import assert from 'node:assert/strict';
-            const audio = [];
-            let pictures = 0;
-            const editor = openReview({
-                write() {},
-                emitAudio(url) {
-                    assert.match(url, /^data:audio\\/wav;base64,UklGR/);
-                    audio.push(Buffer.from(url.split(',')[1], 'base64'));
-                },
-                emitImage(bytes) { assert.equal(bytes[0], 255); pictures++; }
-            }, process.argv[1]);
-            await editor.sample();
-            await editor.clips('S01', 'S02');
-            await editor.final();
-            await editor.final('S01.1');
-            assert.equal(audio.length, 4);
-            assert.equal(pictures, 2);
-            for (const src of ['sample', 'S01', 'S02', undefined]) await editor.range(0.2, 0.7, src);
-            assert.equal(audio.length, 7);  // S02 has no soundtrack
-            const pcm = wav => wav.subarray(wav.indexOf('data') + 8);
-            for (const cut of audio.slice(4)) {
-                assert.equal(cut.readUInt32LE(4), cut.length - 8);
-                assert.equal(cut.readUInt32LE(cut.indexOf('data') + 4), 24000);
-                assert.deepEqual(pcm(cut), pcm(audio[0]).subarray(9600, 33600));
-            }
-            await assert.rejects(editor.range(8, 9), /超出/);
-            await editor.note({S01: {matches_script: false, audio_issues: ['只有测试音'], lines: []}});
-        """
-        subprocess.run(["node", "--input-type=module", "-e", js, str(self.p.dir)], check=True)
+        with patch("boomer.drama.asr.transcribe", side_effect=fake) as heard, redirect_stdout(io.StringIO()) as out:
+            with self.assertRaisesRegex(ValueError, "还没听过"):
+                listen.note(self.p, {"S01": True})
+            first, second = listen.clips(self.p)
+            self.assertEqual(heard.call_count, 1)       # the take without a soundtrack is not sent to the model
+            self.assertEqual(first["differences"], ["多「啊」"])     # shown, flagged, left to the reviewer
+            self.assertTrue(first["heard"][-1]["suspect"])
+            self.assertFalse(first["heard"][0]["suspect"])
+            self.assertAlmostEqual(first["heard"][0]["pitch"], 400, delta=15)
+            self.assertEqual(second["status"], "无音轨")
+            listen.clips(self.p)
+            self.assertEqual(heard.call_count, 1)       # same take, cached
+            listen.note(self.p, {"S01": {"matches_script": True, "times": "asr"}, "S02": {"lines": []}})
+            qa = read(self.first.with_suffix(".qa.json"))
+            self.assertEqual(qa["lines"][0]["text"], "无尽冬日")
+            self.assertEqual((qa["lines"][0]["start"], qa["lines"][0]["end"]), (0.35, tone[-1]["end"]))
+            self.assertEqual(dialogue.status(qa), "已核对")
+            listen.note(self.p, {"S01": {"lines": "asr"}})
+            self.assertEqual([l["text"] for l in read(self.first.with_suffix(".qa.json"))["lines"]], ["无尽冬日"])
+            with self.assertRaisesRegex(ValueError, "unknown fields"):
+                listen.note(self.p, {"S01": {"verdict": "ok"}})
+            # a new take must be heard again before anything is recorded for it
+            render._discard_review(self.first)
+            os.utime(self.first, ns=(1, 1))
+            dialogue.prepare(self.p, self.shots[0])
+            with self.assertRaisesRegex(ValueError, "还没听过"):
+                listen.note(self.p, {"S01": True})
+            listen.clips(self.p, ["S01"])
+            self.assertEqual(heard.call_count, 2)
+            listen.note(self.p, {"S01": {"matches_script": False, "audio_issues": ["只有测试音"], "lines": []}})
+            self.assertEqual(listen.span(self.p, 0.2, 1.5, "sample")["phrases"][0]["text"], "无尽冬日")
+            self.assertEqual(listen.sample(self.p)["text"], "无尽冬日啊")
+        self.assertIn("疑似幻听", out.getvalue())
         qa = dialogue.prepare(self.p, self.shots[0], force=True)
         self.assertEqual(dialogue.status(qa), "有差异")
         self.assertFalse(dialogue.lines(qa))
         self.assertEqual(qa["audio_issues"], ["只有测试音"])
+        self.command("final")
+        with patch("boomer.drama.asr.transcribe", side_effect=lambda files: [
+                {"text": "无尽冬", "chars": [dict(c) for c in tone[:3]]} for _ in files]), redirect_stdout(io.StringIO()):
+            shots = listen.final(self.p, ["S01"])
+        self.assertEqual([s["id"] for s in shots], ["S01"])
+        self.assertEqual(shots[0]["subtitles"], [])     # the rejected take carries no subtitle
+        self.assertEqual(shots[0]["differences"], ["多「无尽冬」"])

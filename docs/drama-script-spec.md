@@ -82,31 +82,36 @@
 ### 拍摄分组
 
 - 默认将同地点、相邻的镜头合成一组，按约每秒 4 字留对白时间，自动合组上限 30 秒。`window` 指定一镜在组内的秒数。按整秒生成时各镜等比例分配余量。手工组和单拍支持 2–45 秒，超过 30 秒时 `check` 提示历史超时风险。
-- `solo: true` 让自动分组时该镜单拍。单拍默认按动作或对白时长取较大值，再加一秒。可用整数 `gen_seconds` 明确指定单拍秒数。
-- 一镜到底写成一个镜头。`seconds` 填全长，`camera` 按先后写推拉摇移，`video_prompt` 按时间段写动作和机位落点，每句台词用 `at` 标时间。这样的镜头单独生成，30 秒以内较稳。剪辑按一镜处理，只调入出点和整体语速，不在镜内跳切。
+- `solo: true` 让自动分组时该镜单拍。用 `clips --solo` 重拍时沿用该镜所在组的模式。单拍默认按动作或对白时长取较大值，再加一秒。可用整数 `gen_seconds` 明确指定单拍秒数。
+- 一镜到底写成一个镜头。`seconds` 填全长，`camera` 按先后写推拉摇移，`video_prompt` 按时间段写动作和机位落点，每句台词用 `at` 标时间。这样的镜头总是单独生成，手工组里不能放它，30 秒以内较稳。剪辑按一镜处理，只调入出点和整体语速，不在镜内跳切。
 - 手工分组用顶层 `"clip_groups": [["S01", "S02"], {"shots": ["S03", "S04"], "mode": "frames"}]`。每组保持脚本顺序，镜头相邻且地点一致。未列出的镜头单拍。
 - 默认 `reference`（参考图片模式）把本组人物的定妆照（三视图和脸部特写）、地点空镜、站位母版和本组已有关键帧一起上传，提示词按“图1”“图2”说明每张图的用途，整段都对照这些图，人物和场景不易走样。`frames`（首帧模式）只给组首帧，起幅最准，后面的镜头靠文字描述，长组容易换景换衣。需要首帧模式时给组写 `"mode": "frames"`，或给单镜写同样的字段让它单拍。
 - `check` 检查镜号、引用、时长和分组，另列可能残留的旧台词和过短的对白窗口。它不会根据镜头比例、关键词重合率或句数评判故事。
 
 ### 参考图检查
 
-生成视频前，主创在当前对话里对比同场各镜并看原图。比例按真实情况保持协调，判断重点是人和物比例合理、表情清楚、遮挡自然。先看 `review/keyframes.jpg` 确认站位和构图，再用仓库根目录的 Node REPL 加载 `openReview`。先执行看图调用，看到结果之后再单独记录。以下为示例，实际填写这张图上可见的依据。
+生成视频前，主创对比同场各镜并看原图。比例按真实情况保持协调，判断重点是人和物比例合理、表情清楚、遮挡自然。先看 `review/keyframes.jpg` 确认站位和构图，再列出待看的原图，用自己的看图工具逐张打开。
 
-```js
-const { openReview } = await import("./boomer/drama/listen.mjs")
-const film = openReview(nodeRepl, "D:/本批剧情/demo")
-await film.references("plates/L1.png", "masters/L1.png", "keyframes/S01.png")
+```powershell
+python -m boomer.drama refs demo                                   # 没有有效记录的空镜、母版、首帧、封面和单拍起幅
+python -m boomer.drama refs demo plates/L1.png keyframes/S01.png   # 指定几张
 ```
 
-```js
-await film.noteReferences({
+看完再单独记录，写这张图上实际可见的依据。以下为示例。
+
+```json
+{
   "plates/L1.png": "门槛和炉底在同一地面，桌面低于窗台。",
   "masters/L1.png": "两人站在同一排，头部大小相近，桌沿到两人腰部。",
   "keyframes/S01.png": "坐下后膝盖能伸进桌下，脚落在地面，炉高与母版一致。"
-})
+}
 ```
 
-省略参数的 `film.references()` 展示脚本对应的现有空镜、母版、首帧和封面。局部重做可传单张路径。看错可用 `await film.noteReferences({"keyframes/S01.png": false})` 撤销。记录保存在 `review/references.json`，按文件内容校验。程序检查记录是否对应当前图片，比例由主创看图判断。
+```powershell
+python -m boomer.drama note-refs demo D:\本批剧情\demo\review\refs_note.json
+```
+
+`refs --all` 连已记录的一起列出。看错可用 `{"keyframes/S01.png": false}` 撤销。记录保存在 `review/references.json`，按文件内容校验。只有用 `refs` 列出之后没再改过的图才能记录。程序检查记录是否对应当前图片，比例由主创看图判断。
 
 `clips` 每组新提交前核对实际使用的生成图和同场已有空镜、母版。自动补出的首帧和单拍抽取的 `clips/S05.first.png` 也要看。缺记录或换图时该组停在上传前，按提示看图、记录后重跑原命令。原始角色素材、已有任务的续传和本地听审不受影响。上游改图后对照复核下游首帧，已有视频需重拍时指定 `--shots` 和 `--force`。
 
@@ -122,24 +127,23 @@ await film.noteReferences({
 | `lines` | 按实际听到的内容和时机填写。省略时通常用草稿，若已标记 `matches_script: false` 就保留原声、停用草稿字幕。空数组表示确实没有台词。起止点为源片内秒数，不含变速，顺序与实际对白一致。 |
 | `audio_issues` | 听到的异常，例如错音、串角、尾音截断或背景杂音。 |
 
-在 Codex Node REPL 中按镜号读取和记录。直接编辑相应 JSON 也可以。
+`listen demo --shots S01 S02` 用本机 Qwen3-ASR 盲转写原声，每字带时间，结果存在 `clips/S01.asr.json`，片段不变就复用，`--force` 重听。输出按停顿分句，附音高和与脚本的逐字差异。没有人声能量或音高的字标为疑似幻听。模型默认 `Qwen/Qwen3-ASR-1.7B` 和 `Qwen/Qwen3-ForcedAligner-0.6B`，可用 `VIDEO_BOOMER_ASR_MODEL`、`VIDEO_BOOMER_ASR_ALIGNER` 指向本地目录。
 
-```js
-const { openReview } = await import("./boomer/drama/listen.mjs")
-const film = openReview(nodeRepl, "D:/本批剧情/demo")
-await film.clips("S01", "S02")
+若听到第一镜改了词，第二镜的确没说话，第三镜台词对、时间按识别结果，可这样记录。
+
+```json
+{
+  "S01": {"matches_script": false, "lines": [{"text": "在无尽冬日，这块煤能烧多久？", "start": 0.18, "end": 2.86}], "audio_issues": ["实际说法有变化"]},
+  "S02": {"lines": []},
+  "S03": {"matches_script": true, "times": "asr"}
+}
 ```
 
-若听到第一镜改了词，第二镜的确没说话，可这样记录。
-
-```js
-await film.note({
-  S01: {matches_script: false, lines: [{text: "在无尽冬日，这块煤能烧多久？", start: 0.18, end: 2.86}], audio_issues: ["实际说法有变化"]},
-  S02: true
-})
+```powershell
+python -m boomer.drama note demo D:\本批剧情\demo\review\heard.json
 ```
 
-已有项目的 `lines` 仍可直接用。修正后运行 `final demo --rebuild`。看 `review/final_review.md` 后，`await film.final()` 连听混音，`await film.final("S01")` 定位一镜。切片来自成片 MP4 的同一次解码，按 24 fps 的帧边界切分。完整混音包含跨镜尾音、封面和片尾。
+`"lines": "asr"` 采用识别出的句子和时间，`"times": [[0.2, 1.4]]` 或 `"times": "asr"` 保留脚本原文只换时间。片段换过后要先重新 `listen` 才能记录。已有项目的 `lines` 仍可直接编辑。修正后运行 `final demo --rebuild`。看 `review/final_review.md` 后，`listen demo --final` 逐镜转写成片混音并对照字幕，`--final --shots S01` 定位一镜，`--range 2.5 4.2` 跨切点听成片时间，加 `--source S02` 或 `sample` 按源片时间。切片来自成片 MP4 的同一次解码，按 24 fps 的帧边界切分。
 
 ## 5. 剪辑和音乐
 

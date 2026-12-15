@@ -1,13 +1,14 @@
 # video-boomer
 
-批量制作《无尽冬日》真人剧情广告。主创在当前对话里看画面、听声音、写脚本和决定怎么剪。Codex image_gen 生成画面参考，Lumos HappyWan 生成带同期声的视频，FFmpeg 负责剪辑、混音、字幕和导出。
+批量制作《无尽冬日》真人剧情广告。主创在当前对话里看画面、写脚本和决定怎么剪，本机 Qwen3-ASR 替主创听声音。Codex image_gen 生成画面参考，Lumos HappyWan 生成带同期声的视频，FFmpeg 负责剪辑、混音、字幕和导出。
 
 ## 准备
 
-用系统 Python 运行，把 `ffmpeg` 和 `ffprobe` 加入 PATH。分析、听审和剪辑已有素材时，Python 只需安装 Pillow，无需登录。要生成新素材，再安装项目依赖并登录。
+用系统 Python 运行，把 `ffmpeg` 和 `ffprobe` 加入 PATH。分析和剪辑已有素材时，Python 只需安装 Pillow，无需登录。听审另装本地语音识别，有 NVIDIA 显卡时先装 CUDA 版 PyTorch，模型首次使用时下载到 ModelScope 缓存（约 6 GB，8 GB 显存够用）。要生成新素材，再安装项目依赖并登录。
 
 ```powershell
 python -m pip install -r requirements.txt
+python -m pip install -r requirements-asr.txt
 python -m boomer login
 python -m boomer auth
 ```
@@ -25,41 +26,38 @@ python -m boomer.drama analyze demo
 # 主创看示例、听同期声、选择素材，写 demo/script.json
 python -m boomer.drama check demo
 python -m boomer.drama images demo
-# 主创在 Node REPL 用 film.references() 看原图，核对比例后用 film.noteReferences(...) 记录
+python -m boomer.drama refs demo
+# 主创打开列出的原图，核对比例后用 note-refs 记录
 python -m boomer.drama clips demo
-# 听看新镜头，按需修正台词或切点，准备好项目 BGM
+python -m boomer.drama listen demo
+# 对照识别结果和联系表，用 note 记录，按需修正台词或切点，准备好项目 BGM
 python -m boomer.drama final demo
 ```
 
 - `check` 生成 `script.md`，有变更时保留一份脚本快照。输入错误和创作建议分开显示。无需审批文件。
-- `images` 补齐各组首帧所需的场景、站位母版和封面，汇总到 `review/keyframes.jpg`。按[参考图检查](docs/drama-script-spec.md#参考图检查)看原图，核对同场人物和道具是否协调、表情和遮挡是否自然，允许适度夸张。新提交前会检查记录，换图或自动补图后需复看。
-- `clips` 默认用 HappyWan 参考图片模式，上传本组人物定妆照（三视图）、场景空镜、站位母版和已有关键帧，提示词按图号指认。按地点和时长自动合组到 30 秒，手动分组和单拍可到 45 秒。切开后立即准备音画材料。`groups` 可预览分组。中断后重跑可续接已提交的任务。Lumos 请求失败时间隔 3 分钟重试，最多 3 次，仍失败的组跳过并在 `failed` 里报告。改稿后重拍某一镜用 `clips demo --shots S05 --solo --force`，去掉 `--solo` 会重拍该镜所在的整组。
+- `images` 补齐各组首帧所需的场景、站位母版和封面，汇总到 `review/keyframes.jpg`。按[参考图检查](docs/drama-script-spec.md#参考图检查)看原图，核对人和物比例是否真实协调、表情和遮挡是否自然。新提交前会检查记录，换图或自动补图后需复看。
+- `clips` 默认用 HappyWan 参考图片模式，上传本组人物定妆照（三视图）、场景空镜、站位母版和已有关键帧，提示词按图号指认。按地点和时长自动合组到 30 秒，手动分组和单拍可到 45 秒。切开后立即准备音画材料。`groups` 可预览分组。中断后重跑可续接已提交的任务。Lumos 请求失败时间隔 3 分钟重试，最多 3 次，仍失败的组跳过并在 `failed` 里报告。改稿后重拍某一镜用 `clips demo --shots S05 --solo --force`，单拍沿用该镜所在组的模式，去掉 `--solo` 会重拍该镜所在的整组。`--force` 和 `--solo` 必须带 `--shots`。带 `at` 时间的一镜到底总是单独生成。
 - `final` 缺少剪辑表时会先建表，已有 `edl.json` 时沿用。要先看切点可运行 `edl demo`。修改台词、片段或 `review/edl_overrides.json` 后用 `final demo --rebuild` 重新剪辑并导出。`review demo` 只重新提取成片复核材料。
 
-## 直接听原声
+## 听原声
 
-本地命令只准备可听的 WAV、联系表和时间草稿。主创通过原生音频输入核对实际对白、声线、首尾字、配乐和接缝。无需另配语音服务。
+本地命令准备逐镜 WAV、联系表和时间草稿，`listen` 用 Qwen3-ASR（`Qwen/Qwen3-ASR-1.7B` 加 `Qwen/Qwen3-ForcedAligner-0.6B`）盲转写，不把脚本交给模型。它给出实际说的话、每字时间、音高和与脚本的逐字差异，没有人声能量的字标为疑似幻听。情绪、口型、声线和配乐结合联系表与指标判断。
 
 | 阶段 | 画面 | 声音 |
 |---|---|---|
-| `analyze` | `analysis/sample_sheets/*.jpg` | `analysis/sample_audio.wav` |
-| `clips` 或 `qa` | `clips/S01.sheet.jpg` | `clips/S01.audio.wav`，含无台词镜头的环境声 |
-| `final` 或 `review` | `review/final_sheet_*.jpg` | `review/final_audio/mix.wav` 和同目录逐镜 WAV，取自最终编码的 MP4 |
+| `analyze` | `analysis/sample_sheets/*.jpg` | `analysis/sample_audio.wav`，`listen --sample` |
+| `clips` 或 `qa` | `clips/S01.sheet.jpg` | `clips/S01.audio.wav`，`listen --shots S01`，结果在 `clips/S01.asr.json` |
+| `final` 或 `review` | `review/final_sheet_*.jpg` | `review/final_audio/mix.wav` 和逐镜 WAV，取自最终编码的 MP4，`listen --final` |
 
-在 Codex Node REPL 中，从仓库根目录加载[听审助手](boomer/drama/listen.mjs)。以下每行可单独运行。
-
-```js
-const { openReview } = await import("./boomer/drama/listen.mjs")
-const film = openReview(nodeRepl, "D:/本批剧情/demo")
-await film.sample()
-await film.clips("S01", "S02")   // 按镜号听原声、看带时间的联系表
-await film.final()              // 连听成片
-await film.final("S02")         // 单听一镜
-await film.range(2.5, 4.2)      // 按成片时间连续听切点前后
-await film.range(0, 1.2, "S02") // 按源片时间回听首字，样片用 "sample"
+```powershell
+python -m boomer.drama listen demo --shots S01 S02           # 逐镜原声对照脚本
+python -m boomer.drama listen demo --final                   # 成片逐镜对照字幕
+python -m boomer.drama listen demo --range 2.5 4.2           # 成片切点两侧
+python -m boomer.drama listen demo --range 0 1.2 --source S02  # 源片时间，样片用 sample
+python -m boomer.drama note demo D:\本批剧情\demo\review\heard.json
 ```
 
-`clips/S01.qa.json` 的 `draft_lines` 来自剧本和音频能量，`matches_script: null` 表示待听。听后用 `film.note(...)` 批量记结果或直接编辑 JSON。`lines` 是听后校正，优先于草稿，`lines: []` 表示这镜确实没有对白。没有音轨、近静音或听者已标记不符时，剪辑不会套用脚本字幕。详见[脚本与听审格式](docs/drama-script-spec.md)。
+`clips/S01.qa.json` 的 `draft_lines` 来自剧本和音频能量，`matches_script: null` 表示待听。`note` 接受 JSON 文本或文件，批量记录 `true`、`false` 或 `matches_script`、`lines`、`times`、`audio_issues`。`lines` 是听后校正，优先于草稿，`lines: []` 表示这镜确实没有对白，`"times": "asr"` 保留脚本原文、按识别结果对齐时间。片段换过后要重新 `listen` 才能记录。没有音轨、近静音或听者已标记不符时，剪辑不会套用脚本字幕。模型可用 `VIDEO_BOOMER_ASR_MODEL`、`VIDEO_BOOMER_ASR_ALIGNER` 指向本地目录。详见[脚本与听审格式](docs/drama-script-spec.md)。
 
 ## 批量和交付
 
@@ -92,4 +90,4 @@ python -m boomer status <generation_id>
 ## 进一步阅读和验证
 
 - [主创操作步骤](.claude/skills/drama-ad/SKILL.md) · [创作手册](docs/drama-playbook.md) · [脚本和听审格式](docs/drama-script-spec.md) · [HappyWan 接口与实测](docs/lumos-happywan.md)
-- `python -m unittest discover -v` 运行本地测试。媒体测试通过 FFmpeg 生成短样本，听审助手测试使用 Node.js。测试不提交付费任务。
+- `python -m unittest discover -v` 运行本地测试。媒体测试通过 FFmpeg 生成短样本，语音识别用模拟结果。测试不提交付费任务，也不加载识别模型。
