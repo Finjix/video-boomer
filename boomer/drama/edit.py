@@ -40,10 +40,9 @@ TARGET_CPS = 4.8               # characters per second of dialogue, excluding ga
                                # before FINAL_SPEED, i.e. ~5.8 c/s heard; generated speech runs ~4-5 c/s
 MAX_SPEED = 1.55               # automatic speed ceiling, including FINAL_SPEED
 POST = 0.25                    # at least this much after the voice dies away before a cut (when the clip has it)
-HEAD_KEEP = 0.5                # dialogue shots are not trimmed unless they hold more than this before the first word,
-TAIL_KEEP = 1.0                # ... or more than this after the last one: the reaction or action plays out (a frozen
-                               # tail is still cut at the last moving frame; Magi-2 froze its tails, so this was 0.5)
-MOVE_ROOM = 1.0                # ... before the first word when the script gives the shot a camera move (it plays first)
+TAIL_KEEP = 1.0                # the generated clip is used as it is, from its first moving frame: a dialogue shot only
+                               # loses what lingers more than this after the last word, and every shot ends on its
+                               # last moving frame (a frozen tail reads as a stall before the cut)
 AUDIO_TAIL = 0.3               # L-cut: a shot's sound may run this far past its picture, fading under the next shot
 
 
@@ -130,7 +129,6 @@ def build_edl(p: Project) -> dict:
         lead_in = 0.0 if src.get("index") else 0.25 if (mode or modes.get(sid)) == "frames" else 0.1
         still_end = min(dur, motion["end"])
         first = max(0.0, min(max(lead_in, motion["start"]), still_end - 1 / FPS))
-        target = float(shot.get("seconds", 2.5))
         lines = dialogue.lines(qa)
         levels = dialogue.levels_for(p, clip, qa) if lines else []
         status = dialogue.status(qa)
@@ -151,14 +149,13 @@ def build_edl(p: Project) -> dict:
                 v0, v1 = media.speech_bounds(levels, v0, v1)
             v0, v1 = max(0, v0), min(dur, v1)
             voice = [v0, v1]
-            head = MOVE_ROOM if creative.camera_moves(shot) else HEAD_KEEP
             # Speech takes priority even when the first syllable precedes the first moving frame.
-            a = max(0, min(max(first, v0 - head), v0 - 0.05))
+            a = max(0, min(first, v0 - 0.05))
             b = min(dur, max(min(still_end, v1 + TAIL_KEEP), v1 + POST))
             speed = speech_speed(captions)
         else:
             a = min(max(first, _num(qa.get("best_in"), first)), max(0.0, still_end - 1 / FPS))
-            b = min(still_end, a + target)
+            b = still_end
         a, b = one_side_of_cuts(sid, a, b, motion.get("cuts", []), voice)
         base = {"id": sid, "clip": f"clips/{sid}.mp4", "in": a, "out": b, "speed": speed,
                 "audio_end": dur, "voice": voice, "motion": motion, "music": shot.get("music", "suspense"),

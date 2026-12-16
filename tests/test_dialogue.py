@@ -186,6 +186,15 @@ class LocalReviewTest(unittest.TestCase):
         self.assertLessEqual(row["out"], 2.0)
         self.assertIn("无尽冬日", row["subs"][0]["text"])
 
+    def test_edl_uses_the_generated_clip_as_it_is(self):
+        row = edit.build_edl(self.p)["shots"][0]            # voice ~0.08-1.48 s, motion 0.4-2.8 s
+        self.assertAlmostEqual(row["out"], 1.48 + edit.TAIL_KEEP, delta=0.1)
+        write(self.p.path("script.json"), {"shots": [dict(self.shot, dialogue=[])]})
+        with redirect_stdout(io.StringIO()):
+            row = edit.build_edl(self.p)["shots"][0]
+        self.assertAlmostEqual(row["in"], 0.4, delta=1 / 24)      # a silent shot keeps every moving frame
+        self.assertAlmostEqual(row["out"], 2.8, delta=1 / 24)
+
     def test_keep_and_speed_override_survive_rebuild(self):
         write(self.p.path("review", "edl_overrides.json"), {"S01": {"keep": [0, 2.75], "speed": 1.05}})
         row = edit.build_edl(self.p)["shots"][0]

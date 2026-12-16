@@ -436,10 +436,6 @@ DEFAULT_MODE = "reference"
 MODES = ("reference", "frames")
 
 
-REACTION_SECONDS = 0.8     # room after a shot's last line for the reaction or the next bit of action before the cut
-                           # (without it the model speaks at the end of each window and the cut follows the word)
-
-
 def _spoken_seconds(shot: dict) -> float:
     return sum(creative.chars(d["line"]) for d in shot.get("dialogue", [])) / 4.0
 
@@ -458,8 +454,8 @@ def _style_tail(shots: list[dict], multi: bool = False) -> str:
         parts.append("表情、眼神和手势跟着情绪变化，听的人自然反应。")
     if any(x.get("dialogue") for x in shots):
         parts.append("普通话同期声，口型同步，对话紧凑清楚。")
-        parts.append("每句台词在所属镜头内说完，说完后留出约一秒，让说话的人和听的人做出反应或接着做动作，"
-                     + ("再切到下一镜。" if multi else "再结束。"))
+        if multi:
+            parts.append("每句台词在所属镜头内说完。")
         if any(d.get("at") for x in shots for d in x.get("dialogue", [])):
             parts.append("每句在标注的时间开口，镜头一直不切，用推拉摇移跟着说话的人。")
     else:
@@ -550,7 +546,7 @@ def shot_window(shot: dict) -> float:
     """Space for a grouped shot's dialogue and action, with an optional explicit window."""
     if shot.get("window"):
         return float(shot["window"])
-    return round(max(1.5, float(shot.get("seconds", 2.5)), _spoken_seconds(shot) + 0.4 + REACTION_SECONDS), 2)
+    return round(max(1.5, float(shot.get("seconds", 2.5)), _spoken_seconds(shot) + 0.7), 2)
 
 
 def one_take(shot: dict) -> bool:
