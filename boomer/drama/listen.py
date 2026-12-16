@@ -15,7 +15,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from boomer.drama import asr, creative, dialogue, edit, media
+from boomer.drama import asr, creative, dialogue, edit, media, render
 from boomer.drama.project import Project, read, write
 
 GAP = 0.2               # a pause longer than this between characters starts a new phrase (the aligner's step is
@@ -307,9 +307,10 @@ def _digest(path: Path) -> str:
 
 
 def reference_files(p: Project) -> list[str]:
-    """Every generated image a take can use: plates, masters, keyframes, the cover and solo re-shoot openings."""
+    """Every generated image a take can use: plates, masters, stage masters, keyframes, the cover and solo re-shoot openings."""
     s = p.script()
     names = [f"{folder}/{l['id']}.png" for l in s.get("locations", []) for folder in ("plates", "masters")]
+    names += render.stage_files(s)
     names += [f"keyframes/{x['id']}.png" for x in s["shots"]] + ["cover.png"]
     names += [f"clips/{x['id']}.first.png" for x in s["shots"]]
     return [n for n in names if p.path(n).exists()]

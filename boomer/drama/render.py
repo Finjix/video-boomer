@@ -294,7 +294,124 @@ def masters(p: Project, only: list[str] | None = None, force: bool = False, work
         if p.path("masters", f"{loc['id']}.png").exists() and not force:
             continue
         jobs[loc["id"]] = lambda loc=loc: draw_master(p, s, loc)
+    for loc in s.get("locations", []):
+        if only and loc["id"] not in only:
+            continue
+        stages = [x for x in s.get("shots", []) if x.get("location") == loc["id"] and wants_stage(s, x)]
+        if stages and (force or any(not stage_path(p, x).exists() for x in stages)):
+            base = jobs.pop(loc["id"], None)
+            jobs[loc["id"]] = lambda base=base, stages=stages: [base and base()] + [
+                draw_stage(p, s, x) if force or not stage_path(p, x).exists() else stage_path(p, x) for x in stages]
     return _parallel(jobs, workers)
+
+
+# A shot's `changes` is a lasting change to its location (a wall pushed over, furniture moved, someone moved to
+# another place, a prop broken or taken away): it is complete when the shot ends and holds for every later shot of
+# the location. Each change gets a stage master, masters/<location>@<shot>.png, drawn from the stage before it (the
+# staging master for the first) with just that change applied. Later keyframes and takes of the location get the
+# stage master of the moment they are in, so a cut back to the wide shot shows the changed room instead of the
+# opening layout the plate and staging master still show.
+
+def stage_shot(s: dict, shot: dict) -> dict | None:
+    """The last earlier shot of the same location with `changes`: the stage this shot is in (None = the opening)."""
+    last = None
+    for x in s.get("shots", []):
+        if x.get("id") == shot.get("id"):
+            return last
+        if x.get("location") == shot.get("location") and x.get("changes"):
+            last = x
+    return last
+
+
+def stage_changes(s: dict, shot: dict) -> list[tuple[str, str]]:
+    """(shot id, change) of every lasting change of the location before this shot, in order."""
+    out = []
+    for x in s.get("shots", []):
+        if x.get("id") == shot.get("id"):
+            break
+        if x.get("location") == shot.get("location") and x.get("changes"):
+            out.append((x["id"], x["changes"]))
+    return out
+
+
+def wants_stage(s: dict, shot: dict) -> bool:
+    """A change gets a stage master when its location has a staging master and a later shot there has people."""
+    if not shot.get("changes") or not wants_master(s, shot.get("location")):
+        return False
+    shots = s.get("shots", [])
+    i = next(k for k, x in enumerate(shots) if x.get("id") == shot.get("id"))
+    return any(x.get("location") == shot.get("location") and x.get("cast") for x in shots[i + 1:])
+
+
+def stage_path(p: Project, shot: dict | None, location: str | None = None) -> Path:
+    """The stage master after `shot`'s change, or the location's staging master when shot is None."""
+    if shot is None:
+        return p.path("masters", f"{location}.png")
+    return p.path("masters", f"{shot['location']}@{shot['id']}.png")
+
+
+def current_master(p: Project, s: dict, shot: dict) -> Path:
+    """The master the shot is staged from: the stage master of the last change before it, else the staging master."""
+    stage = stage_shot(s, shot)
+    path = stage_path(p, stage, shot.get("location"))
+    return path if stage is None or path.exists() else stage_path(p, None, shot.get("location"))
+
+
+def stage_files(s: dict) -> list[str]:
+    return [f"masters/{x['location']}@{x['id']}.png" for x in s.get("shots", []) if wants_stage(s, x)]
+
+
+def stage_prompt(p: Project, s: dict, shot: dict) -> tuple[str, list[Path]]:
+    cast = _cast_map(p, s)
+    before = stage_path(p, stage_shot(s, shot), shot["location"])
+    entries = [("master", before, "the staging master of this location just before this change (wide view from "
+                "the main camera): copy its camera, framing, room, lighting, people, poses and props exactly, "
+                "except for the change below.", "")]
+    for who in location_cast(s, shot["location"]):
+        c = cast[who]
+        entries.append(("cast", c["path"], f"{c['name']} (character sheet; same face, hair, body and costume; no "
+                        f"hand-held props from the sheet): {c.get('look_en', '')}", f"{c['name']}: {c.get('look_en', '')}"))
+    refs, legend = _fit_refs(entries)
+    loc = next((l for l in s.get("locations", []) if l.get("id") == shot["location"]), {})
+    prompt = "\n".join([
+        s.get("style", ""), "Reference images:", *legend,
+        f"Stage master of this location after shot {shot['id']}: the same wide frame as Image 1 with exactly this "
+        f"lasting change applied, fully completed: {shot['changes']}",
+        "Everything the change does not name stays exactly as in Image 1: walls, furniture and props in the same "
+        "places, every person in the same place, facing and pose. Every later shot of this location copies this "
+        "state, so make the change clearly visible.",
+        *([f"Place: {loc['plate_prompt']}"] if loc.get("plate_prompt") else []),
+        "Photorealistic live-action film still, natural skin texture, cinematic lighting, real people (not 3D, "
+        "not cartoon).", SCALE, NO_TEXT])
+    return prompt, refs
+
+
+def draw_stage(p: Project, s: dict, shot: dict) -> Path:
+    """One change's stage master; the masters it builds on are drawn first when missing."""
+    _ensure_stage(p, s, shot)
+    prompt, refs = stage_prompt(p, s, shot)
+    dst = stage_path(p, shot)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    write(dst.with_suffix(".prompt.txt"), prompt)
+    return _draw(p, f"stage:{shot['location']}@{shot['id']}", prompt, refs, dst)
+
+
+def _ensure_stage(p: Project, s: dict, shot: dict) -> None:
+    """Draw the staging master and the stage masters up to the stage this shot is in, each once."""
+    location = shot.get("location")
+    _ensure_master(p, s, location)
+    if not p.path("masters", f"{location}.png").exists():
+        return
+    for sid, _ in stage_changes(s, shot):
+        x = next(x for x in s["shots"] if x["id"] == sid)
+        dst = stage_path(p, x)
+        if not wants_stage(s, x) or dst.exists():
+            continue
+        with _asset_lock(dst):
+            if not dst.exists():
+                prompt, refs = stage_prompt(p, s, x)
+                write(dst.with_suffix(".prompt.txt"), prompt)
+                _draw(p, f"stage:{location}@{sid}", prompt, refs, dst)
 
 
 def draw_keyframe(p: Project, s: dict, shot: dict) -> Path:
@@ -303,7 +420,7 @@ def draw_keyframe(p: Project, s: dict, shot: dict) -> Path:
         raise ValueError(f"{shot['id']}: add a keyframe_prompt or supply a keyframe image")
     _ensure_plate(p, s, shot.get("location"))
     if shot.get("cast"):
-        _ensure_master(p, s, shot.get("location"))
+        _ensure_stage(p, s, shot)
     prompt, refs = keyframe_prompt(p, s, shot)
     write(p.path("keyframes", f"{shot['id']}.prompt.txt"), prompt)
     return _draw(p, f"keyframe:{shot['id']}", prompt, refs, p.path("keyframes", f"{shot['id']}.png"))
@@ -312,7 +429,8 @@ def draw_keyframe(p: Project, s: dict, shot: dict) -> Path:
 def keyframe_prompt(p: Project, s: dict, shot: dict) -> tuple[str, list[Path]]:
     cast = _cast_map(p, s)
     entries = []
-    master = p.path("masters", f"{shot.get('location')}.png")
+    master = current_master(p, s, shot)
+    changed = stage_changes(s, shot)
     has_master = bool(shot.get("cast")) and master.exists()
     for who in shot.get("cast", []):
         c = cast[who]
@@ -325,8 +443,9 @@ def keyframe_prompt(p: Project, s: dict, shot: dict) -> tuple[str, list[Path]]:
     if plate.exists():
         entries.append(("plate", plate, "the location plate; keep this environment, lighting and colour palette.", ""))
     if has_master:
-        entries.append(("master", master, "the staging master of this location (wide view from the main camera): "
-                        "keep exactly where each person stands, which way they face, their relative heights, and "
+        entries.append(("master", master, ("the stage master of this location as it is now, after the lasting "
+                        "changes listed below" if "@" in master.name else "the staging master of this location")
+                        + " (wide view from the main camera): keep exactly where each person stands, which way they face, their relative heights, and "
                         "where the doors, windows and key props are; it also shows the environment, lighting and "
                         "colour palette to keep; this shot only moves the camera (its own angle, size and framing "
                         "below), the poses, expressions and things in hand come from the shot description, and only "
@@ -334,9 +453,14 @@ def keyframe_prompt(p: Project, s: dict, shot: dict) -> tuple[str, list[Path]]:
     refs, legend = _fit_refs(entries)
     staging = []
     loc = next((l for l in s.get("locations", []) if l.get("id") == shot.get("location")), {})
-    if loc.get("blocking") and shot.get("cast"):
+    if loc.get("blocking") and shot.get("cast") and changed:
+        staging.append(f"Opening staging of this location (left/right as seen from the main camera): {loc['blocking']}")
+    elif loc.get("blocking") and shot.get("cast"):
         staging.append(f"Fixed staging for this location, identical in every shot here (keep left/right sides, facing "
                        f"and relative heights; a reverse angle moves the camera, not the people): {loc['blocking']}")
+    if changed:
+        staging.append("Lasting changes that already happened here; they hold in this shot and never revert: "
+                       + " ".join(f"({n}) after {sid}: {text}" for n, (sid, text) in enumerate(changed, 1)))
     shots = s.get("shots", [])
     i = next((k for k, x in enumerate(shots) if x.get("id") == shot.get("id")), 0)
     if i and shots[i - 1].get("end_state") and shots[i - 1].get("location") == shot.get("location"):
@@ -381,6 +505,10 @@ def images(p: Project, workers: int = 8) -> dict:
     its plate and master exist) and the cover, then the review sheet (review/keyframes.jpg) with all of them."""
     s = p.script()
     jobs = _keyframe_jobs(p, s, None, False)
+    for name in stage_files(s):
+        if not p.path(name).exists():
+            x = next(x for x in s["shots"] if name.endswith(f"@{x['id']}.png"))
+            jobs[f"stage:{x['location']}@{x['id']}"] = lambda x=x: draw_stage(p, s, x) if not stage_path(p, x).exists() else stage_path(p, x)
     if not p.path("cover.png").exists() and s.get("cover"):
         jobs["cover"] = lambda: cover(p)
     results = _parallel(jobs, workers)
@@ -394,6 +522,7 @@ def contact_sheet(p: Project) -> Path:
     s = p.script()
     items = [(p.path("plates", f"{l['id']}.png"), f"plate {l['id']}") for l in s.get("locations", [])]
     items += [(p.path("masters", f"{l['id']}.png"), f"master {l['id']}") for l in s.get("locations", [])]
+    items += [(p.path(n), n.split("/")[1][:-4]) for n in stage_files(s)]
     items += [(p.path("keyframes", f"{x['id']}.png"), x["id"]) for x in s["shots"]]
     items.append((p.path("cover.png"), "cover"))
     have = [(f, label) for f, label in items if f.exists()]
@@ -490,7 +619,8 @@ def shot_action(s: dict, shot: dict) -> str:
         who = names.get(d.get("who")) or d.get("speaker") or "画面中的人"
         when = f"{d['at'][0]:g}–{d['at'][1]:g}秒，" if d.get("at") else ""
         parts.append(f"{when}{who}{d.get('emotion', '')}说：“{d['line']}”")
-    for field, label in (("background", "背景"), ("acting", "表演"), ("end_state", "结束时")):
+    for field, label in (("background", "背景"), ("acting", "表演"), ("end_state", "结束时"),
+                         ("changes", "本镜造成的持久变化，之后一直保持，不复原")):
         if shot.get(field):
             parts.append(f"{label}：{shot[field]}")
     return " ".join(filter(None, parts))
@@ -508,12 +638,29 @@ def reference_images(p: Project, s: dict, shots: list[dict], solo: bool = False)
                        "图里手上拿的东西不用带", False))
     location = shots[0].get("location")
     if location:
-        for folder, text in (("plates", "这个地点的空景，场地布局、陈设、光线和色调都照这张"),
-                             ("masters", "这个地点的站位母版，每个人站在哪、朝哪边、谁高谁矮，门窗和主要道具在哪都照这张，"
-                                         "只出现镜头里写到的人")):
-            path = p.path(folder, f"{location}.png")
-            if path.exists():
-                images.append((path, text, True))
+        staged = any(stage_changes(s, x) or x.get("changes") for x in shots)
+        plate = p.path("plates", f"{location}.png")
+        if plate.exists():
+            images.append((plate, "这个地点的空景，场地布局、陈设、光线和色调都照这张"
+                           + ("（只是开场的布局，后面的变化以状态母版为准）" if staged else ""), True))
+        order = [x["id"] for x in shots]
+        for path in dict.fromkeys(current_master(p, s, x) for x in shots):
+            if not path.exists():
+                continue
+            if "@" not in path.name:
+                text = ("这个地点的站位母版，每个人站在哪、朝哪边、谁高谁矮，门窗和主要道具在哪都照这张，只出现镜头里写到的人"
+                        if not staged else "这个地点开场时的站位母版，每个人站在哪、朝哪边、门窗和主要道具在哪都照这张，"
+                        "只出现镜头里写到的人")
+            else:
+                sid = path.stem.split("@", 1)[1]
+                change = next(x["changes"] for x in s["shots"] if x["id"] == sid)
+                when = (f"镜头{order.index(sid) + 1}之后" if sid in order
+                        else "这段之前" if len(shots) > 1 else "这个镜头之前")
+                users = [k for k, x in enumerate(shots, 1) if current_master(p, s, x) == path]
+                since = f"，镜头{users[0]}起照这张" if len(shots) > 1 else "，照这张"
+                text = (f"{when}的场景状态母版（{change}）{since}：墙、家具、道具和人物的位置都以这张为准，"
+                        "这个变化一直保持，不复原，只出现镜头里写到的人")
+            images.append((path, text, True))
     for k, x in enumerate(shots, 1):
         frame = p.path("keyframes", f"{x['id']}.png")
         if not frame.exists() and solo:
@@ -623,8 +770,15 @@ def group_prompt(p: Project, s: dict, g: dict, images: list | None = None) -> st
     voices = voice_note(s, shots)
     if voices:
         head.append(voices)
+    prior = stage_changes(s, shots[0])
+    inside = [(k, x["changes"]) for k, x in enumerate(shots, 1) if x.get("changes")]
     if loc.get("blocking"):
-        head.append(f"固定站位：{loc['blocking']}")
+        head.append(f"{'开场站位' if prior or inside else '固定站位'}：{loc['blocking']}")
+    if prior or inside:
+        head.append("持久变化：变化一旦发生就一直保持，后面的镜头不复原，切回全景也一样。"
+                    + "".join(f"这段开始前已经{text}。" for _, text in prior)
+                    + "".join(f"镜头{k}结束时{text}，镜头{k + 1}起保持。" if k < len(shots) else f"镜头{k}结束时{text}。"
+                              for k, text in inside))
     if loc.get("background_motion"):
         head.append("这个地点的背景：" + loc["background_motion"])
     body = []
@@ -849,6 +1003,9 @@ def _shoot(p: Project, s: dict, g: dict, force: bool) -> Path | dict:
     frames = [p.path("keyframes", f"{x['id']}.png") for x in shots]
     images = None
     if mode == "reference":
+        for x in shots:      # the stage masters of earlier changes, so no shot falls back to the opening layout
+            if x.get("cast"):
+                _ensure_stage(p, s, x)
         # The opening keyframe is drawn when missing, except for a solo reshoot, which starts from its clip.
         if not frames[0].exists() and first.get("keyframe_prompt") and not (
                 solo and p.path("clips", f"{first['id']}.mp4").exists()):

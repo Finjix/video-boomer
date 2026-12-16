@@ -142,6 +142,59 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("视频的第一帧就是镜头1的第一帧", render.group_prompt(self.p, s, render.clip_groups(s)[0]))
         self.assertEqual(render.needed_keyframes(s), {"A", "D"})
 
+    def test_lasting_changes_get_stage_masters_that_later_shots_follow(self):
+        write(self.p.path("assets", "a.png"), "a")
+        write(self.p.path("brief.json"), dict(self.p.brief, assets=[{"id": "a", "path": str(self.p.path("assets", "a.png"))}]))
+        s = {"cast": [{"id": "a", "asset": "a", "name": "小胖", "look_zh": "胖小伙"}],
+             "locations": [{"id": "L", "plate_prompt": "igloo", "blocking": "两道墙分三间"}],
+             "shots": [shot("A", location="L", cast=["a"], keyframe_prompt="kick", changes="两道墙右移，右屋只剩一半"),
+                       shot("B", location="L", cast=["a"]),
+                       shot("C", location="L", cast=["a"], changes="第二道墙推到隧道口"),
+                       shot("D", location="L", cast=["a"], keyframe_prompt="dog bed"),
+                       shot("E", location="L", cast=["a"], changes="最后一镜的变化没有后续镜头")]}
+        write(self.script, s)
+        self.assertEqual(creative.check(self.p), [])
+        self.assertEqual(render.stage_files(s), ["masters/L@A.png", "masters/L@C.png"])
+        a, b, c, d, e = s["shots"]
+        self.assertIsNone(render.stage_shot(s, a))
+        self.assertEqual([render.stage_shot(s, x)["id"] for x in (b, c, d)], ["A", "A", "C"])
+        drawn = []
+
+        def draw(p, key, prompt, refs, dst):
+            drawn.append((key, [r.name for r in refs], prompt))
+            write(dst, key)
+            return dst
+        with patch.object(render, "_draw", side_effect=draw):
+            render.draw_keyframe(self.p, s, d)
+        # The plate, the staging master and both stages are drawn in order, each from the one before it.
+        self.assertEqual([k for k, _, _ in drawn], ["plate:L", "master:L", "stage:L@A", "stage:L@C", "keyframe:D"])
+        self.assertEqual(drawn[3][1][0], "L@A.png")
+        self.assertIn("第二道墙推到隧道口", drawn[3][2])
+        self.assertEqual(drawn[4][1][-1], "L@C.png")
+        self.assertIn("never revert", drawn[4][2])
+        self.assertIn("after A: 两道墙右移", drawn[4][2])
+        self.assertNotIn("identical in every shot", drawn[4][2])
+
+        write(self.p.path("keyframes", "A.png"), "A")
+        g = render.clip_groups(s)[0]
+        images = render.reference_images(self.p, s, g["shots"])
+        self.assertEqual([path.name for path, _, _ in images],
+                         ["a.png", "L.png", "L.png", "L@A.png", "L@C.png", "A.png", "D.png"])
+        prompt = render.group_prompt(self.p, s, g, images)
+        self.assertIn("图3是这个地点开场时的站位母版", prompt)
+        self.assertIn("图4是镜头1之后的场景状态母版（两道墙右移，右屋只剩一半），镜头2起照这张", prompt)
+        self.assertIn("图5是镜头3之后的场景状态母版（第二道墙推到隧道口），镜头4起照这张", prompt)
+        self.assertIn("开场站位：两道墙分三间", prompt)
+        self.assertIn("镜头1结束时两道墙右移，右屋只剩一半，镜头2起保持。", prompt)
+        self.assertIn("不复原", prompt)
+        # A later solo take starts from the latest stage, not the opening layout.
+        solo = render.reference_images(self.p, s, [d])
+        self.assertEqual([path.name for path, _, _ in solo], ["a.png", "L.png", "L@C.png", "D.png"])
+        self.assertIn("这个镜头之前的场景状态母版", render.video_prompt(self.p, s, d, solo))
+        self.assertIn("masters/L@C.png", listen.reference_files(self.p))
+        write(self.script, dict(s, shots=[dict(a, changes=" ")] + s["shots"][1:]))
+        self.assertIn("changes must describe", " ".join(creative.check(self.p)))
+
     def test_scale_in_master_keyframe_and_cover(self):
         scene = {"id": "L"}
         first = shot("A", location="L", keyframe_prompt="A seated man")

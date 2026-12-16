@@ -77,6 +77,10 @@ def check(p: Project) -> list[str]:
                 errors.append(f"{sid}: {key} must be a positive number")
             elif key == "gen_seconds" and not (render.GEN_MIN_SECONDS <= value <= render.GEN_MAX_SECONDS and int(value) == value):
                 errors.append(f"{sid}: gen_seconds must be a whole number from {render.GEN_MIN_SECONDS} to {render.GEN_MAX_SECONDS}")
+        if "changes" in x and (not isinstance(x["changes"], str) or not x["changes"].strip()):
+            errors.append(f"{sid}: changes must describe the lasting change in words")
+        if x.get("changes") and not x.get("location"):
+            errors.append(f"{sid}: changes need a location")
         if x.get("mode", "reference") not in ("frames", "reference"):
             errors.append(f"{sid}: unknown mode {x['mode']}")
     if not errors:
