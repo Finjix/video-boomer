@@ -101,7 +101,7 @@ class WorkflowTest(unittest.TestCase):
                 self.assertIn("dialogue at", " ".join(creative.check(self.p)))
 
     def test_group_plan_does_not_shorten_long_dialogue(self):
-        s = {"shots": [shot("A", "一" * 28), shot("B", window=22), shot("C"), shot("D", solo=True, gen_seconds=5)]}
+        s = {"shots": [shot("A", "一" * 28), shot("B", window=21.5), shot("C"), shot("D", solo=True, gen_seconds=5)]}
         groups = render.clip_groups(s)
         self.assertEqual([g["id"] for g in groups], ["A-B", "C", "D"])
         self.assertEqual(render.needed_keyframes(s), {"A", "C", "D"})

@@ -41,7 +41,8 @@ TARGET_CPS = 4.8               # characters per second of dialogue, excluding ga
 MAX_SPEED = 1.55               # automatic speed ceiling, including FINAL_SPEED
 POST = 0.25                    # at least this much after the voice dies away before a cut (when the clip has it)
 HEAD_KEEP = 0.5                # dialogue shots are not trimmed unless they hold more than this before the first word,
-TAIL_KEEP = 0.5                # ... or more than this after the last one (the reaction plays out, the word is never cut)
+TAIL_KEEP = 1.0                # ... or more than this after the last one: the reaction or action plays out (a frozen
+                               # tail is still cut at the last moving frame; Magi-2 froze its tails, so this was 0.5)
 MOVE_ROOM = 1.0                # ... before the first word when the script gives the shot a camera move (it plays first)
 AUDIO_TAIL = 0.3               # L-cut: a shot's sound may run this far past its picture, fading under the next shot
 
