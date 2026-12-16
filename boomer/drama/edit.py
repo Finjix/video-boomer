@@ -158,6 +158,7 @@ def build_edl(p: Project) -> dict:
         else:
             a = min(max(first, _num(qa.get("best_in"), first)), max(0.0, still_end - 1 / FPS))
             b = min(still_end, a + target)
+        a, b = one_side_of_cuts(sid, a, b, motion.get("cuts", []), voice)
         base = {"id": sid, "clip": f"clips/{sid}.mp4", "in": a, "out": b, "speed": speed,
                 "audio_end": dur, "voice": voice, "motion": motion, "music": shot.get("music", "suspense"),
                 "qa": {"status": status, "matches_script": qa.get("matches_script"), "audio_issues": issues}}
@@ -178,6 +179,10 @@ def build_edl(p: Project) -> dict:
             row["in"], row["out"] = _q(max(0, row["in"])), _q(min(row["out"], dur))
             if row["in"] >= row["out"] or row["speed"] <= 0:
                 raise ValueError(f"{row['id']}: invalid trim or speed, check review/edl_overrides.json")
+            crossed = [c for c in motion.get("cuts", []) if row["in"] + 1e-3 < c < row["out"] - 1e-3]
+            if crossed:
+                print(f"warning: {row['id']}: the trim {row['in']:.2f}-{row['out']:.2f}s crosses a hard cut inside the "
+                      f"clip at {crossed}s (a few frames of another composition read as a jump) -- move in/out to one side")
             talk = sum(max(0, min(l["end"], row["out"]) - max(l["start"], row["in"])) for l in lines)
             row["qa"] = dict(base["qa"], speech_seconds=round(talk, 4))
             subs = []
@@ -208,6 +213,23 @@ def build_edl(p: Project) -> dict:
     edl["bgm"] = plan_bgm(p, edl)
     write(p.path("edl.json"), edl)
     return edl
+
+
+def one_side_of_cuts(sid: str, a: float, b: float, cuts: list[float], voice: list | None) -> tuple[float, float]:
+    """Keep the trim [a, b] on one side of every hard cut inside the clip. A generation sometimes cuts on its own
+    near its end, or a group split misses a cut by a few frames; those frames of another composition read as the
+    picture jumping. The side with more of the line wins (more of the shot when nobody speaks); a word that runs
+    past the cut is still heard through the L-cut tail."""
+    for c in sorted(cuts):
+        if not a + 1e-3 < c < b - 1e-3:
+            continue
+        lo, hi = voice or (a, b)
+        before, after = max(0.0, min(hi, c) - max(lo, a)), max(0.0, min(hi, b) - max(lo, c))
+        if voice and lo < c < hi:
+            print(f"warning: {sid}: hard cut inside the line at {c:.2f}s ({lo:.2f}-{hi:.2f}s) -- the cut keeps the "
+                  f"{'start' if before >= after else 'end'}; listen to it, reshoot the shot if a word is lost")
+        a, b = (a, c) if before >= after else (c, b)
+    return a, b
 
 
 def total_seconds(edl: dict) -> float:
@@ -552,17 +574,26 @@ def render(p: Project, out_name: str | None = None) -> Path:
 
 
 def check_cuts(p: Project, path: Path | None = None) -> list[str]:
-    """Still (repeated) frames in the last 4 frames before any cut: the stutter viewers notice right before a cut."""
+    """Still (repeated) frames in the last 4 frames before any cut: the stutter viewers notice right before a cut.
+    And hard cuts that are not edit points: a few frames of another composition inside a shot read as a jump."""
     edl = read(p.path("edl.json"))
     path = path or p.path("final", f"{p.name}_{p.brief['aspect'].replace(':', 'x')}.mp4")
     diffs = media.motion(path)
     t, problems = (1 / FPS if edl.get("cover_frame") else 0.0), []
-    for r in edl["shots"][:-1]:
-        t += span(r)
-        k = round(t * FPS)
+    bounds = [round(t * FPS)]
+    for r in edl["shots"]:
+        bounds.append(round((t := t + span(r)) * FPS))
+        if r is edl["shots"][-1]:
+            break
+        k = bounds[-1]
         tail = diffs[max(0, k - 4):k]
         if tail and min(tail) < 0.3:
             problems.append(f"{r['id']}: still frame before the cut at {t:.2f}s (diffs {[round(x, 2) for x in tail]})")
+    for i in media.cut_peaks(diffs):
+        k = next((k for k in range(1, len(bounds)) if i < bounds[k]), None)
+        if k is not None and all(abs(i - b) > 1 for b in bounds):
+            problems.append(f"{edl['shots'][k - 1]['id']}: hard cut inside the shot at {i / FPS:.2f}s -- a few frames of "
+                            f"another composition read as a jump; trim the shot to one side of it")
     return problems
 
 

@@ -47,6 +47,27 @@ class TimingTest(unittest.TestCase):
             with patch.object(media, "motion", return_value=diffs), patch.object(media, "fps", return_value=24):
                 self.assertEqual(media.motion_stats(Path("clip.mp4"))["dedup"], expected)
 
+    def test_trim_stays_on_one_side_of_a_hard_cut(self):
+        with redirect_stdout(io.StringIO()) as out:
+            # the line ends just past a cut 0.2 s before the clip's end (S08 of a 27 s group): keep the shot, drop the jump
+            self.assertEqual(edit.one_side_of_cuts("S08", 0.2, 3.08, [2.875], [1.2, 3.04]), (0.2, 2.875))
+            self.assertEqual(edit.one_side_of_cuts("S08", 0.0, 3.0, [0.25], [0.8, 2.5]), (0.25, 3.0))
+            self.assertEqual(edit.one_side_of_cuts("S08", 0.0, 3.0, [0.0, 3.0, 4.0], None), (0.0, 3.0))
+            self.assertEqual(edit.one_side_of_cuts("S08", 0.0, 3.0, [2.0], None), (0.0, 2.0))
+        self.assertIn("inside the line", out.getvalue())
+
+    def test_final_check_reports_a_hard_cut_inside_a_shot(self):
+        diffs = [1.0] * 96
+        diffs[48] = diffs[70] = 40.0            # the edit point at 2 s, and a stray cut at 2.92 s inside S02
+        with tempfile.TemporaryDirectory() as d:
+            p = Project(Path(d))
+            write(p.path("edl.json"), {"shots": [{"id": "S01", "in": 0, "out": 2, "speed": 1},
+                                                 {"id": "S02", "in": 0, "out": 2, "speed": 1}]})
+            with patch.object(media, "motion", return_value=diffs):
+                problems = edit.check_cuts(p, Path("final.mp4"))
+        self.assertEqual(len(problems), 1)
+        self.assertTrue(problems[0].startswith("S02: hard cut inside the shot at 2.92s"))
+
     def test_only_manual_lines_override_draft(self):
         draft = [{"text": "抬手", "start": 0, "end": 1.1}]
         self.assertEqual(dialogue.lines({"draft_lines": draft}), draft)
@@ -158,6 +179,12 @@ class LocalReviewTest(unittest.TestCase):
             row = edit.build_edl(self.p)["shots"][0]
         self.assertEqual(row["subs"][0]["text"], "听见了吗")
         self.assertEqual(row["qa"]["audio_issues"], [])
+
+    def test_edl_cuts_before_a_hard_cut_near_the_clip_end(self):
+        self.mock_media("motion_stats", return_value={"start": 0.4, "end": 3.0, "dedup": False, "fps": 24, "cuts": [2.0]})
+        row = edit.build_edl(self.p)["shots"][0]
+        self.assertLessEqual(row["out"], 2.0)
+        self.assertIn("无尽冬日", row["subs"][0]["text"])
 
     def test_keep_and_speed_override_survive_rebuild(self):
         write(self.p.path("review", "edl_overrides.json"), {"S01": {"keep": [0, 2.75], "speed": 1.05}})

@@ -257,12 +257,34 @@ def fps(src: Path) -> float:
     return num / den
 
 
+CUT_DIFF = 12.0        # media.motion (luma difference at 320 px) of a hard cut; motion inside a shot stays far lower
+CUT_RISE = 3.0         # ... a cut stands this many times above the motion of the calmer side of it
+CUT_OVER = 1.5         # ... and this many times above the busier side (a fast push can open the next shot)
+
+
+def cut_peaks(diffs: list[float]) -> list[int]:
+    """Frames that open a hard cut: a frame difference of at least CUT_DIFF, the highest within 3 frames, and
+    above the median motion of the 6 frames on each side (CUT_RISE x the calmer side, CUT_OVER x the busier one,
+    since the next shot may open on a fast push). The baseline is local, not the clip's median: in a long
+    group with fast camera moves the clip median runs high, and a 5x-median rule missed a real cut (diff 30 at 9.9 s
+    of a 22 s group)."""
+    peaks = []
+    for i in range(1, len(diffs)):
+        d = diffs[i]
+        if d < CUT_DIFF or d < max(diffs[max(1, i - 3):i + 4]):
+            continue
+        sides = [sorted(w)[len(w) // 2] if w else 0.0 for w in (diffs[max(1, i - 6):i], diffs[i + 2:i + 8])]
+        if d >= CUT_RISE * min(sides) and d >= CUT_OVER * max(sides):
+            peaks.append(i)
+    return peaks
+
+
 def motion_stats(src: Path) -> dict:
-    """One scan for motion bounds and the periodic repeats seen in reference-mode video."""
+    """One scan for motion bounds, hard cuts and the periodic repeats seen in reference-mode video."""
     diffs = motion(src)
     rate = fps(src)
     if len(diffs) < 4:
-        return {"start": 0.0, "end": duration(src), "dedup": False, "fps": rate}
+        return {"start": 0.0, "end": duration(src), "dedup": False, "fps": rate, "cuts": []}
     body = sorted(diffs[1:])
     still = max(0.6, 0.15 * body[len(body) // 2])
     moving = [i for i, d in enumerate(diffs[1:], 1) if d >= still]
@@ -272,4 +294,7 @@ def motion_stats(src: Path) -> dict:
     return {"start": round((moving[0] - 1) / rate, 3) if moving else 0.0,
             "end": round(((moving[-1] + 1) if moving else len(diffs)) / rate, 3),
             "dedup": len(repeated) > 0.1 * len(body) and periodic >= len(repeated) / 2,
-            "fps": rate}
+            "fps": rate,
+            # hard cuts inside the clip: where a new composition starts (the model cut on its own, or the group
+            # split missed a cut); the edit keeps each shot on one side of them
+            "cuts": [round(i / rate, 3) for i in cut_peaks(diffs)]}

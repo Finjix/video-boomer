@@ -687,7 +687,7 @@ def split_group(p: Project, g: dict, src: Path) -> dict:
     fps = media.fps(src)
     diffs = media.motion(src)
     n_frames = len(diffs)
-    peaks = cut_peaks(diffs)
+    peaks = media.cut_peaks(diffs)
     if n_frames < len(shots):
         raise ValueError(f"{g['id']}: only {n_frames} frames for {len(shots)} shots")
     cuts, report = [0], []
@@ -730,28 +730,6 @@ def split_group(p: Project, g: dict, src: Path) -> dict:
             "cuts": report, "extra_cuts": extra}
     write(p.path("clips", "groups", f"{g['id']}.json"), info)
     return info
-
-
-CUT_DIFF = 12.0        # media.motion (luma difference at 320 px) of a hard cut; motion inside a shot stays far lower
-CUT_RISE = 3.0         # ... a cut stands this many times above the motion of the calmer side of it
-CUT_OVER = 1.5         # ... and this many times above the busier side (a fast push can open the next shot)
-
-
-def cut_peaks(diffs: list[float]) -> list[int]:
-    """Frames that open a hard cut: a frame difference of at least CUT_DIFF, the highest within 3 frames, and
-    above the median motion of the 6 frames on each side (CUT_RISE x the calmer side, CUT_OVER x the busier one,
-    since the next shot may open on a fast push). The baseline is local, not the clip's median: in a long
-    group with fast camera moves the clip median runs high, and a 5x-median rule missed a real cut (diff 30 at 9.9 s
-    of a 22 s group)."""
-    peaks = []
-    for i in range(1, len(diffs)):
-        d = diffs[i]
-        if d < CUT_DIFF or d < max(diffs[max(1, i - 3):i + 4]):
-            continue
-        sides = [sorted(w)[len(w) // 2] if w else 0.0 for w in (diffs[max(1, i - 6):i], diffs[i + 2:i + 8])]
-        if d >= CUT_RISE * min(sides) and d >= CUT_OVER * max(sides):
-            peaks.append(i)
-    return peaks
 
 
 def _discard_review(clip: Path) -> None:
