@@ -557,12 +557,11 @@ def cover(p: Project, force: bool = False) -> Path:
 GEN_MIN_SECONDS, GEN_MAX_SECONDS = 2, 30
 GROUP_MAX_SECONDS = 30
 
-# HappyWan takes run in 参考图片 mode unless a group or shot asks for "frames": the take is given the people's
-# character sheets (three views and a face), the location's plate and staging master and the keyframes it has, all
-# named in the prompt, and keeps to them from start to end. 首尾帧 mode ("frames") only fixes the opening frame, so
-# later shots of a long group drift to another place or costume.
-DEFAULT_MODE = "reference"
-MODES = ("reference", "frames")
+# Every HappyWan take runs in 参考图片 mode: the take is given the people's character sheets (three views and a face),
+# the location's plate and staging master and the keyframes it has, all named in the prompt, and keeps to them from
+# start to end. The first-frame mode is not used: it starts the take on the drawn keyframe's pixels, and the take
+# keeps that image's over-sharp, noisy look, so the shot's look jumps against the rest of the film.
+NO_MODE = "首帧模式已停用，所有片段都用参考图片模式，删掉 mode 字段（要单拍写 \"solo\": true）"
 
 
 def _spoken_seconds(shot: dict) -> float:
@@ -627,7 +626,7 @@ def shot_action(s: dict, shot: dict) -> str:
 
 
 def reference_images(p: Project, s: dict, shots: list[dict], solo: bool = False) -> list[tuple[Path, str, bool]]:
-    """A reference-mode take's images in upload order: (path, what the prompt calls it, whether it was generated and
+    """A take's images in upload order: (path, what the prompt calls it, whether it was generated and
     so needs a viewer's note). The people's character sheets come first, then the location's plate and staging
     master, then each shot's keyframe; a solo reshoot without one uses its current clip's opening."""
     cast = _cast_map(p, {"cast": [c for c in s.get("cast", []) if c.get("asset")]})
@@ -679,9 +678,7 @@ def reference_legend(images: list[tuple[Path, str, bool]]) -> str:
 
 def video_prompt(p: Project, s: dict, shot: dict, images: list | None = None) -> str:
     """The prompt of a shot generated alone; `images` are its reference images (reference_images)."""
-    parts = []
-    if shot.get("mode", DEFAULT_MODE) == "reference":
-        parts.append(reference_legend(reference_images(p, s, [shot]) if images is None else images))
+    parts = [reference_legend(reference_images(p, s, [shot]) if images is None else images)]
     loc = next((l for l in s.get("locations", []) if l.get("id") == shot.get("location")), {})
     if not shot.get("background") and loc.get("background_motion"):
         parts.append(loc["background_motion"])
@@ -702,10 +699,10 @@ def one_take(shot: dict) -> bool:
 
 
 def clip_groups(s: dict) -> list[dict]:
-    """[{"id", "shots": [shot dicts], "mode"}] in script order. The script may list them itself
-    ("clip_groups": [["S01", "S02"], {"shots": ["S03", "S04"], "mode": "frames"}, ...]; unlisted shots go alone);
+    """[{"id", "shots": [shot dicts]}] in script order. The script may list them itself
+    ("clip_groups": [["S01", "S02"], {"shots": ["S03", "S04"]}, ...]; unlisted shots go alone);
     otherwise consecutive shots in the same location join up to GROUP_MAX_SECONDS. A shot with
-    "solo": true, a "mode" other than DEFAULT_MODE or timed lines (one_take) is generated alone."""
+    "solo": true or timed lines (one_take) is generated alone."""
     shots = s.get("shots", [])
     by_id = {x["id"]: x for x in shots}
     groups = []
@@ -713,26 +710,24 @@ def clip_groups(s: dict) -> list[dict]:
         listed = {}
         for g in s["clip_groups"]:
             ids = list(g) if isinstance(g, list) else list(g.get("shots", []))
-            mode = DEFAULT_MODE if isinstance(g, list) else g.get("mode", DEFAULT_MODE)
             for sid in ids:
-                listed[sid] = (tuple(ids), mode)
+                listed[sid] = tuple(ids)
         seen = set()
         for x in shots:
-            ids, mode = listed.get(x["id"], ((x["id"],), x.get("mode", DEFAULT_MODE)))
+            ids = listed.get(x["id"], (x["id"],))
             if ids in seen:
                 continue
             seen.add(ids)
-            groups.append({"shots": [by_id[i] for i in ids], "mode": mode})
+            groups.append({"shots": [by_id[i] for i in ids]})
     else:
         for x in shots:
-            mode = x.get("mode", DEFAULT_MODE)
-            alone = bool(x.get("solo")) or mode != DEFAULT_MODE or one_take(x)
+            alone = bool(x.get("solo")) or one_take(x)
             g = groups[-1] if groups else None
             if (g and not alone and not g["alone"] and x.get("location") == g["shots"][0].get("location")
                     and sum(map(shot_window, g["shots"])) + shot_window(x) <= GROUP_MAX_SECONDS):
                 g["shots"].append(x)
             else:
-                groups.append({"shots": [x], "mode": mode, "alone": alone})
+                groups.append({"shots": [x], "alone": alone})
     for g in groups:
         g.pop("alone", None)
         ids = [x["id"] for x in g["shots"]]
@@ -757,16 +752,13 @@ def group_timing(shots: list[dict]) -> tuple[int, list[tuple[float, float]]]:
 
 def group_prompt(p: Project, s: dict, g: dict, images: list | None = None) -> str:
     """One prompt for several shots: the shared space first, then each shot with its time, size, move, action and
-    lines; `images` are a reference-mode group's reference images (reference_images)."""
+    lines; `images` are the group's reference images (reference_images)."""
     shots = g["shots"]
     total, spans = group_timing(shots)
     loc = next((l for l in s.get("locations", []) if l.get("id") == shots[0].get("location")), {})
     head = [f"{total} 秒连续短剧，共 {len(shots)} 镜，按标注时间硬切。"
             "同一场景连续拍摄，机位变化时人物站位、衣着、光线和道具状态接得上。"]
-    if g["mode"] == "reference":
-        head.append(reference_legend(reference_images(p, s, shots) if images is None else images))
-    else:
-        head.append("视频的第一帧就是镜头1的第一帧。")
+    head.append(reference_legend(reference_images(p, s, shots) if images is None else images))
     voices = voice_note(s, shots)
     if voices:
         head.append(voices)
@@ -799,8 +791,8 @@ def group_problems(s: dict) -> list[str]:
         if not ids:
             problems.append("empty clip group")
             continue
-        if isinstance(g, dict) and g.get("mode", DEFAULT_MODE) not in MODES:
-            problems.append(f"clip group {ids}: unknown mode {g['mode']}")
+        if isinstance(g, dict) and "mode" in g:
+            problems.append(f"clip group {ids}: {NO_MODE}")
         if seen.intersection(ids) or len(set(ids)) != len(ids):
             problems.append(f"clip group {ids}: shot listed twice")
         seen.update(ids)
@@ -823,13 +815,12 @@ def group_problems(s: dict) -> list[str]:
 
 
 def needed_keyframes(s: dict) -> set:
-    """Shots whose keyframe a clip uses: the first shot of every group, and in a reference group also each later
-    shot that has its own keyframe_prompt (a composition worth pinning)."""
+    """Shots whose keyframe a clip uses: the first shot of every group, and each later shot that has its own
+    keyframe_prompt (a composition worth pinning)."""
     out = set()
     for g in clip_groups(s):
         out.add(g["shots"][0]["id"])
-        if g["mode"] == "reference":
-            out |= {x["id"] for x in g["shots"][1:] if x.get("keyframe_prompt")}
+        out |= {x["id"] for x in g["shots"][1:] if x.get("keyframe_prompt")}
     return out
 
 
@@ -880,7 +871,7 @@ def split_group(p: Project, g: dict, src: Path) -> dict:
                                                         "start": round(a / fps, 3), "end": round(b / fps, 3)})
     with cf.ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(cut, range(len(shots)), shots))
-    info = {"id": g["id"], "shots": [x["id"] for x in shots], "mode": g["mode"], "seconds": total, "planned": spans,
+    info = {"id": g["id"], "shots": [x["id"] for x in shots], "seconds": total, "planned": spans,
             "cuts": report, "extra_cuts": extra}
     write(p.path("clips", "groups", f"{g['id']}.json"), info)
     return info
@@ -896,10 +887,7 @@ QA_WORKERS = 6      # local FFmpeg work per landed group; only the remote genera
 
 
 def _selected_groups(p: Project, s: dict, only: list[str] | None, solo: bool) -> list[dict]:
-    # a solo re-shoot keeps the mode of the group the shot belongs to
-    modes = {x["id"]: g["mode"] for g in clip_groups(s) for x in g["shots"]}
-    groups = ([{"id": x["id"], "shots": [x], "mode": modes[x["id"]]} for x in s["shots"]]
-              if solo else clip_groups(s))
+    groups = [{"id": x["id"], "shots": [x]} for x in s["shots"]] if solo else clip_groups(s)
     selected = set(only or [])
     return [g for g in groups if not selected or any(x["id"] in selected for x in g["shots"])]
 
@@ -994,34 +982,27 @@ def check_references(p: Project, location: str | None, frames: list[Path]) -> No
 def _shoot(p: Project, s: dict, g: dict, force: bool) -> Path | dict:
     """Submit a single shot or a timed group with the same resume and download semantics."""
     from lumos_api import lumos
-    shots, mode = g["shots"], g["mode"]
+    shots = g["shots"]
     solo = len(shots) == 1
     seconds, _ = group_timing(shots)
     if not GEN_MIN_SECONDS <= seconds <= GEN_MAX_SECONDS:
         raise ValueError(f"{g['id']}: {seconds}s is outside the {GEN_MIN_SECONDS}–{GEN_MAX_SECONDS}s generation range")
-    first = dict(shots[0], mode=mode)
-    frames = [p.path("keyframes", f"{x['id']}.png") for x in shots]
-    images = None
-    if mode == "reference":
-        for x in shots:      # the stage masters of earlier changes, so no shot falls back to the opening layout
-            if x.get("cast"):
-                _ensure_stage(p, s, x)
-        # The opening keyframe is drawn when missing, except for a solo reshoot, which starts from its clip.
-        if not frames[0].exists() and first.get("keyframe_prompt") and not (
-                solo and p.path("clips", f"{first['id']}.mp4").exists()):
-            draw_keyframe(p, s, first)
+    first = shots[0]
+    for x in shots:      # the stage masters of earlier changes, so no shot falls back to the opening layout
+        if x.get("cast"):
+            _ensure_stage(p, s, x)
+    # The opening keyframe is drawn when missing, except for a solo reshoot, which starts from its clip.
+    if not p.path("keyframes", f"{first['id']}.png").exists() and first.get("keyframe_prompt") and not (
+            solo and p.path("clips", f"{first['id']}.mp4").exists()):
+        draw_keyframe(p, s, first)
+    images = reference_images(p, s, shots, solo)
+    if not images:
+        draw_keyframe(p, s, first)      # without a keyframe_prompt this says what to add
         images = reference_images(p, s, shots, solo)
-        if not images:
-            draw_keyframe(p, s, first)      # without a keyframe_prompt this says what to add
-            images = reference_images(p, s, shots, solo)
-        if len(images) > lumos.HAPPYWAN_LIMITS["images"]:
-            raise ValueError(f"{g['id']}: too many reference images, split this group")
-        refs = [path for path, _, _ in images]
-        generated = [path for path, _, made in images if made]
-    else:
-        # A solo reshoot inside a group can reuse the actual take's opening, preserving its blocking.
-        image = frames[0] if frames[0].exists() else opening_frame(p, first["id"]) if solo else None
-        generated = refs = [image or draw_keyframe(p, s, first)]
+    if len(images) > lumos.HAPPYWAN_LIMITS["images"]:
+        raise ValueError(f"{g['id']}: too many reference images, split this group")
+    refs = [path for path, _, _ in images]
+    generated = [path for path, _, made in images if made]
 
     prompt = video_prompt(p, s, first, images) if solo else group_prompt(p, s, g, images)
     folder = p.path("clips") if solo else p.path("clips", "groups")
@@ -1033,11 +1014,9 @@ def _shoot(p: Project, s: dict, g: dict, force: bool) -> Path | dict:
         # Resuming an existing job never calls submit, even for projects made before reference review.
         check_references(p, first.get("location"), generated)
         uploaded = [_upload(r, "image-to-video") for r in refs]
-        if mode == "reference":
-            return lumos.submit_happywan_reference(prompt, uploaded, duration=seconds, aspect_ratio=aspect)
-        return lumos.submit_happywan_frames(uploaded[0], None, prompt, duration=seconds, aspect_ratio=aspect)
+        return lumos.submit_happywan_reference(prompt, uploaded, duration=seconds, aspect_ratio=aspect)
 
-    fp = _fingerprint(prompt, seconds, mode, aspect, *(_content(r) for r in refs))
+    fp = _fingerprint(prompt, seconds, "reference", aspect, *(_content(r) for r in refs))
     _wait_download(p, f"clip:{g['id']}", submit, dst, fingerprint=fp, reroll=force)
     if not solo:
         return split_group(p, g, dst)

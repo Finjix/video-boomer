@@ -341,7 +341,7 @@ def main() -> None:
     elif a.cmd == "groups":
         for g in render.clip_groups(p.script()):
             total, spans = render.group_timing(g["shots"])
-            print(f"{g['id']:8} {g['mode']:9} {total:2d}s  " + "  ".join(
+            print(f"{g['id']:8} {total:2d}s  " + "  ".join(
                 f"{x['id']} {a:g}-{b:g}" for x, (a, b) in zip(g["shots"], spans)))
 
 

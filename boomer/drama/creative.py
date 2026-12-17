@@ -81,8 +81,8 @@ def check(p: Project) -> list[str]:
             errors.append(f"{sid}: changes must describe the lasting change in words")
         if x.get("changes") and not x.get("location"):
             errors.append(f"{sid}: changes need a location")
-        if x.get("mode", "reference") not in ("frames", "reference"):
-            errors.append(f"{sid}: unknown mode {x['mode']}")
+        if "mode" in x:
+            errors.append(f"{sid}: {render.NO_MODE}")
     if not errors:
         errors += render.group_problems(s)
         errors += variant_problems(p)

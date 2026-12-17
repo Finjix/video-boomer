@@ -115,7 +115,7 @@ class MediaTest(unittest.TestCase):
                "color=white:size=160x90:rate=24:d=1.75[b];[a][b]concat=n=2:v=1:a=0",
                "-f", "lavfi", "-i", "sine=f=400:r=44100:d=4", "-c:v", "libx264", "-c:a", "aac", source)
         write(self.first.with_suffix(".qa.json"), {"matches_script": True})
-        group = {"id": "S01-S02", "mode": "frames", "shots": [dict(s, window=2) for s in self.shots]}
+        group = {"id": "S01-S02", "shots": [dict(s, window=2) for s in self.shots]}
         result = render.split_group(self.p, group, source)
         self.assertEqual(result["cuts"][0]["found"], 2.25)
         self.assertEqual([len(media.motion(clip)) for clip in (self.first, self.second)], [54, 42])
@@ -189,7 +189,6 @@ class MediaTest(unittest.TestCase):
             self.assertIsNone(take["qa:S02"]["matches_script"])
             self.assertEqual(api.submit_happywan_reference.call_count, 2)
             self.assertIn("图2是这个镜头开头的构图", api.submit_happywan_reference.call_args.args[0])
-            api.submit_happywan_frames.assert_not_called()
             self.assertEqual(generate.call_count, 3)
 
     def test_local_ear_hears_blind_and_records_only_current_takes(self):

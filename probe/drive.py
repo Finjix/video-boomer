@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """Drive a Lumos video page headlessly with the stored login and record the (blocked) submit body.
 
-Usage: drive.py <page-path> <out-prefix> [--image a.png ...] [--frames first.png last.png] [--video v.mp4] [--duration N]
+Usage: drive.py <page-path> <out-prefix> [--image a.png ...] [--video v.mp4] [--duration N]
 Uploads go through for real (they cost nothing); POST /generations/<kind> is answered locally, never sent.
 """
 import argparse
@@ -15,7 +15,7 @@ from playwright.sync_api import sync_playwright
 
 ap = argparse.ArgumentParser()
 ap.add_argument("path"); ap.add_argument("out")
-ap.add_argument("--image", nargs="*", default=[]); ap.add_argument("--frames", nargs=2)
+ap.add_argument("--image", nargs="*", default=[])
 ap.add_argument("--audio", nargs="*", default=[]); ap.add_argument("--video", nargs="*", default=[])
 ap.add_argument("--prompt", default="一只橘猫在窗台上伸懒腰，阳光洒进房间")
 ap.add_argument("--submit", default="创建视频")
@@ -58,10 +58,6 @@ with sync_playwright() as p:
     if args.video: put(args.video, "video")
     if args.image: put(args.image, "image")
     if args.audio: put(args.audio, "audio")
-    if args.frames:
-        imgs = [i for i in range(inputs.count()) if "image" in (inputs.nth(i).get_attribute("accept") or "")]
-        for idx, f in zip(imgs, args.frames):
-            inputs.nth(idx).set_input_files(f); page.wait_for_timeout(6000)
     box = page.locator("[contenteditable=true], textarea").first
     box.click(); page.keyboard.type(args.prompt)
     page.wait_for_timeout(500)

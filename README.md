@@ -80,7 +80,6 @@ python -m boomer.drama final demo demo_v --rebuild
 ```powershell
 python -m boomer v2v "提示词" --video src.mp4 --duration 5 --aspect 9:16 --mode reference
 python -m boomer i2v "提示词" --image a.png b.png --audio voice.mp3
-python -m boomer frames first.png last.png --prompt "提示词"
 python -m boomer image "提示词" --image ref.png --aspect 9:16 --out out.png
 python -m boomer status <generation_id>
 ```

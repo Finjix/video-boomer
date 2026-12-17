@@ -120,9 +120,9 @@ class WorkflowTest(unittest.TestCase):
              "shots": [shot("A", location="L", cast=["a"], keyframe_prompt="open"),
                        shot("B", location="L", cast=["a", "b", "c"]),
                        shot("C", location="L", cast=["b"], keyframe_prompt="pinned"),
-                       shot("D", location="L", mode="frames", keyframe_prompt="first frame")]}
+                       shot("D", location="L", solo=True, keyframe_prompt="first frame")]}
         groups = render.clip_groups(s)
-        self.assertEqual([(g["id"], g["mode"]) for g in groups], [("A-C", "reference"), ("D", "frames")])
+        self.assertEqual([g["id"] for g in groups], ["A-C", "D"])
         self.assertEqual(render.needed_keyframes(s), {"A", "C", "D"})
         for name in ("plates/L.png", "masters/L.png", "keyframes/A.png", "keyframes/C.png"):
             write(self.p.path(name), name)
@@ -138,9 +138,8 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("图4是这个地点的站位母版", prompt)
         self.assertIn("图5是镜头1的构图；图6是镜头3的构图。", prompt)
         self.assertNotIn("第一帧", prompt)
-        s["clip_groups"] = [{"shots": ["A", "B", "C"], "mode": "frames"}]
-        self.assertIn("视频的第一帧就是镜头1的第一帧", render.group_prompt(self.p, s, render.clip_groups(s)[0]))
-        self.assertEqual(render.needed_keyframes(s), {"A", "D"})
+        s["clip_groups"] = [{"shots": ["A", "B", "C"]}]
+        self.assertEqual(render.needed_keyframes(s), {"A", "C", "D"})
 
     def test_lasting_changes_get_stage_masters_that_later_shots_follow(self):
         write(self.p.path("assets", "a.png"), "a")
@@ -292,12 +291,14 @@ class WorkflowTest(unittest.TestCase):
         group = render.clip_groups(plain)[0]
         self.assertNotIn("镜头一直不切", render.group_prompt(self.p, plain, group, images=[]))
 
-    def test_solo_reshoot_keeps_its_group_mode(self):
-        s = {"shots": [shot("A"), shot("B")], "clip_groups": [{"shots": ["A", "B"], "mode": "frames"}]}
-        write(self.script, s)
-        with patch.object(render, "_shoot", return_value="ok") as shoot:
-            render.clips(self.p, only=["B"], force=True, solo=True, check=False)
-        self.assertEqual(shoot.call_args.args[2]["mode"], "frames")
+    def test_first_frame_mode_is_rejected(self):
+        # A take started from a drawn keyframe keeps that image's look, which jumps against the other shots.
+        for s in ({"shots": [shot("A"), dict(shot("B"), mode="frames")]},
+                  {"shots": [shot("A"), shot("B")], "clip_groups": [{"shots": ["A", "B"], "mode": "frames"}]}):
+            with self.subTest(s=s):
+                write(self.script, s)
+                self.assertIn(render.NO_MODE, " ".join(creative.check(self.p)))
+        self.assertNotIn("mode", render.clip_groups({"shots": [shot("A")]})[0])
 
     def test_projects_share_one_queue_with_no_cap_by_default(self):
         import threading, time
@@ -452,21 +453,20 @@ class GenerationTest(unittest.TestCase):
         notes = self.p.path("review", "references.json")
         self.p.path("clips", "groups").mkdir(parents=True)
         with patch.object(render, "_upload") as upload, patch.object(render, "split_group"), redirect_stdout(io.StringIO()):
-            for mode, missing in [("frames", paths[0]), ("frames", paths[1]), ("frames", paths[2]),
-                                  ("reference", paths[3])]:
+            for missing in paths:
                 write(notes, {k: v for k, v in records.items() if k != missing})
                 with self.assertRaisesRegex(ValueError, missing):
-                    render._shoot(self.p, s, dict(group, mode=mode), True)
+                    render._shoot(self.p, s, group, True)
             upload.assert_not_called()
-            self.api.submit_happywan_frames.return_value = {"id": "started"}
+            write(notes, records)
+            self.api.submit_happywan_reference.return_value = {"id": "started"}
             self.api.wait.side_effect = [TimeoutError()] * 4 + [{}]
-            # B is not an input in frames mode.
             with self.assertRaisesRegex(RuntimeError, "Lumos failed 4 times"):
-                render._shoot(self.p, s, dict(group, mode="frames"), True)
+                render._shoot(self.p, s, group, True)
             notes.unlink()
-            render._shoot(self.p, s, dict(group, mode="frames"), True)
-            upload.assert_called_once()
-            self.api.submit_happywan_frames.assert_called_once()
+            render._shoot(self.p, s, group, True)
+            self.assertEqual(upload.call_count, len(paths))
+            self.api.submit_happywan_reference.assert_called_once()
 
     def test_changed_prompt_or_finished_reroll_gets_new_id(self):
         for fingerprint, done in (("different", False), ("same", True)):
