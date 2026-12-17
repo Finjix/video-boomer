@@ -40,7 +40,7 @@ TARGET_CPS = 4.8               # characters per second of dialogue, excluding ga
                                # before FINAL_SPEED, i.e. ~5.8 c/s heard; generated speech runs ~4-5 c/s
 MAX_SPEED = 1.55               # automatic speed ceiling, including FINAL_SPEED
 POST = 0.25                    # at least this much after the voice dies away before a cut (when the clip has it)
-TAIL_KEEP = 2.0                # the generated clip is used as it is, from its first moving frame: a dialogue shot only
+TAIL_KEEP = 2.5                # the generated clip is used as it is, from its first moving frame: a dialogue shot only
                                # loses what lingers more than this after the last word, and every shot ends on its
                                # last moving frame (a frozen tail reads as a stall before the cut)
 AUDIO_TAIL = 0.3               # L-cut: a shot's sound may run this far past its picture, fading under the next shot
