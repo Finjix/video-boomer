@@ -275,7 +275,7 @@ def plan_bgm(p: Project, edl: dict) -> list[dict]:
     """Group consecutive shots by music mood into timeline sections and pick a track for each from NAME/bgm/."""
     tracks = library(p)
     if not tracks and any(r.get("music") != "silence" for r in edl["shots"]):
-        print(f"warning: no music in {bgm_dir(p)}; fetch free tracks (or use the user's) and list them in library.json")
+        print(f"warning: no music in {bgm_dir(p)}; find and download licensed tracks yourself unless the user gave some, and list them in library.json")
     t = 1 / FPS if edl.get("cover_frame") else 0.0
     sections = []
     for r in edl["shots"]:

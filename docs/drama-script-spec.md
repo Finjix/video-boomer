@@ -160,7 +160,7 @@ python -m boomer.drama note demo D:\本批剧情\demo\review\heard.json
 
 `keep` 扩展剪辑范围以保留动作。`in`、`out` 和 `segments` 均为源片秒数。`speed` 是本镜相对速度，最终还会乘 1.2。跳切前后注意手势和道具位置。调整后回听接缝。
 
-曲目放入项目的 `bgm/`。按用户要求选曲，记录真实来源和授权。`library.json` 示例中的文件名和许可仅示意。
+曲目放入项目的 `bgm/`。用户提供曲目时用用户的，否则由 agent 自行找授权明确的曲目放入，记录真实来源和授权。批量出片时自找的同一首曲子最多用在一半的成片里，横竖版算同一条。`library.json` 示例中的文件名和许可仅示意。
 
 ```json
 [{"file":"track.wav","mood":"suspense","offset":0,"gain_db":0,"title":"示例曲目","artist":"作者","license":"CC0 1.0","page_url":"来源页","attribution_required":false}]
