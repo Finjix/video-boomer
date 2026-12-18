@@ -5,7 +5,7 @@ description: 制作《无尽冬日》AI 真人剧情买量视频，包括分析�
 
 # AI 剧情买量视频
 
-主创负责整个故事、分镜、音画判断和剪辑决策。按用户的方向、时长、画幅和素材制作。动笔前看 [创作手册](../../../docs/drama-playbook.md) 和 [脚本格式](../../../docs/drama-script-spec.md)。本机如有 `%USERPROFILE%\.video-boomer\playbook-private.md`，仅在本机参考，内部材料不写入公开仓库。
+主创负责整个故事、分镜、音画判断和剪辑决策。按用户的方向、时长、画幅和素材制作。用户没有指定画幅时默认出横版 16:9（`new` 不传 `--aspect` 即是），要竖版时再加 `--aspect 9:16` 或用 `variant` 转。动笔前看 [创作手册](../../../docs/drama-playbook.md) 和 [脚本格式](../../../docs/drama-script-spec.md)。本机如有 `%USERPROFILE%\.video-boomer\playbook-private.md`，仅在本机参考，内部材料不写入公开仓库。
 
 ## 开始
 
@@ -13,7 +13,7 @@ description: 制作《无尽冬日》AI 真人剧情买量视频，包括分析�
 
 ```powershell
 $env:VIDEO_BOOMER_DATA = 'D:\本批剧情'
-python -m boomer.drama new demo --direction 'D:\方向.txt' --aspect 9:16 --assets 'D:\角色' --sample-video 'D:\样片.mp4'
+python -m boomer.drama new demo --direction 'D:\方向.txt' --assets 'D:\角色' --sample-video 'D:\样片.mp4'
 python -m boomer.drama analyze demo
 ```
 
