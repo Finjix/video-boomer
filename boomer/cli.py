@@ -1,13 +1,12 @@
-"""video-boomer: Lumos login, Magi-2 / HappyWan video and Codex image generation from the command line.
+"""video-boomer: Lumos login, Magi-2 video and Codex image generation from the command line.
 
   python -m boomer login                       Feishu QR login (opens the QR image; scan with Feishu)
   python -m boomer auth                        show the stored login
-  python -m boomer v2v  "prompt" --video v.mp4 [--image a.png] [--audio a.mp3] [--mode edit]
+  python -m boomer v2v  "prompt" --video v.mp4 [--image a.png] [--audio a.mp3]
   python -m boomer i2v  "prompt" --image a.png [b.png ...] [--audio a.mp3]
   python -m boomer image "prompt" [--image ref.png ...] [--aspect 9:16]   (Codex image_gen, ChatGPT login)
-v2v (HappyWan) edits the input at its original duration and aspect ratio; --resolution 480P|720P|1080P.
-i2v (Magi-2, 参考图片, 1080p) accepts 1-10 images, --duration 4-30 and --aspect 16:9.
-Video: --no-audio
+Video (Magi-2, 1080p): --duration 4-30 --aspect 16:9 --no-audio
+v2v takes 1-5 videos (2-30 s in total); i2v (参考图片) takes 1-10 images; both up to 5 audios.
 Video: --out DIR --no-wait; image: --out FILE.png or DIR (without --out: --data DIR or VIDEO_BOOMER_DATA, + /output)
 """
 from __future__ import annotations
@@ -63,6 +62,8 @@ def main() -> None:
 
     def generation(name):
         p = sub.add_parser(name)
+        p.add_argument("--duration", type=_magi_seconds, default=5, help="4-30 s")
+        p.add_argument("--aspect", default="16:9", choices=lumos.MAGI_ASPECTS)
         p.add_argument("--no-audio", action="store_true", help="do not generate audio")
         p.add_argument("--out", help="download folder (default: DATA/output)"); p.add_argument("--data")
         p.add_argument("--timeout", type=float, default=3600)
@@ -71,9 +72,6 @@ def main() -> None:
 
     v2v = generation("v2v"); v2v.add_argument("prompt"); v2v.add_argument("--video", nargs="+", required=True)
     v2v.add_argument("--image", nargs="*"); v2v.add_argument("--audio", nargs="*")
-    v2v.add_argument("--resolution", default="1080P", choices=lumos.HAPPYWAN_RESOLUTIONS)
-    v2v.add_argument("--mode", default="edit", choices=("edit",),
-                     help="edit only (default), keeping the input duration and aspect ratio")
     image = sub.add_parser("image", help="Codex image_gen text/image to image")
     image.add_argument("prompt"); image.add_argument("--image", nargs="*")
     image.add_argument("--aspect", default="1:1", choices=codex_image.ASPECTS)
@@ -81,8 +79,6 @@ def main() -> None:
     image.add_argument("--timeout", type=float, default=1200)
     i2v = generation("i2v"); i2v.add_argument("prompt"); i2v.add_argument("--image", nargs="+", required=True)
     i2v.add_argument("--audio", nargs="*")
-    i2v.add_argument("--duration", type=_magi_seconds, default=5, help="4-30 s")
-    i2v.add_argument("--aspect", default="16:9", choices=lumos.MAGI_ASPECTS)
     args = parser.parse_args()
     if getattr(args, "data", None):
         use_data_dir(args.data)
@@ -112,18 +108,19 @@ def main() -> None:
             print(f"saved {path}", flush=True)
             code = 0
         else:
+            for kind in ("video", "image", "audio"):
+                given = getattr(args, kind, None) or []
+                most = lumos.MAGI_LIMITS[f"{kind}s"]
+                if len(given) > most:
+                    raise ValueError(f"Magi-2 takes at most {most} reference {kind}s")
+            common = dict(duration=args.duration, aspect_ratio=args.aspect, generate_audio=not args.no_audio)
             if args.command == "v2v":
-                submitted = lumos.submit_happywan_video(args.prompt, _uploads(args.video, "video-to-video"),
-                                                        mode=args.mode, images=_uploads(args.image, "video-to-video"),
-                                                        audios=_uploads(args.audio, "video-to-video"),
-                                                        resolution=args.resolution, generate_audio=not args.no_audio)
+                submitted = lumos.submit_video_to_video(args.prompt, _uploads(args.video, "video-to-video"),
+                                                        images=_uploads(args.image, "video-to-video"),
+                                                        audios=_uploads(args.audio, "video-to-video"), **common)
             else:
-                if len(args.image) > lumos.MAGI_LIMITS["images"]:
-                    raise ValueError(f"Magi-2 takes at most {lumos.MAGI_LIMITS['images']} reference images")
                 submitted = lumos.submit_image_to_video(args.prompt, _uploads(args.image, "image-to-video"),
-                                                        duration=args.duration, aspect_ratio=args.aspect,
-                                                        audios=_uploads(args.audio, "image-to-video"),
-                                                        generate_audio=not args.no_audio)
+                                                        audios=_uploads(args.audio, "image-to-video"), **common)
             code = _finish(args, submitted)
     except credentials.MissingCredential as error:
         print(f"login needed: {error}", file=sys.stderr); code = 2

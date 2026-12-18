@@ -16,21 +16,26 @@ class VideoCommandTest(unittest.TestCase):
             cli.main()
         self.assertEqual(exit.exception.code, expected)
 
-    def test_v2v_defaults_to_edit_and_accepts_explicit_edit(self):
-        for options in ([], ["--mode", "edit"]):
-            with self.subTest(options=options):
-                self.post.reset_mock()
-                self.invoke("v2v", "edit clip", "--video", "src.mp4", *options)
-                self.post.assert_called_once()
-                method, path, body = self.post.call_args.args
-                self.assertEqual((method, path), ("POST", "/generations/video-to-video"))
-                self.assertEqual(body["generation_mode"], "edit")
-                self.assertEqual((body["duration"], body["aspect_ratio"]), (-1, "adaptive"))
+    def test_v2v_generates_with_magi(self):
+        self.invoke("v2v", "restyle clip", "--video", "src.mp4", "--image", "a.png", "--duration", "6",
+                    "--aspect", "9:16")
+        self.post.assert_called_once()
+        method, path, body = self.post.call_args.args
+        self.assertEqual((method, path), ("POST", "/generations/video-to-video"))
+        self.assertEqual(body["model"], "magi-2")
+        self.assertEqual((body["duration"], body["aspect_ratio"], body["resolution"]), (6, "9:16", "1080p"))
+        self.assertEqual(len(body["reference_videos"]), 1)
+        self.assertEqual(len(body["reference_images"]), 1)
 
-    def test_v2v_rejects_other_modes_before_upload(self):
-        for mode in ("reference", "extend"):
-            with self.subTest(mode=mode):
-                self.invoke("v2v", "prompt", "--video", "src.mp4", "--mode", mode, expected=2)
+    def test_v2v_rejects_what_magi_cannot_take_before_upload(self):
+        for options in (["--mode", "edit"], ["--resolution", "720P"], ["--duration", "auto"]):
+            with self.subTest(options=options), patch.object(sys, "argv", ["boomer", "v2v", "p", "--video", "v.mp4",
+                                                                          *options]), \
+                    patch.object(sys, "stderr"), self.assertRaises(SystemExit) as exit:
+                cli.main()
+            self.assertEqual(exit.exception.code, 2)
+        self.invoke("v2v", "p", "--video", *[f"{n}.mp4" for n in range(6)], expected=2)
+        self.invoke("v2v", "p", "--video", "v.mp4", "--audio", *[f"{n}.mp3" for n in range(6)], expected=2)
         self.upload.assert_not_called()
         self.post.assert_not_called()
 
