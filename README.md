@@ -84,9 +84,9 @@ python -m boomer image "提示词" --image ref.png --aspect 9:16 --out out.png
 python -m boomer status <generation_id>
 ```
 
-单独生成不经过剧情流水线。`v2v` 只支持视频编辑，默认使用 `edit`，也可显式传入 `--mode edit`。时长和画幅跟随原片。`i2v` 可用 `--duration` 指定 2–45 秒或 `auto`，用 `--aspect` 指定画幅。
+单独生成不经过剧情流水线。`v2v` 只支持视频编辑，默认使用 `edit`，也可显式传入 `--mode edit`。时长和画幅跟随原片。`i2v` 用 Magi-2 参考图片模式，接受 1–10 张图片，可用 `--duration` 指定 4–30 秒，用 `--aspect` 指定画幅，只出 1080p。
 
-两种视频命令都支持 `--resolution 480P|720P|1080P`、`--no-audio`。`--no-wait` 只提交。默认下载到工作目录的 `output/`，也可用 `--out` 指定位置。
+`v2v` 支持 `--resolution 480P|720P|1080P`。两种视频命令都支持 `--no-audio`。`--no-wait` 只提交。默认下载到工作目录的 `output/`，也可用 `--out` 指定位置。
 
 ## 进一步阅读和验证
 

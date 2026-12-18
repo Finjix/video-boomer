@@ -38,5 +38,17 @@ class VideoCommandTest(unittest.TestCase):
         self.invoke("i2v", "prompt", "--image", "a.png", "--duration", "8", "--aspect", "9:16")
         method, path, body = self.post.call_args.args
         self.assertEqual((method, path), ("POST", "/generations/image-to-video"))
-        self.assertEqual(body["generation_mode"], "reference")
-        self.assertEqual((body["duration"], body["aspect_ratio"]), (8, "9:16"))
+        self.assertEqual((body["model"], body["generation_mode"]), ("magi-2", "image"))
+        self.assertEqual((body["duration"], body["aspect_ratio"], body["resolution"]), (8, "9:16", "1080p"))
+
+    def test_i2v_rejects_what_magi_cannot_take_before_upload(self):
+        for options in (["--duration", "3"], ["--duration", "31"], ["--duration", "auto"], ["--aspect", "adaptive"],
+                        ["--resolution", "720P"]):
+            with self.subTest(options=options), patch.object(sys, "argv", ["boomer", "i2v", "p", "--image", "a.png",
+                                                                          *options]), \
+                    patch.object(sys, "stderr"), self.assertRaises(SystemExit) as exit:
+                cli.main()
+            self.assertEqual(exit.exception.code, 2)
+        self.invoke("i2v", "p", "--image", *[f"{n}.png" for n in range(11)], expected=2)
+        self.upload.assert_not_called()
+        self.post.assert_not_called()
