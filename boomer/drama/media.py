@@ -288,7 +288,7 @@ def motion_stats(src: Path) -> dict:
     body = sorted(diffs[1:])
     still = max(0.6, 0.15 * body[len(body) // 2])
     moving = [i for i, d in enumerate(diffs[1:], 1) if d >= still]
-    # Look for a repeated frame every fourth frame (18 fps padded to 24, as HappyWan's reference mode did), not a stationary shot.
+    # Look for a repeated frame every fourth frame (18 fps padded to 24), not a stationary shot.
     repeated = [i for i, d in enumerate(diffs[1:], 1) if d < 0.2]
     periodic = sum(b - a == 4 for a, b in zip(repeated, repeated[1:]))
     return {"start": round((moving[0] - 1) / rate, 3) if moving else 0.0,

@@ -88,5 +88,5 @@ python -m boomer status <generation_id>
 
 ## 进一步阅读和验证
 
-- [主创操作步骤](.claude/skills/drama-ad/SKILL.md) · [创作手册](docs/drama-playbook.md) · [脚本和听审格式](docs/drama-script-spec.md) · [Magi-2 接口与实测](docs/lumos-magi2.md) · [HappyWan 接口与实测](docs/lumos-happywan.md)
+- [主创操作步骤](.claude/skills/drama-ad/SKILL.md) · [创作手册](docs/drama-playbook.md) · [脚本和听审格式](docs/drama-script-spec.md) · [Magi-2 接口与实测](docs/lumos-magi2.md)
 - `python -m unittest discover -v` 运行本地测试。媒体测试通过 FFmpeg 生成短样本，语音识别用模拟结果。测试不提交付费任务，也不加载识别模型。

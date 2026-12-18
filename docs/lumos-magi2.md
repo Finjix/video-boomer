@@ -1,6 +1,6 @@
 # Lumos Magi-2 视频接口（探测结果，2026-12-02）
 
-剧情视频工作流自 2026-12-18 起改回用 Magi-2 参考图片模式（`lumos_api.lumos.submit_image_to_video`）生成片段，成片按 Magi-2 的 25 fps 输出。HappyWan 的接口仍保留在 lumos-api 里供其他工作流使用，见 [HappyWan 接口与实测](lumos-happywan.md)。
+剧情视频工作流自 2026-12-18 起改回用 Magi-2 参考图片模式（`lumos_api.lumos.submit_image_to_video`）生成片段，成片按 Magi-2 的 25 fps 输出。
 
 来源：用已登录的无头浏览器驱动 `legil/video-ai/image-to-video`、`video-to-video` 页面，点击「创建视频」时拦截提交请求（不发出），并读取页面 JS 中的表单配置；随后用 `boomer` 客户端真实生成验证（首尾帧图生视频、视频生视频各一条 4 秒视频）。
 

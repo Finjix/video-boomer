@@ -522,7 +522,7 @@ def render(p: Project, out_name: str | None = None) -> Path:
         idx = n_in() - 1
         speed = r.get("speed", 1.0)
         clip = p.path(r["clip"])
-        # a clip padded with repeated frames (every 4th frame a copy, as HappyWan's reference mode did) loses the copies first,
+        # a clip padded with repeated frames (e.g. every 4th frame a copy) loses the copies first,
         # so the blend below spreads the real frames evenly instead of stuttering on each copy
         motion = r.get("motion") or media.motion_stats(clip)
         dedup = "mpdecimate=max=1," if motion["dedup"] else ""
