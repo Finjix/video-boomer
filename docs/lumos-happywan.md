@@ -1,6 +1,6 @@
 # Lumos HappyWan 视频接口（探测结果，2026-12-10）
 
-来源：读取 `legil/video-ai/image-to-video`、`video-to-video` 页面 JS 里的 HappyWan 表单配置，再用已登录的无头浏览器驱动页面，点击「创建视频」时拦截提交请求（不发出），确认请求体和 `lumos_api.lumos.submit_happywan_*` 发的一致；随后用真实生成测了 10 条（下面“实测”）。2026-12-10 起流水线从 Magi-2 换成 HappyWan，Magi-2 的接口仍留在 `lumos-api` 里。
+接口信息来自 `legil/video-ai/image-to-video` 和 `video-to-video` 的 HappyWan 页面配置。探测时拦截了页面提交请求，核对了 `lumos_api.lumos.submit_happywan_*` 的请求体。下文记录了后续 10 条真实生成的实测结果。
 
 ## 认证
 
@@ -28,9 +28,9 @@
 ```
 页面另有「首尾帧」模式，本项目禁用（2026-12-17）：视频从首帧原像素起步，整镜沿用 gpt-image 关键帧过锐、噪点多的画风（方向2-2-竖版 S08 锐度是同片其他镜头的 7 倍以上），和前后镜头画风突变。
 
-## HappyWan 视频生视频 `POST /generations/video-to-video`
+## HappyWan 视频编辑 `POST /generations/video-to-video`
 
-`generation_mode`：`reference`（参考生视频）、`edit`（视频编辑，时长跟随原片，画幅只能 adaptive）、`extend`（视频延长，画幅只能 adaptive）。参考视频 1–10 个（mp4/mov，24–60 FPS，≤200 MB，单个 2–45 s，合计 ≤45 s，边长 240–4096），参考图 ≤50 张、参考音频 ≤10 段可选；prompt 可选。
+`v2v` 默认且仅支持 `--mode edit`。请求固定使用 `generation_mode="edit"`、`duration=-1` 和 `aspect_ratio="adaptive"`，时长和画幅跟随原片。输入视频 1–10 个（mp4/mov，24–60 FPS，≤200 MB，单个 2–45 s，合计 ≤45 s，边长 240–4096），可附加最多 50 张参考图和 10 段参考音频。
 
 ## 参数范围（页面配置）
 

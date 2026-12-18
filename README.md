@@ -78,13 +78,15 @@ python -m boomer.drama final demo demo_v --rebuild
 ## 单独生成素材
 
 ```powershell
-python -m boomer v2v "提示词" --video src.mp4 --duration 5 --aspect 9:16 --mode reference
-python -m boomer i2v "提示词" --image a.png b.png --audio voice.mp3
+python -m boomer v2v "提示词" --video src.mp4
+python -m boomer i2v "提示词" --image a.png b.png --audio voice.mp3 --duration 5 --aspect 9:16
 python -m boomer image "提示词" --image ref.png --aspect 9:16 --out out.png
 python -m boomer status <generation_id>
 ```
 
-单独生成不经过剧情流水线，视频支持服务的 `--duration 2–45` 或 `auto`、`--resolution 480P|720P|1080P`、`--no-audio`。`--no-wait` 只提交。默认下载到工作目录的 `output/`，也可用 `--out` 指定位置。
+单独生成不经过剧情流水线。`v2v` 只支持视频编辑，默认使用 `edit`，也可显式传入 `--mode edit`。时长和画幅跟随原片。`i2v` 可用 `--duration` 指定 2–45 秒或 `auto`，用 `--aspect` 指定画幅。
+
+两种视频命令都支持 `--resolution 480P|720P|1080P`、`--no-audio`。`--no-wait` 只提交。默认下载到工作目录的 `output/`，也可用 `--out` 指定位置。
 
 ## 进一步阅读和验证
 
