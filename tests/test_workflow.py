@@ -440,7 +440,7 @@ class GenerationTest(unittest.TestCase):
             run.assert_called_once()
 
     def test_new_jobs_check_used_images_before_upload_but_resume_does_not(self):
-        self.api.HAPPYWAN_LIMITS = {"images": 50}
+        self.api.MAGI_LIMITS = {"images": 10}
         write(self.p.path("brief.json"), {"aspect": "16:9"})
         first, second = shot("A", location="L"), shot("B", location="L")
         s = {"shots": [first, second]}
@@ -459,14 +459,14 @@ class GenerationTest(unittest.TestCase):
                     render._shoot(self.p, s, group, True)
             upload.assert_not_called()
             write(notes, records)
-            self.api.submit_happywan_reference.return_value = {"id": "started"}
+            self.api.submit_image_to_video.return_value = {"id": "started"}
             self.api.wait.side_effect = [TimeoutError()] * 4 + [{}]
             with self.assertRaisesRegex(RuntimeError, "Lumos failed 4 times"):
                 render._shoot(self.p, s, group, True)
             notes.unlink()
             render._shoot(self.p, s, group, True)
             self.assertEqual(upload.call_count, len(paths))
-            self.api.submit_happywan_reference.assert_called_once()
+            self.api.submit_image_to_video.assert_called_once()
 
     def test_changed_prompt_or_finished_reroll_gets_new_id(self):
         for fingerprint, done in (("different", False), ("same", True)):

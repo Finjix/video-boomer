@@ -12,7 +12,7 @@ from pathlib import Path
 
 FFMPEG = "ffmpeg"
 FFPROBE = "ffprobe"
-AUDIO_RATE = 24000          # PCM samples per second, exactly 1000 samples per 24 fps frame
+AUDIO_RATE = 24000          # PCM samples per second, exactly 960 samples per 25 fps frame
 
 
 def run(args: list, cwd: Path | None = None) -> None:
@@ -251,7 +251,7 @@ def motion(src: Path) -> list[float]:
 
 
 def fps(src: Path) -> float:
-    """The video stream's frame rate (HappyWan renders 24 fps)."""
+    """The video stream's frame rate (Magi-2 renders 25 fps)."""
     rate = next(s for s in probe(src)["streams"] if s["codec_type"] == "video")["r_frame_rate"]
     num, den = (float(x) for x in rate.split("/"))
     return num / den
@@ -288,7 +288,7 @@ def motion_stats(src: Path) -> dict:
     body = sorted(diffs[1:])
     still = max(0.6, 0.15 * body[len(body) // 2])
     moving = [i for i, d in enumerate(diffs[1:], 1) if d >= still]
-    # Look for a repeated frame every fourth frame (18 fps padded to 24), not a stationary shot.
+    # Look for a repeated frame every fourth frame (18 fps padded to 24, as HappyWan's reference mode did), not a stationary shot.
     repeated = [i for i, d in enumerate(diffs[1:], 1) if d < 0.2]
     periodic = sum(b - a == 4 for a, b in zip(repeated, repeated[1:]))
     return {"start": round((moving[0] - 1) / rate, 3) if moving else 0.0,

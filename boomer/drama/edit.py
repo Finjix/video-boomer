@@ -6,7 +6,7 @@ A shot lasts frames(r) / FPS s on the timeline; every timeline computation goes 
 subtitles and music stay in sync.
 
 Audio pass: per-shot dialogue levelled to the same loudness, BGM sections by mood with fades and ducking under speech,
-two-pass loudness normalisation to -12 LUFS. Video pass: 24 fps CFR (HappyWan's own rate), ASS subtitles (Source Han Sans SC Heavy, styled
+two-pass loudness normalisation to -12 LUFS. Video pass: 25 fps CFR (Magi-2's own rate), ASS subtitles (Source Han Sans SC Heavy, styled
 after the sample), the warning overlay, a cover frame at the head and the cover embedded as the thumbnail.
 H.264 CRF 22, 1080p, AAC 192 kbps 44.1 kHz.
 """
@@ -22,7 +22,7 @@ from pathlib import Path
 from boomer.drama import creative, dialogue, media
 from boomer.drama.project import ASSETS, Project, read, write
 
-FPS = 24                       # HappyWan renders 24 fps; the cut keeps that rate
+FPS = 25                       # Magi-2 renders 25 fps; the cut keeps that rate
 SAMPLE_RATE = 44100
 FONT_DIR = ASSETS / "fonts" / "source-han-sans-sc"
 FONT_NAME = "Source Han Sans SC Heavy"
@@ -522,7 +522,7 @@ def render(p: Project, out_name: str | None = None) -> Path:
         idx = n_in() - 1
         speed = r.get("speed", 1.0)
         clip = p.path(r["clip"])
-        # a clip padded with repeated frames (HappyWan reference mode: every 4th frame a copy) loses the copies first,
+        # a clip padded with repeated frames (every 4th frame a copy, as HappyWan's reference mode did) loses the copies first,
         # so the blend below spreads the real frames evenly instead of stuttering on each copy
         motion = r.get("motion") or media.motion_stats(clip)
         dedup = "mpdecimate=max=1," if motion["dedup"] else ""

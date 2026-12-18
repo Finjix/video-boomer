@@ -57,8 +57,8 @@ class TimingTest(unittest.TestCase):
         self.assertIn("inside the line", out.getvalue())
 
     def test_final_check_reports_a_hard_cut_inside_a_shot(self):
-        diffs = [1.0] * 96
-        diffs[48] = diffs[70] = 40.0            # the edit point at 2 s, and a stray cut at 2.92 s inside S02
+        diffs = [1.0] * 100
+        diffs[50] = diffs[73] = 40.0            # the edit point at 2 s, and a stray cut at 2.92 s inside S02
         with tempfile.TemporaryDirectory() as d:
             p = Project(Path(d))
             write(p.path("edl.json"), {"shots": [{"id": "S01", "in": 0, "out": 2, "speed": 1},

@@ -73,7 +73,7 @@ class MediaTest(unittest.TestCase):
         mp4 = Path(report["video"])
         info = media.probe(mp4)
         main, audio, thumb = info["streams"]
-        self.assertEqual((main["width"], main["height"], main["r_frame_rate"]), (1920, 1080, "24/1"))
+        self.assertEqual((main["width"], main["height"], main["r_frame_rate"]), (1920, 1080, "25/1"))
         self.assertEqual((main["codec_name"], main["pix_fmt"], audio["codec_name"], audio["sample_rate"]),
                          ("h264", "yuv420p", "aac", "44100"))
         self.assertEqual(thumb["disposition"]["attached_pic"], 1)
@@ -169,8 +169,8 @@ class MediaTest(unittest.TestCase):
             write(path, records)
 
         api, net = Mock(), Mock()
-        api.submit_happywan_reference.side_effect = [{"generation_id": "group"}, {"generation_id": "solo"}]
-        api.HAPPYWAN_LIMITS = {"images": 50}
+        api.submit_image_to_video.side_effect = [{"generation_id": "group"}, {"generation_id": "solo"}]
+        api.MAGI_LIMITS = {"images": 10}
         api.result_urls.return_value = ["file"]
         api.upload.return_value = {"id": "ref"}
         net.download.side_effect = lambda url, dst, timeout: shutil.copyfile(video, dst)
@@ -184,30 +184,30 @@ class MediaTest(unittest.TestCase):
             first = render.clips(self.p)
             self.assertEqual(set(first), {"S01-S02", "qa:S01", "qa:S02"})
             self.assertTrue(self.p.path(first["qa:S02"]["audio"]).is_file())
-            prompt, uploaded = api.submit_happywan_reference.call_args.args
+            prompt, uploaded = api.submit_image_to_video.call_args.args
             self.assertIn("守夜人压低声音说", prompt)
             self.assertEqual(prompt.count(sample["shots"][0]["dialogue"][0]["line"]), 1)
             # The take is shown the empty location and the opening composition, both named in the prompt.
             self.assertEqual(len(uploaded), 2)
             self.assertIn("图1是这个地点的空景", prompt)
             self.assertIn("图2是镜头1的构图", prompt)
-            self.assertEqual(api.submit_happywan_reference.call_args.kwargs["duration"], seconds)
+            self.assertEqual(api.submit_image_to_video.call_args.kwargs["duration"], seconds)
             qa = self.second.with_suffix(".qa.json")
             write(qa, dict(read(qa), matches_script=True))
             again = render.clips(self.p)
             self.assertTrue(again["qa:S02"]["matches_script"])
-            api.submit_happywan_reference.assert_called_once()
+            api.submit_image_to_video.assert_called_once()
             with patch.object(render.traceback, "print_exception"):
                 pending = render.clips(self.p, only=["S02"], force=True, solo=True)
             self.assertIn("clips/S02.first.png", str(pending["S02"]))
-            api.submit_happywan_reference.assert_called_once()
+            api.submit_image_to_video.assert_called_once()
             record_fixture("clips/S02.first.png")
             take = render.clips(self.p, only=["S02"], force=True, solo=True)
             self.assertTrue(self.second.with_suffix(".first.png").is_file())
             self.assertFalse(self.second.with_suffix(".src.json").exists())
             self.assertIsNone(take["qa:S02"]["matches_script"])
-            self.assertEqual(api.submit_happywan_reference.call_count, 2)
-            self.assertIn("图2是这个镜头开头的构图", api.submit_happywan_reference.call_args.args[0])
+            self.assertEqual(api.submit_image_to_video.call_count, 2)
+            self.assertIn("图2是这个镜头开头的构图", api.submit_image_to_video.call_args.args[0])
             self.assertEqual(generate.call_count, 3)
 
     def test_local_ear_hears_blind_and_records_only_current_takes(self):

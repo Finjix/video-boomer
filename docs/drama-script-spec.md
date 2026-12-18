@@ -82,7 +82,7 @@
 
 ### 拍摄分组
 
-- 默认将同地点、相邻的镜头合成一组，按约每秒 4 字留对白时间，自动合组上限 30 秒，各组同时生成。`window` 指定一镜在组内的秒数。按整秒生成时各镜等比例分配余量。手工组和单拍支持 2–30 秒，超过 30 秒的生成容易超时失败，`check` 会报错。
+- 默认将同地点、相邻的镜头合成一组，按约每秒 4 字留对白时间，自动合组上限 30 秒，各组同时生成。`window` 指定一镜在组内的秒数。按整秒生成时各镜等比例分配余量。手工组和单拍支持 4–30 秒，这是 Magi-2 的时长范围，`check` 会报错。
 - `solo: true` 让自动分组时该镜单拍。用 `clips --solo` 重拍时沿用该镜所在组的模式。单拍默认按动作或对白时长取较大值，再加一秒。可用整数 `gen_seconds` 明确指定单拍秒数。
 - 一镜到底写成一个镜头。`seconds` 填全长，`camera` 按先后写推拉摇移，`video_prompt` 按时间段写动作和机位落点，每句台词用 `at` 标时间。这样的镜头总是单独生成，手工组里不能放它，生成长度不超过 30 秒。剪辑按一镜处理，只调入出点和整体语速，不在镜内跳切。
 - 手工分组用顶层 `"clip_groups": [["S01", "S02"], {"shots": ["S03", "S04"]}]`。每组保持脚本顺序，镜头相邻且地点一致。未列出的镜头单拍。
@@ -144,7 +144,7 @@ python -m boomer.drama note-refs demo D:\本批剧情\demo\review\refs_note.json
 python -m boomer.drama note demo D:\本批剧情\demo\review\heard.json
 ```
 
-`"lines": "asr"` 采用识别出的句子和时间，`"times": [[0.2, 1.4]]` 或 `"times": "asr"` 保留脚本原文只换时间。片段换过后要先重新 `listen` 才能记录。已有项目的 `lines` 仍可直接编辑。修正后运行 `final demo --rebuild`。看 `review/final_review.md` 后，`listen demo --final` 逐镜转写成片混音并对照字幕，`--final --shots S01` 定位一镜，`--range 2.5 4.2` 跨切点听成片时间，加 `--source S02` 或 `sample` 按源片时间。切片来自成片 MP4 的同一次解码，按 24 fps 的帧边界切分。
+`"lines": "asr"` 采用识别出的句子和时间，`"times": [[0.2, 1.4]]` 或 `"times": "asr"` 保留脚本原文只换时间。片段换过后要先重新 `listen` 才能记录。已有项目的 `lines` 仍可直接编辑。修正后运行 `final demo --rebuild`。看 `review/final_review.md` 后，`listen demo --final` 逐镜转写成片混音并对照字幕，`--final --shots S01` 定位一镜，`--range 2.5 4.2` 跨切点听成片时间，加 `--source S02` 或 `sample` 按源片时间。切片来自成片 MP4 的同一次解码，按 25 fps 的帧边界切分。
 
 ## 5. 剪辑和音乐
 

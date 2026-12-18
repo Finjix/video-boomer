@@ -1,6 +1,6 @@
 # video-boomer
 
-批量制作《无尽冬日》真人剧情广告。主创在当前对话里看画面、写脚本和决定怎么剪，本机 Qwen3-ASR 替主创听声音。Codex image_gen 生成画面参考，Lumos HappyWan 生成带同期声的视频，FFmpeg 负责剪辑、混音、字幕和导出。
+批量制作《无尽冬日》真人剧情广告。主创在当前对话里看画面、写脚本和决定怎么剪，本机 Qwen3-ASR 替主创听声音。Codex image_gen 生成画面参考，Lumos Magi-2 生成带同期声的视频，FFmpeg 负责剪辑、混音、字幕和导出。
 
 ## 准备
 
@@ -36,7 +36,7 @@ python -m boomer.drama final demo
 
 - `check` 生成 `script.md`，有变更时保留一份脚本快照。输入错误和创作建议分开显示。无需审批文件。
 - `images` 补齐各组首帧所需的场景、站位母版和封面，汇总到 `review/keyframes.jpg`。按[参考图检查](docs/drama-script-spec.md#参考图检查)看原图，核对人和物比例是否真实协调、表情和遮挡是否自然。新提交前会检查记录，换图或自动补图后需复看。
-- `clips` 默认用 HappyWan 参考图片模式，上传本组人物定妆照（三视图）、场景空镜、站位母版和已有关键帧，提示词按图号指认。按地点和时长自动合组到 30 秒，所有组同时提交（`--workers N` 可设上限），手动分组和单拍也不超过 30 秒。切开后立即准备音画材料。`groups` 可预览分组。中断后重跑可续接已提交的任务。Lumos 请求失败时间隔 3 分钟重试，最多 3 次，仍失败的组跳过并在 `failed` 里报告。改稿后重拍某一镜用 `clips demo --shots S05 --solo --force`，单拍沿用该镜所在组的模式，去掉 `--solo` 会重拍该镜所在的整组。`--force` 和 `--solo` 必须带 `--shots`。带 `at` 时间的一镜到底总是单独生成。
+- `clips` 默认用 Magi-2 参考图片模式，上传本组人物定妆照（三视图）、场景空镜、站位母版和已有关键帧，最多 10 张，提示词按图号指认。按地点和时长自动合组到 30 秒，所有组同时提交（`--workers N` 可设上限），手动分组和单拍为 4–30 秒。切开后立即准备音画材料。`groups` 可预览分组。中断后重跑可续接已提交的任务。Lumos 请求失败时间隔 3 分钟重试，最多 3 次，仍失败的组跳过并在 `failed` 里报告。改稿后重拍某一镜用 `clips demo --shots S05 --solo --force`，单拍沿用该镜所在组的模式，去掉 `--solo` 会重拍该镜所在的整组。`--force` 和 `--solo` 必须带 `--shots`。带 `at` 时间的一镜到底总是单独生成。
 - `final` 缺少剪辑表时会先建表，已有 `edl.json` 时沿用。要先看切点可运行 `edl demo`。修改台词、片段或 `review/edl_overrides.json` 后用 `final demo --rebuild` 重新剪辑并导出。`review demo` 只重新提取成片复核材料。
 
 ## 听原声
@@ -71,7 +71,7 @@ python -m boomer.drama clips demo demo_v
 python -m boomer.drama final demo demo_v --rebuild
 ```
 
-`clips` 把各项目的组放进同一个队列，默认全部同时生成。生图命令在项目间分配 `--workers`。批量时哪个项目的参考图记录完就先拍哪个。默认成片上限 60 秒，全片 1.2 倍速，1080p、24 fps、H.264 CRF 22、AAC 192 kbps / 44.1 kHz，目标 −12 LUFS。成片含字幕、警示语，配置封面后加首帧和内嵌缩略图。视频和 SRT 在项目的 `final/`，工作目录根下另有一份 MP4。`review/final_review.md` 列出成片实测响度、节奏和可疑切点。
+`clips` 把各项目的组放进同一个队列，默认全部同时生成。生图命令在项目间分配 `--workers`。批量时哪个项目的参考图记录完就先拍哪个。默认成片上限 60 秒，全片 1.2 倍速，1080p、25 fps（Magi-2 的原生帧率）、H.264 CRF 22、AAC 192 kbps / 44.1 kHz，目标 −12 LUFS。成片含字幕、警示语，配置封面后加首帧和内嵌缩略图。视频和 SRT 在项目的 `final/`，工作目录根下另有一份 MP4。`review/final_review.md` 列出成片实测响度、节奏和可疑切点。
 
 字体为思源黑体 SC Heavy（SIL OFL）。配乐用项目的 `bgm/library.json` 记录来源和授权。团队内部经验保留在本机 `%USERPROFILE%\.video-boomer\playbook-private.md`，不随公开仓库分发。
 
@@ -90,5 +90,5 @@ python -m boomer status <generation_id>
 
 ## 进一步阅读和验证
 
-- [主创操作步骤](.claude/skills/drama-ad/SKILL.md) · [创作手册](docs/drama-playbook.md) · [脚本和听审格式](docs/drama-script-spec.md) · [HappyWan 接口与实测](docs/lumos-happywan.md)
+- [主创操作步骤](.claude/skills/drama-ad/SKILL.md) · [创作手册](docs/drama-playbook.md) · [脚本和听审格式](docs/drama-script-spec.md) · [Magi-2 接口与实测](docs/lumos-magi2.md) · [HappyWan 接口与实测](docs/lumos-happywan.md)
 - `python -m unittest discover -v` 运行本地测试。媒体测试通过 FFmpeg 生成短样本，语音识别用模拟结果。测试不提交付费任务，也不加载识别模型。

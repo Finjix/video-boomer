@@ -1,6 +1,6 @@
 """Generate stills and video, split groups and prepare local review material.
 
-Every HappyWan submission's generation id is written to state.json before waiting, so a rerun resumes the wait instead
+Every Magi-2 submission's generation id is written to state.json before waiting, so a rerun resumes the wait instead
 of paying for a new generation (also a rerun of a `--force` command: force only replaces a generation that already
 finished). A failed request is retried 3 times, 3 minutes apart (LUMOS_RETRIES), resubmitting only after the
 generation itself failed; then the clip is skipped and reported. Work runs in parallel threads and streams: a
@@ -552,12 +552,11 @@ def cover(p: Project, force: bool = False) -> Path:
 
 # ---------------------------------------------------------------- clips
 
-# The service accepts up to 45 s, but takes over 30 s timed out at ~27 min (40 s twice, 45 s once), so every take of
-# the pipeline -- auto group, manual group or solo -- is capped at 30 s.
-GEN_MIN_SECONDS, GEN_MAX_SECONDS = 2, 30
+# Magi-2 takes 4-30 s, so every take of the pipeline -- auto group, manual group or solo -- is 4-30 s.
+GEN_MIN_SECONDS, GEN_MAX_SECONDS = 4, 30
 GROUP_MAX_SECONDS = 30
 
-# Every HappyWan take runs in 参考图片 mode: the take is given the people's character sheets (three views and a face),
+# Every Magi-2 take runs in 参考图片 mode: the take is given the people's character sheets (three views and a face),
 # the location's plate and staging master and the keyframes it has, all named in the prompt, and keeps to them from
 # start to end. The first-frame mode is not used: it starts the take on the drawn keyframe's pixels, and the take
 # keeps that image's over-sharp, noisy look, so the shot's look jumps against the rest of the film.
@@ -999,8 +998,9 @@ def _shoot(p: Project, s: dict, g: dict, force: bool) -> Path | dict:
     if not images:
         draw_keyframe(p, s, first)      # without a keyframe_prompt this says what to add
         images = reference_images(p, s, shots, solo)
-    if len(images) > lumos.HAPPYWAN_LIMITS["images"]:
-        raise ValueError(f"{g['id']}: too many reference images, split this group")
+    if len(images) > lumos.MAGI_LIMITS["images"]:
+        raise ValueError(f"{g['id']}: {len(images)} reference images, Magi-2 takes at most "
+                         f"{lumos.MAGI_LIMITS['images']} -- split this group")
     refs = [path for path, _, _ in images]
     generated = [path for path, _, made in images if made]
 
@@ -1014,9 +1014,9 @@ def _shoot(p: Project, s: dict, g: dict, force: bool) -> Path | dict:
         # Resuming an existing job never calls submit, even for projects made before reference review.
         check_references(p, first.get("location"), generated)
         uploaded = [_upload(r, "image-to-video") for r in refs]
-        return lumos.submit_happywan_reference(prompt, uploaded, duration=seconds, aspect_ratio=aspect)
+        return lumos.submit_image_to_video(prompt, uploaded, duration=seconds, aspect_ratio=aspect)
 
-    fp = _fingerprint(prompt, seconds, "reference", aspect, *(_content(r) for r in refs))
+    fp = _fingerprint(prompt, seconds, "magi-2", "reference", aspect, *(_content(r) for r in refs))
     _wait_download(p, f"clip:{g['id']}", submit, dst, fingerprint=fp, reroll=force)
     if not solo:
         return split_group(p, g, dst)
