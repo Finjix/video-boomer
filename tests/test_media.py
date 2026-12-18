@@ -77,7 +77,7 @@ class MediaTest(unittest.TestCase):
         self.assertEqual((main["codec_name"], main["pix_fmt"], audio["codec_name"], audio["sample_rate"]),
                          ("h264", "yuv420p", "aac", "44100"))
         self.assertEqual(thumb["disposition"]["attached_pic"], 1)
-        self.assertEqual(int(main["nb_frames"]), round(edit.total_seconds(edl) * edit.FPS))
+        self.assertEqual(int(main["nb_frames"]), 1 + sum(map(edit.frames, edl["shots"])))
         self.assertIn("无尽冬日", Path(report["subtitles"]).read_text(encoding="utf8"))
         self.assertEqual(mp4.read_bytes(), (self.p.dir.parent / mp4.name).read_bytes())
         self.assertTrue(all(Path(f).exists() for f in report["sheets"]))
@@ -90,6 +90,25 @@ class MediaTest(unittest.TestCase):
             # Every shot is exactly its slice of the AAC as decoded from the exported MP4.
             self.assertEqual(sound(entry["audio"]), (rate, mix[round(rate * a) * 2:round(rate * b) * 2]))
         ffmpeg("-xerror", "-i", mp4, "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-")
+
+    def test_hard_cut_ignores_legacy_hold_and_keeps_audio_at_full_level(self):
+        tone = self.p.path("bgm", "tone.wav")
+        ffmpeg("-f", "lavfi", "-i", "sine=f=400:r=44100:d=2", tone)
+        self.clips()
+        for bgm in (False, True):
+            with self.subTest(bgm=bgm):
+                row = {"clip": "clips/S02.mp4" if bgm else "bgm/tone.wav",
+                       "in": 0, "out": 1, "subs": []}
+                edl = {"shots": [row], "tail": 0.5}
+                if bgm:
+                    edl["bgm"] = [{"track": tone.name, "start": 0, "end": 1.5}]
+                self.p.path("final").mkdir(exist_ok=True)
+                edit.render_audio(self.p, edl)
+                rate, pcm = sound(self.p.path("final", "mix_raw.wav"))
+                self.assertEqual(len(pcm), rate * 4)  # one second of stereo s16
+                samples = memoryview(pcm).cast("h")
+                window = rate // 50  # 10 ms, both channels
+                self.assertGreater(max(samples[-window:]), 0.9 * max(samples))
 
     def test_no_audio_sample_and_static_portrait_render(self):
         for clip, colour in [(self.first, "red"), (self.second, "blue")]:

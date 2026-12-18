@@ -32,7 +32,6 @@ SUB_STYLE = {"16:9": {"size": 96, "margin_v": 172, "max_chars": 16, "outline": 3
 WARNING = {"16:9": ASSETS / "overlay" / "warning_16x9.png", "9:16": ASSETS / "overlay" / "warning_9x16.png"}
 DIALOGUE_LUFS = -16.0
 AMBIENT_LUFS = -26.0           # shots without lines: their wind/room sound stays a bed under the music
-TAIL = 0.5                     # hold the last frame while the music fades out (longer reads as a freeze)
 BGM_GAIN_DB = -9.0             # music bed ~10 dB under dialogue, ducked further while someone speaks
 TARGET_LUFS, TARGET_TP = -12.0, -1.5
 FINAL_SPEED = 1.2              # the whole cut plays at 1.2x (picture and dialogue, pitch kept; music keeps its tempo)
@@ -200,7 +199,7 @@ def build_edl(p: Project) -> dict:
                     subs.append({"text": part, "start": round(cuts[k], 2), "end": round(cuts[k + 1], 2)})
             row["subs"] = subs
             rows.append(row)
-    edl = {"shots": rows, "cover_frame": bool(s.get("cover") or p.path("cover.png").exists()), "tail": TAIL}
+    edl = {"shots": rows, "cover_frame": bool(s.get("cover") or p.path("cover.png").exists())}
     # a reviewer's speed or out-point is final; a shot whose override only moves the in-point still gets fitted
     fixed = {sid for sid, o in overrides.items() if {"speed", "out", "segments"} & set(o)}
     _fit(p, edl, keep={r["id"] for r in rows if r["id"].split(".")[0] in fixed})
@@ -228,7 +227,7 @@ def one_side_of_cuts(sid: str, a: float, b: float, cuts: list[float], voice: lis
 
 def total_seconds(edl: dict) -> float:
     count = int(bool(edl.get("cover_frame"))) + sum(frames(r) for r in edl["shots"])
-    return count / FPS + edl.get("tail", 0.0)
+    return count / FPS
 
 
 def _fit(p: Project, edl: dict, keep: set = frozenset()) -> None:
@@ -285,8 +284,6 @@ def plan_bgm(p: Project, edl: dict) -> list[dict]:
         else:
             sections.append({"mood": mood, "start": round(t, 3), "end": round(t + span(r), 3)})
         t += span(r)
-    if sections:
-        sections[-1]["end"] = round(sections[-1]["end"] + edl.get("tail", 0.0), 3)
     used: dict[str, int] = {}
     for sec in sections:
         pool = [x for x in tracks if x["mood"] == sec["mood"]] or ([] if sec["mood"] == "silence" else tracks)
@@ -416,7 +413,7 @@ def render_audio(p: Project, edl: dict) -> Path:
         d = span(r)
         speed = r.get("speed", 1.0)
         last = i == len(shots) - 1
-        tail = 0.0 if last and not edl.get("tail") else AUDIO_TAIL
+        tail = 0.0 if last else AUDIO_TAIL
         src_end = min(r.get("audio_end", r["out"] + tail * speed), r["out"] + tail * speed)
         ext = round((src_end - r["in"]) / speed, 4)               # timeline length including the L-cut tail
         m = levels[i]
@@ -434,9 +431,10 @@ def render_audio(p: Project, edl: dict) -> Path:
             v_end = (r.get("voice") or [0, 0])[1]
             hold = max(d, min(ext - 0.06, (v_end - r["in"]) / speed + 0.02)) if v_end <= src_end else d
             fade = max(0.03, ext - hold) if ext > d + 0.02 else 0.03
+            fade_filter = "" if last else f"afade=t=out:st={max(0, ext - fade):.4f}:d={fade:.4f},"
             chains.append(f"[{idx}:a]atrim=start={r['in']}:end={src_end},asetpts=PTS-STARTPTS{_tempo(speed)},"
                           f"aresample={SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,volume={gain:.2f}dB,"
-                          f"afade=t=in:d=0.015,afade=t=out:st={max(0, ext - fade):.4f}:d={fade:.4f},"
+                          f"afade=t=in:d=0.015,{fade_filter}"
                           f"adelay={int(round(t0 * 1000))}:all=1[d{i}]")
             labels.append(f"[d{i}]")
         t0 += d
@@ -459,11 +457,13 @@ def render_audio(p: Project, edl: dict) -> Path:
         end = sec["end"] + (0.3 if j + 1 < len(sections) and sections[j + 1].get("track") else 0.0)
         start = max(0.0, start)
         length = end - start
-        fade_out = min(length, 0.35 if j < len(sections) - 1 else 1.5)
+        fade_filter = ""
+        if j + 1 < len(sections):
+            fade_filter = f"afade=t=out:st={max(0, length - 0.35):.3f}:d={min(length, 0.35):.3f},"
         chains.append(f"[{idx}:a]atrim=start={sec.get('offset', 0)}:duration={length:.3f},asetpts=PTS-STARTPTS,"
                       f"aresample={SAMPLE_RATE},aformat=sample_fmts=fltp:channel_layouts=stereo,"
                       f"volume={BGM_GAIN_DB + sec.get('gain_db', 0):.1f}dB,afade=t=in:d=0.25,"
-                      f"afade=t=out:st={max(0, length - fade_out):.3f}:d={fade_out},"
+                      f"{fade_filter}"
                       f"adelay={int(start * 1000)}:all=1[m{j}]")
         music.append(f"[m{j}]")
     if music:
@@ -543,8 +543,7 @@ def render(p: Project, out_name: str | None = None) -> Path:
     mix_idx = n_in() - 1
     fonts = FONT_DIR.as_posix().replace(":", "\\:")
     subs = ass.relative_to(p.dir).as_posix()
-    hold = f",tpad=stop_mode=clone:stop_duration={edl.get('tail', 0.0):.4f}" if edl.get("tail") else ""
-    chains.append(f"{''.join(labels)}concat=n={len(labels)}:v=1:a=0{hold},subtitles={subs}:fontsdir='{fonts}'[vs]")
+    chains.append(f"{''.join(labels)}concat=n={len(labels)}:v=1:a=0,subtitles={subs}:fontsdir='{fonts}'[vs]")
     chains.append(f"[{warn_idx}:v]scale={w}:{h},format=rgba[warn]")
     chains.append("[vs][warn]overlay=0:0:format=auto,format=yuv420p,"
                   "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709[vout]")
@@ -610,7 +609,8 @@ def check_speech_cuts(p: Project, edl: dict | None = None) -> list[str]:
         if r["out"] < dur - 0.02 and media.voiced(levels, r["out"] - 0.04, min(dur, r["out"] + 0.2)):
             # how far the voice goes on past the cut, against what the L-cut tail still lets through
             stops = media.speech_bounds(levels, r["out"] - 0.04, r["out"])[1]
-            heard = min(r.get("audio_end", dur), r["out"] + AUDIO_TAIL * r.get("speed", 1.0))
+            tail = 0.0 if r is edl["shots"][-1] else AUDIO_TAIL
+            heard = min(r.get("audio_end", dur), r["out"] + tail * r.get("speed", 1.0))
             if stops >= dur - 0.06:
                 pass                    # the voice runs to the clip's end: reported below
             elif stops > heard:
