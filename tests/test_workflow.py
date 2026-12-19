@@ -416,12 +416,12 @@ class GenerationTest(unittest.TestCase):
         self.sleep.assert_called_once_with(180)
 
     def test_failed_generation_is_resubmitted_three_minutes_apart_then_skipped(self):
-        self.submit.side_effect = [{"generation_id": f"g{n}"} for n in range(4)]
+        self.submit.side_effect = [{"generation_id": f"g{n}"} for n in range(5)]
         self.api.wait.side_effect = self.api.GenerationFailed("moderation")
-        with self.assertRaisesRegex(RuntimeError, "clip: Lumos failed 4 times, skipped.*#4 GenerationFailed"):
+        with self.assertRaisesRegex(RuntimeError, "clip: Lumos failed 5 times, skipped.*#5 GenerationFailed"):
             self.run_clip()
-        self.assertEqual(self.submit.call_count, 4)
-        self.assertEqual([c.args for c in self.sleep.call_args_list], [(180,)] * 3)
+        self.assertEqual(self.submit.call_count, 5)
+        self.assertEqual([c.args for c in self.sleep.call_args_list], [(180,)] * 4)
         self.assertFalse(self.dst.exists())
         self.assertIsNone(read(self.p.path("state.json"))["clip"])
 
@@ -478,8 +478,8 @@ class GenerationTest(unittest.TestCase):
             upload.assert_not_called()
             write(notes, records)
             self.api.submit_image_to_video.return_value = {"id": "started"}
-            self.api.wait.side_effect = [TimeoutError()] * 4 + [{}]
-            with self.assertRaisesRegex(RuntimeError, "Lumos failed 4 times"):
+            self.api.wait.side_effect = [TimeoutError()] * 5 + [{}]
+            with self.assertRaisesRegex(RuntimeError, "Lumos failed 5 times"):
                 render._shoot(self.p, s, group, True)
             notes.unlink()
             render._shoot(self.p, s, group, True)

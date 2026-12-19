@@ -2,7 +2,7 @@
 
 Every Magi-2 submission's generation id is written to state.json before waiting, so a rerun resumes the wait instead
 of paying for a new generation (also a rerun of a `--force` command: force only replaces a generation that already
-finished). A failed request is retried 3 times, 3 minutes apart (LUMOS_RETRIES), resubmitting only after the
+finished). A failed request is retried 4 times, 3 minutes apart (LUMOS_RETRIES), resubmitting only after the
 generation itself failed; then the clip is skipped and reported. Work runs in parallel threads and streams: a
 keyframe starts as soon as its plate and master exist, and a clip's QA as soon as its group is split. Existing outputs are skipped unless forced.
 """
@@ -30,7 +30,7 @@ SCALE = ("Keep people and props in realistic, coherent proportion, as in a real 
 # middle band (vertical films are also framed this way in their prompts; see the skill's 竖版 notes)
 VERTICAL_SAFE = ("Vertical 9:16 frame: all faces sit in the middle band of the frame; keep the top 15% and the bottom "
                  "quarter free of faces and key props (subtitles and a banner go there).")
-LUMOS_RETRIES = 3          # retries after a failed Lumos request, then the clip is skipped and reported
+LUMOS_RETRIES = 4          # retries after a failed Lumos request, then the clip is skipped and reported
 LUMOS_RETRY_DELAY = 180    # seconds between them
 LUMOS_POLL = 60            # seconds between status checks of a submitted generation
 LUMOS_TIMEOUT_RETRIES = 3  # independent of other failures
