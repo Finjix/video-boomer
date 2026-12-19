@@ -33,7 +33,7 @@ VERTICAL_SAFE = ("Vertical 9:16 frame: all faces sit in the middle band of the f
 LUMOS_RETRIES = 3          # retries after a failed Lumos request, then the clip is skipped and reported
 LUMOS_RETRY_DELAY = 180    # seconds between them
 LUMOS_POLL = 60            # seconds between status checks of a submitted generation
-LUMOS_WAIT_TIMEOUT = 3600  # seconds one wait lasts before it counts as a failed request
+LUMOS_TIMEOUT_RETRIES = 3  # independent of other failures
 
 
 def _log(msg: str) -> None:
@@ -50,22 +50,28 @@ def _content(path: Path) -> str:
 
 
 def _wait_download(p: Project, key: str, submit, dst: Path, *, fingerprint: str, reroll: bool = False) -> Path:
-    """A failed Lumos request is retried LUMOS_RETRIES times, LUMOS_RETRY_DELAY seconds apart. Each retry resumes the
-    saved job if it is still alive (a polling or download error) and submits again only after the generation itself
-    failed. Our own checks (ValueError) are not retried. When the retries are used up the error names the clip, the
-    caller skips it and the command reports it as failed."""
-    errors, last = [], None
-    for attempt in range(LUMOS_RETRIES + 1):
-        if attempt:
-            _log(f"{p.name} {key}: retry {attempt}/{LUMOS_RETRIES} in {LUMOS_RETRY_DELAY // 60} min after: {errors[-1]}")
-            time.sleep(LUMOS_RETRY_DELAY)
+    """Keep confirmed timeouts separate from other errors. Only terminal failures clear a saved ID."""
+    from lumos_api import lumos
+    errors = []
+    failures = 0
+    while True:
         try:
-            return _wait_download_once(p, key, submit, dst, fingerprint=fingerprint, reroll=reroll and not attempt)
+            return _wait_download_once(p, key, submit, dst, fingerprint=fingerprint, reroll=reroll and not errors)
         except Exception as error:
             if isinstance(error, ValueError) and not isinstance(error, (json.JSONDecodeError, UnicodeError)):
-                raise   # our own checks, e.g. unreviewed references or out-of-range durations
+                raise
             last = error
             errors.append(f"{type(error).__name__}: {error}")
+            if isinstance(error, lumos.GenerationFailed) and error.timed_out:
+                attempt = p.state()[key]["timeouts"]
+                limit = LUMOS_TIMEOUT_RETRIES
+            else:
+                failures += 1
+                attempt, limit = failures, LUMOS_RETRIES
+            if attempt > limit:
+                break
+            _log(f"{p.name} {key}: retry {attempt}/{limit} in {LUMOS_RETRY_DELAY // 60} min after: {errors[-1]}")
+            time.sleep(LUMOS_RETRY_DELAY)
     raise RuntimeError(f"{key}: Lumos failed {len(errors)} times, skipped. "
                        + "; ".join(f"#{n} {e}" for n, e in enumerate(errors, 1))) from last
 
@@ -74,21 +80,28 @@ def _wait_download_once(p: Project, key: str, submit, dst: Path, *, fingerprint:
     """Resume the saved job directly. Polling or download errors must not trigger a new paid submission."""
     from lumos_api import lumos, net
     state = p.state().get(key) or {}
+    if state.get("fingerprint") != fingerprint or (reroll and state.get("done")):
+        state = {}
+    if state.get("timeouts", 0) > LUMOS_TIMEOUT_RETRIES:
+        raise ValueError(f"{key}: server timeout retries exhausted")
     gid = state.get("generation_id")
-    if not gid or state.get("fingerprint") != fingerprint or (reroll and state.get("done")):
+    if not gid:
         submitted = submit()
         gid = submitted.get("generation_id") or submitted.get("id")
         if not gid:
             raise RuntimeError(f"{key}: submission returned no generation id")
-        state = {"generation_id": gid, "fingerprint": fingerprint}
+        state = {**state, "generation_id": gid, "fingerprint": fingerprint}
         p.remember(key, state)
         _log(f"{p.name} {key}: submitted {gid}")
     else:
         _log(f"{p.name} {key}: resuming {gid}")
     try:
-        done = lumos.wait(gid, timeout=LUMOS_WAIT_TIMEOUT, poll=LUMOS_POLL)
-    except lumos.GenerationFailed:
-        p.remember(key, None)
+        done = lumos.wait(gid, timeout=None, poll=LUMOS_POLL)
+    except lumos.GenerationFailed as error:
+        if error.generation.get("generation_id") != gid:
+            raise ValueError(f"{key}: mismatched generation ID for {gid}") from error
+        timeouts = state.get("timeouts", 0) + int(error.timed_out)
+        p.remember(key, {"fingerprint": fingerprint, "timeouts": timeouts} if timeouts else None)
         raise
     tmp = dst.with_suffix(".download.mp4")
     net.download(lumos.result_urls(done)[0], tmp, timeout=600)

@@ -16,6 +16,22 @@ class VideoCommandTest(unittest.TestCase):
             cli.main()
         self.assertEqual(exit.exception.code, expected)
 
+    def test_wait_resubmits_only_after_server_timeout(self):
+        self.post.side_effect = [{"generation_id": "first"}, {"generation_id": "second"}]
+        with patch.object(sys, "argv", ["boomer", "i2v", "prompt", "--image", "a.png", "--out", "."]), \
+                patch.object(sys, "stdout"), patch.object(sys, "stderr"), patch.object(cli.time, "sleep") as sleep, \
+                patch.object(cli.lumos, "generation", side_effect=[
+                    {"generation_id": "first", "status": "Failed", "error_message": "生成超时"},
+                    {"generation_id": "second", "status": "Succeeded"}]), \
+                patch.object(cli.lumos, "result_urls", return_value=["url"]), \
+                patch.object(cli.net, "download") as download, self.assertRaises(SystemExit) as exit:
+            cli.main()
+        self.assertEqual(exit.exception.code, 0)
+        sleep.assert_called_once_with(180)
+        self.assertEqual(self.post.call_count, 2)
+        self.upload.assert_called_once()
+        self.assertEqual(download.call_args.args[1].name, "second-1.mp4")
+
     def test_v2v_generates_with_magi(self):
         self.invoke("v2v", "restyle clip", "--video", "src.mp4", "--image", "a.png", "--duration", "6",
                     "--aspect", "9:16")

@@ -382,7 +382,14 @@ class GenerationTest(unittest.TestCase):
         self.p = Project(Path(folder.name))
         self.dst = self.p.path("clip.mp4")
         self.api = Mock()
-        self.api.GenerationFailed = type("GenerationFailed", (RuntimeError,), {})
+        class GenerationFailed(RuntimeError):
+            timed_out = False
+
+            @property
+            def generation(inner):
+                return {"generation_id": self.api.wait.call_args.args[0]}
+
+        self.api.GenerationFailed = GenerationFailed
         self.api.result_urls.return_value = ["local"]
         net = Mock()
         net.download.side_effect = lambda url, dst, timeout: dst.write_bytes(b"result")
@@ -404,7 +411,7 @@ class GenerationTest(unittest.TestCase):
         self.assertEqual(self.run_clip(reroll=True).read_bytes(), b"result")
         self.submit.assert_called_once()
         self.assertEqual(self.api.wait.call_args_list[-1].args, ("new",))
-        self.assertEqual(self.api.wait.call_args.kwargs, {"timeout": 3600, "poll": 60})
+        self.assertEqual(self.api.wait.call_args.kwargs, {"timeout": None, "poll": 60})
         self.assertTrue(self.p.state()["clip"]["done"])
         self.sleep.assert_called_once_with(180)
 
@@ -417,6 +424,17 @@ class GenerationTest(unittest.TestCase):
         self.assertEqual([c.args for c in self.sleep.call_args_list], [(180,)] * 3)
         self.assertFalse(self.dst.exists())
         self.assertIsNone(read(self.p.path("state.json"))["clip"])
+
+    def test_timeout_budget_survives_network_errors_and_restart(self):
+        failure = self.api.GenerationFailed("server timeout")
+        failure.timed_out = True
+        self.api.wait.side_effect = [TimeoutError(), failure, failure, failure, failure]
+        with self.assertRaisesRegex(RuntimeError, "failed 5 times"):
+            self.run_clip()
+        with self.assertRaisesRegex(ValueError, "timeout retries exhausted"):
+            self.run_clip()
+        self.assertEqual(self.submit.call_count, 4)
+        self.assertEqual(self.sleep.call_count, 4)
 
     def test_recovers_within_retries(self):
         self.submit.side_effect = [RuntimeError("network error"), {"generation_id": "g1"}, {"generation_id": "g2"}]

@@ -12,6 +12,7 @@ Video: --out DIR --no-wait; image: --out FILE.png or DIR (without --out: --data 
 from __future__ import annotations
 
 import argparse
+from functools import partial
 import json
 import sys
 import time
@@ -35,14 +36,20 @@ def _uploads(paths, kind):
     return [lumos.upload(Path(p), kind) for p in paths or []]
 
 
-def _finish(args, submitted: dict, suffix: str = ".mp4") -> int:
-    gid = submitted.get("generation_id") or submitted.get("id")
-    print(json.dumps({"generation_id": gid, "status": submitted.get("status")}, ensure_ascii=False), flush=True)
+def _finish(args, submit, suffix: str = ".mp4") -> int:
+    def start():
+        submitted = submit()
+        gid = submitted.get("generation_id") or submitted.get("id")
+        print(json.dumps({"generation_id": gid, "status": submitted.get("status")}, ensure_ascii=False), flush=True)
+        return gid
+
+    gid = start()
     if args.no_wait or not gid:
         return 0
     started = time.monotonic()
-    done = lumos.wait(gid, timeout=args.timeout, poll=10,
+    done = lumos.wait(gid, timeout=args.timeout, poll=60, resubmit=start,
                       on_poll=lambda v: print(f"  {time.monotonic() - started:5.0f}s {v.get('status')}", flush=True))
+    gid = done.get("generation_id") or gid
     out = Path(args.out)
     for n, url in enumerate(lumos.result_urls(done), 1):
         path = net.download(url, out / f"{gid}-{n}{suffix}", timeout=600)
@@ -66,7 +73,7 @@ def main() -> None:
         p.add_argument("--aspect", default="16:9", choices=lumos.MAGI_ASPECTS)
         p.add_argument("--no-audio", action="store_true", help="do not generate audio")
         p.add_argument("--out", help="download folder (default: DATA/output)"); p.add_argument("--data")
-        p.add_argument("--timeout", type=float, default=3600)
+        p.add_argument("--timeout", type=float, help="optional local wait limit in seconds")
         p.add_argument("--no-wait", action="store_true")
         return p
 
@@ -115,13 +122,13 @@ def main() -> None:
                     raise ValueError(f"Magi-2 takes at most {most} reference {kind}s")
             common = dict(duration=args.duration, aspect_ratio=args.aspect, generate_audio=not args.no_audio)
             if args.command == "v2v":
-                submitted = lumos.submit_video_to_video(args.prompt, _uploads(args.video, "video-to-video"),
+                submit = partial(lumos.submit_video_to_video, args.prompt, _uploads(args.video, "video-to-video"),
                                                         images=_uploads(args.image, "video-to-video"),
                                                         audios=_uploads(args.audio, "video-to-video"), **common)
             else:
-                submitted = lumos.submit_image_to_video(args.prompt, _uploads(args.image, "image-to-video"),
+                submit = partial(lumos.submit_image_to_video, args.prompt, _uploads(args.image, "image-to-video"),
                                                         audios=_uploads(args.audio, "image-to-video"), **common)
-            code = _finish(args, submitted)
+            code = _finish(args, submit)
     except credentials.MissingCredential as error:
         print(f"login needed: {error}", file=sys.stderr); code = 2
     except ValueError as error:
