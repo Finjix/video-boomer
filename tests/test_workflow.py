@@ -486,6 +486,28 @@ class GenerationTest(unittest.TestCase):
             self.assertEqual(upload.call_count, len(paths))
             self.api.submit_image_to_video.assert_called_once()
 
+    def test_quality_reshoots_stop_after_four(self):
+        self.api.MAGI_LIMITS = {"images": 10}
+        write(self.p.path("brief.json"), {"aspect": "16:9"})
+        s = {"shots": [shot("A")]}
+        group = {"id": "A", "shots": s["shots"]}
+        write(self.p.path("keyframes", "A.png"), "frame")
+        write(self.p.path("review", "references.json"),
+              {"keyframes/A.png": {"note": "比例协调", "sha256": hashlib.sha256(b"frame").hexdigest()}})
+        self.api.submit_image_to_video.side_effect = [{"id": f"g{n}"} for n in range(6)]
+        self.api.wait.return_value = {}
+        with patch.object(render, "_upload"), patch.object(render, "_discard_review"), redirect_stdout(io.StringIO()):
+            render._shoot(self.p, s, group, True)        # the first take replaces nothing
+            self.assertNotIn("reshoot:A", self.p.state())
+            for n in range(1, 5):
+                render._shoot(self.p, s, group, True)
+                self.assertEqual(self.p.state()["reshoot:A"], n)
+            with self.assertRaisesRegex(ValueError, "A 已质量返工 4 次"):
+                render._shoot(self.p, s, group, True)
+            render._shoot(self.p, s, group, False)       # a resume or plain rerun is not a reshoot
+        self.assertEqual(self.api.submit_image_to_video.call_count, 5)
+        self.sleep.assert_not_called()
+
     def test_changed_prompt_or_finished_reroll_gets_new_id(self):
         for fingerprint, done in (("different", False), ("same", True)):
             self.p.remember("clip", {"generation_id": "old", "fingerprint": fingerprint, "done": done})

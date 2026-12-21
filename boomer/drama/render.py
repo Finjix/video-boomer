@@ -3,7 +3,8 @@
 Every Magi-2 submission's generation id is written to state.json before waiting, so a rerun resumes the wait instead
 of paying for a new generation (also a rerun of a `--force` command: force only replaces a generation that already
 finished). A failed request is retried 4 times, 3 minutes apart (LUMOS_RETRIES), resubmitting only after the
-generation itself failed; then the clip is skipped and reported. Work runs in parallel threads and streams: a
+generation itself failed; then the clip is skipped and reported. A shot is reshot for quality at most
+QUALITY_RESHOOTS times (forced takes that replace its clip). Work runs in parallel threads and streams: a
 keyframe starts as soon as its plate and master exist, and a clip's QA as soon as its group is split. Existing outputs are skipped unless forced.
 """
 from __future__ import annotations
@@ -34,6 +35,7 @@ LUMOS_RETRIES = 4          # retries after a failed Lumos request, then the clip
 LUMOS_RETRY_DELAY = 180    # seconds between them
 LUMOS_POLL = 60            # seconds between status checks of a submitted generation
 LUMOS_TIMEOUT_RETRIES = 3  # independent of other failures
+QUALITY_RESHOOTS = 4       # forced reshoots of a shot that already has a clip, counted in state.json as reshoot:<shot>
 
 
 def _log(msg: str) -> None:
@@ -1000,6 +1002,8 @@ def _shoot(p: Project, s: dict, g: dict, force: bool) -> Path | dict:
     if not GEN_MIN_SECONDS <= seconds <= GEN_MAX_SECONDS:
         raise ValueError(f"{g['id']}: {seconds}s is outside the {GEN_MIN_SECONDS}–{GEN_MAX_SECONDS}s generation range")
     first = shots[0]
+    # A forced take that replaces existing clips is a quality reshoot of each of those shots.
+    reworked = [x["id"] for x in shots if force and p.path("clips", f"{x['id']}.mp4").exists()]
     for x in shots:      # the stage masters of earlier changes, so no shot falls back to the opening layout
         if x.get("cast"):
             _ensure_stage(p, s, x)
@@ -1026,16 +1030,22 @@ def _shoot(p: Project, s: dict, g: dict, force: bool) -> Path | dict:
     def submit():
         # Resuming an existing job never calls submit, even for projects made before reference review.
         check_references(p, first.get("location"), generated)
+        spent = [sid for sid in reworked if p.state().get(f"reshoot:{sid}", 0) >= QUALITY_RESHOOTS]
+        if spent:
+            raise ValueError(f"{'、'.join(spent)} 已质量返工 {QUALITY_RESHOOTS} 次，达到上限，未提交。回到脚本、分镜或参考图"
+                             f"找原因，再请用户决定是否继续（计数在 state.json 的 reshoot:<镜号>）。")
         uploaded = [_upload(r, "image-to-video") for r in refs]
         return lumos.submit_image_to_video(prompt, uploaded, duration=seconds, aspect_ratio=aspect)
 
     fp = _fingerprint(prompt, seconds, "magi-2", "reference", aspect, *(_content(r) for r in refs))
     _wait_download(p, f"clip:{g['id']}", submit, dst, fingerprint=fp, reroll=force)
-    if not solo:
-        return split_group(p, g, dst)
-    dst.with_suffix(".src.json").unlink(missing_ok=True)
-    _discard_review(dst)
-    return dst
+    result = split_group(p, g, dst) if not solo else dst
+    if solo:
+        dst.with_suffix(".src.json").unlink(missing_ok=True)
+        _discard_review(dst)
+    for sid in reworked:
+        p.remember(f"reshoot:{sid}", p.state().get(f"reshoot:{sid}", 0) + 1)
+    return result
 
 
 # ---------------------------------------------------------------- QA
