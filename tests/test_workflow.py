@@ -428,13 +428,13 @@ class GenerationTest(unittest.TestCase):
     def test_timeout_budget_survives_network_errors_and_restart(self):
         failure = self.api.GenerationFailed("server timeout")
         failure.timed_out = True
-        self.api.wait.side_effect = [TimeoutError(), failure, failure, failure, failure]
-        with self.assertRaisesRegex(RuntimeError, "failed 5 times"):
+        self.api.wait.side_effect = [TimeoutError()] + [failure] * 5
+        with self.assertRaisesRegex(RuntimeError, "failed 6 times"):
             self.run_clip()
         with self.assertRaisesRegex(ValueError, "timeout retries exhausted"):
             self.run_clip()
-        self.assertEqual(self.submit.call_count, 4)
-        self.assertEqual(self.sleep.call_count, 4)
+        self.assertEqual(self.submit.call_count, 5)
+        self.assertEqual(self.sleep.call_count, 5)
 
     def test_recovers_within_retries(self):
         self.submit.side_effect = [RuntimeError("network error"), {"generation_id": "g1"}, {"generation_id": "g2"}]

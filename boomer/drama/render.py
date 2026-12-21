@@ -34,7 +34,7 @@ VERTICAL_SAFE = ("Vertical 9:16 frame: all faces sit in the middle band of the f
 LUMOS_RETRIES = 4          # retries after a failed Lumos request, then the clip is skipped and reported
 LUMOS_RETRY_DELAY = 180    # seconds between them
 LUMOS_POLL = 60            # seconds between status checks of a submitted generation
-LUMOS_TIMEOUT_RETRIES = 3  # independent of other failures
+LUMOS_TIMEOUT_RETRIES = 4  # independent of other failures
 QUALITY_RESHOOTS = 4       # forced reshoots of a shot that already has a clip, counted in state.json as reshoot:<shot>
 
 
