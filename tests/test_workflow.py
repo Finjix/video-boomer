@@ -133,10 +133,10 @@ class WorkflowTest(unittest.TestCase):
                           "keyframes/A.png", "keyframes/C.png"])
         self.assertEqual([made for _, _, made in images], [False, False, True, True, True, True])
         prompt = render.group_prompt(self.p, s, groups[0], images)
-        self.assertIn("图1是穿蓝棉袄的胖小伙（小胖）的定妆照（三视图和脸部特写）", prompt)
-        self.assertIn("图3是这个地点的空景", prompt)
-        self.assertIn("图4是这个地点的站位母版", prompt)
-        self.assertIn("图5是镜头1的构图；图6是镜头3的构图。", prompt)
+        self.assertIn("[图片1]是穿蓝棉袄的胖小伙（小胖）的定妆照（三视图和脸部特写）", prompt)
+        self.assertIn("[图片3]是这个地点的空景", prompt)
+        self.assertIn("[图片4]是这个地点的站位母版", prompt)
+        self.assertIn("[图片5]是镜头1的构图；[图片6]是镜头3的构图。", prompt)
         self.assertNotIn("第一帧", prompt)
         s["clip_groups"] = [{"shots": ["A", "B", "C"]}]
         self.assertEqual(render.needed_keyframes(s), {"A", "C", "D"})
@@ -180,9 +180,9 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual([path.name for path, _, _ in images],
                          ["a.png", "L.png", "L.png", "L@A.png", "L@C.png", "A.png", "D.png"])
         prompt = render.group_prompt(self.p, s, g, images)
-        self.assertIn("图3是这个地点开场时的站位母版", prompt)
-        self.assertIn("图4是镜头1之后的场景状态母版（两道墙右移，右屋只剩一半），镜头2起照这张", prompt)
-        self.assertIn("图5是镜头3之后的场景状态母版（第二道墙推到隧道口），镜头4起照这张", prompt)
+        self.assertIn("[图片3]是这个地点开场时的站位母版", prompt)
+        self.assertIn("[图片4]是镜头1之后的场景状态母版（两道墙右移，右屋只剩一半），镜头2起照这张", prompt)
+        self.assertIn("[图片5]是镜头3之后的场景状态母版（第二道墙推到隧道口），镜头4起照这张", prompt)
         self.assertIn("开场站位：两道墙分三间", prompt)
         self.assertIn("镜头1结束时两道墙右移，右屋只剩一半，镜头2起保持。", prompt)
         self.assertIn("不复原", prompt)
@@ -458,7 +458,7 @@ class GenerationTest(unittest.TestCase):
             run.assert_called_once()
 
     def test_new_jobs_check_used_images_before_upload_but_resume_does_not(self):
-        self.api.MAGI_LIMITS = {"images": 10}
+        self.api.SEEDANCE_LIMITS = {"images": 30, "image_edge": (300, 6000), "image_aspect": (0.4, 2.5)}
         write(self.p.path("brief.json"), {"aspect": "16:9"})
         first, second = shot("A", location="L"), shot("B", location="L")
         s = {"shots": [first, second]}
@@ -477,24 +477,24 @@ class GenerationTest(unittest.TestCase):
                     render._shoot(self.p, s, group, True)
             upload.assert_not_called()
             write(notes, records)
-            self.api.submit_image_to_video.return_value = {"id": "started"}
+            self.api.submit_seedance_reference.return_value = {"id": "started"}
             self.api.wait.side_effect = [TimeoutError()] * 5 + [{}]
             with self.assertRaisesRegex(RuntimeError, "Lumos failed 5 times"):
                 render._shoot(self.p, s, group, True)
             notes.unlink()
             render._shoot(self.p, s, group, True)
             self.assertEqual(upload.call_count, len(paths))
-            self.api.submit_image_to_video.assert_called_once()
+            self.api.submit_seedance_reference.assert_called_once()
 
     def test_quality_reshoots_stop_after_four(self):
-        self.api.MAGI_LIMITS = {"images": 10}
+        self.api.SEEDANCE_LIMITS = {"images": 30, "image_edge": (300, 6000), "image_aspect": (0.4, 2.5)}
         write(self.p.path("brief.json"), {"aspect": "16:9"})
         s = {"shots": [shot("A")]}
         group = {"id": "A", "shots": s["shots"]}
         write(self.p.path("keyframes", "A.png"), "frame")
         write(self.p.path("review", "references.json"),
               {"keyframes/A.png": {"note": "比例协调", "sha256": hashlib.sha256(b"frame").hexdigest()}})
-        self.api.submit_image_to_video.side_effect = [{"id": f"g{n}"} for n in range(6)]
+        self.api.submit_seedance_reference.side_effect = [{"id": f"g{n}"} for n in range(6)]
         self.api.wait.return_value = {}
         with patch.object(render, "_upload"), patch.object(render, "_discard_review"), redirect_stdout(io.StringIO()):
             render._shoot(self.p, s, group, True)        # the first take replaces nothing
@@ -505,7 +505,7 @@ class GenerationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "A 已质量返工 4 次"):
                 render._shoot(self.p, s, group, True)
             render._shoot(self.p, s, group, False)       # a resume or plain rerun is not a reshoot
-        self.assertEqual(self.api.submit_image_to_video.call_count, 5)
+        self.assertEqual(self.api.submit_seedance_reference.call_count, 5)
         self.sleep.assert_not_called()
 
     def test_changed_prompt_or_finished_reroll_gets_new_id(self):

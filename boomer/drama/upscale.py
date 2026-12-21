@@ -1,0 +1,301 @@
+"""x2 super-resolution of generated clips before the 2K cut: Real-ESRGAN x2plus on the local NVIDIA GPU.
+
+Seedance 2.6 renders 720p (1280x720 / 720x1280). The cut upscales just the frames each shot uses (with a short
+handle on both sides) 2x to 2560x1440 / 1440x2560, cached as clips/x2/<shot>.mp4 with a note of the source's content
+hash and frame range: a rebuilt cut whose trim stays inside that range reuses it, a reshot clip or a longer trim is
+upscaled again. Frames keep the source's timing; the sound is mixed from the source clip, so the segment has none.
+
+The network (RRDBNet, BSD-3 Real-ESRGAN) is written out here and its weights are hash pinned, so neither basicsr nor
+realesrgan has to be installed; CUDA PyTorch is required. VIDEO_BOOMER_UPSCALE=lanczos swaps in an FFmpeg resize for
+the synthetic test media (never for a delivery).
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import queue
+import re
+import subprocess
+import threading
+import time
+import urllib.request
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
+
+from boomer.drama import media
+from boomer.drama.project import file_lock, read, write
+
+SCALE = 2
+WEIGHTS = "RealESRGAN_x2plus.pth"
+URL = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/" + WEIGHTS
+SHA256 = "49fafd45f8fd7aa8d31ab2a22d14d91b536c34494a5cfe31eb5d89c2fa266abb"
+CRF = 14                      # an intermediate (the final cut re-encodes it)
+_MODEL = None
+_MODEL_LOCK = threading.Lock()
+_GPU_LOCK = threading.RLock()  # one segment on the GPU at a time in this process
+_HELD = 0
+GPU_WAIT = 6 * 3600            # seconds another export may keep the GPU
+
+
+def _log(msg: str) -> None:
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+def _sha(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _folder() -> Path:
+    return Path(os.getenv("VIDEO_BOOMER_SR_DIR", Path.home() / ".cache" / "video-boomer" / "sr"))
+
+
+def _backend() -> str:
+    return os.getenv("VIDEO_BOOMER_UPSCALE", "esrgan")
+
+
+def release() -> None:
+    """Free the network's GPU memory (another export or the listening model may need it next)."""
+    global _MODEL
+    with _MODEL_LOCK:
+        if _MODEL is not None:
+            import torch
+            _MODEL = None
+            torch.cuda.empty_cache()
+
+
+@contextmanager
+def gpu():
+    """Hold the GPU for a run of segments: one process at a time across exports (several projects' `final` run side
+    by side, and two copies of the network do not fit an 8 GB card next to other work); the outermost holder frees
+    the network when it is done."""
+    global _HELD
+    if _backend() != "esrgan":
+        yield
+        return
+    with _GPU_LOCK:
+        outer = _HELD == 0
+        lock = _folder() / "gpu.lock"
+        if outer:
+            try:
+                with file_lock(lock, timeout=0):
+                    pass
+            except TimeoutError:
+                _log("x2: waiting for the GPU (another export is upscaling)")
+        with file_lock(lock, timeout=GPU_WAIT) if outer else nullcontext():
+            _HELD += 1
+            try:
+                yield
+            finally:
+                _HELD -= 1
+                if outer:
+                    release()
+
+
+def weights() -> Path:
+    folder = _folder()
+    path = folder / WEIGHTS
+    if not path.is_file():
+        folder.mkdir(parents=True, exist_ok=True)
+        _log(f"downloading {WEIGHTS} to {folder}")
+        tmp = path.with_suffix(".download")
+        with urllib.request.urlopen(URL, timeout=300) as response:
+            tmp.write_bytes(response.read())
+        tmp.replace(path)
+    if _sha(path) != SHA256:
+        raise ValueError(f"unexpected checksum for {path}; delete it to download again")
+    return path
+
+
+def _network():
+    import torch
+    from torch import nn
+    from torch.nn import functional as F
+
+    class DenseBlock(nn.Module):
+        def __init__(self, feat=64, grow=32):
+            super().__init__()
+            self.conv1 = nn.Conv2d(feat, grow, 3, 1, 1)
+            self.conv2 = nn.Conv2d(feat + grow, grow, 3, 1, 1)
+            self.conv3 = nn.Conv2d(feat + 2 * grow, grow, 3, 1, 1)
+            self.conv4 = nn.Conv2d(feat + 3 * grow, grow, 3, 1, 1)
+            self.conv5 = nn.Conv2d(feat + 4 * grow, feat, 3, 1, 1)
+            self.lrelu = nn.LeakyReLU(0.2, inplace=True)
+
+        def forward(self, x):
+            x1 = self.lrelu(self.conv1(x))
+            x2 = self.lrelu(self.conv2(torch.cat((x, x1), 1)))
+            x3 = self.lrelu(self.conv3(torch.cat((x, x1, x2), 1)))
+            x4 = self.lrelu(self.conv4(torch.cat((x, x1, x2, x3), 1)))
+            return self.conv5(torch.cat((x, x1, x2, x3, x4), 1)) * 0.2 + x
+
+    class RRDB(nn.Module):
+        def __init__(self, feat=64):
+            super().__init__()
+            self.rdb1, self.rdb2, self.rdb3 = DenseBlock(feat), DenseBlock(feat), DenseBlock(feat)
+
+        def forward(self, x):
+            return self.rdb3(self.rdb2(self.rdb1(x))) * 0.2 + x
+
+    class RRDBNet(nn.Module):
+        """Real-ESRGAN's RRDBNet at scale 2: the input is pixel-unshuffled to half size first."""
+        def __init__(self, feat=64, blocks=23):
+            super().__init__()
+            self.conv_first = nn.Conv2d(3 * 4, feat, 3, 1, 1)
+            self.body = nn.Sequential(*[RRDB(feat) for _ in range(blocks)])
+            self.conv_body = nn.Conv2d(feat, feat, 3, 1, 1)
+            self.conv_up1 = nn.Conv2d(feat, feat, 3, 1, 1)
+            self.conv_up2 = nn.Conv2d(feat, feat, 3, 1, 1)
+            self.conv_hr = nn.Conv2d(feat, feat, 3, 1, 1)
+            self.conv_last = nn.Conv2d(feat, 3, 3, 1, 1)
+            self.lrelu = nn.LeakyReLU(0.2, inplace=True)
+
+        def forward(self, x):
+            feat = self.conv_first(F.pixel_unshuffle(x, 2))
+            feat = feat + self.conv_body(self.body(feat))
+            feat = self.lrelu(self.conv_up1(F.interpolate(feat, scale_factor=2, mode="nearest")))
+            feat = self.lrelu(self.conv_up2(F.interpolate(feat, scale_factor=2, mode="nearest")))
+            return self.conv_last(self.lrelu(self.conv_hr(feat)))
+
+    return RRDBNet()
+
+
+def model():
+    """The loaded network on the GPU (half precision), shared by every clip of the process."""
+    global _MODEL
+    with _MODEL_LOCK:
+        if _MODEL is None:
+            try:
+                import torch
+            except ImportError as error:
+                raise RuntimeError("x2 super-resolution needs CUDA PyTorch: pip install torch --index-url "
+                                   "https://download.pytorch.org/whl/cu128") from error
+            if not torch.cuda.is_available():
+                raise RuntimeError("x2 super-resolution needs an NVIDIA GPU with CUDA PyTorch")
+            state = torch.load(weights(), map_location="cpu", weights_only=True)
+            state = state.get("params_ema") or state.get("params") or state
+            net = _network()
+            net.load_state_dict(state, strict=True)
+            torch.backends.cudnn.benchmark = True
+            _MODEL = net.eval().requires_grad_(False).half().to("cuda", memory_format=torch.channels_last)
+        return _MODEL
+
+
+def _size(src: Path) -> tuple[int, int, str]:
+    v = next(s for s in media.probe(src)["streams"] if s["codec_type"] == "video")
+    return int(v["width"]), int(v["height"]), v["r_frame_rate"]
+
+
+ENCODE = ["-c:v", "libx264", "-crf", str(CRF), "-preset", "veryfast", "-pix_fmt", "yuv420p", "-color_range", "tv",
+          "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-an", "-fps_mode", "passthrough"]
+
+
+def _trim(start: int, end: int) -> str:
+    return f"trim=start_frame={start}:end_frame={end},setpts=PTS-STARTPTS"
+
+
+def repeats(src: Path, start: int, end: int) -> set[int]:
+    """Frames of [start, end) (counted from start) that FFmpeg's mpdecimate drops as copies of the frame before.
+    Seedance pads its motion with near-copies (about every 4th frame), which the cut drops with mpdecimate before
+    retiming; the network sharpens the little noise between such a pair into a real difference, so a copy is given
+    the upscaled frame before it instead: the cut still recognises it, and the GPU skips it."""
+    out = subprocess.run([media.FFMPEG, "-hide_banner", "-nostats", "-i", str(src), "-map", "0:v:0", "-vf",
+                          f"{_trim(start, end)},mpdecimate=max=1,showinfo", "-f", "null", "-"],
+                         capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if out.returncode:
+        raise RuntimeError(f"could not scan {src} for repeated frames: {out.stderr[-500:]}")
+    rate = media.fps(src)
+    kept = {round(float(t) * rate) for t in re.findall(r"pts_time:\s*([0-9.]+)", out.stderr)}
+    return {k for k in range(1, end - start) if k not in kept}
+
+
+def _esrgan(src: Path, dst: Path, start: int, end: int) -> None:
+    import torch
+    net = model()
+    copies = repeats(src, start, end)
+    width, height, rate = _size(src)
+    if width % 2 or height % 2:
+        raise ValueError(f"{src}: {width}x{height} cannot be pixel-unshuffled for x2")
+    frame_bytes = width * height * 3
+    decode = subprocess.Popen([media.FFMPEG, "-v", "error", "-i", str(src), "-map", "0:v:0", "-vf",
+                               f"{_trim(start, end)},scale=in_color_matrix=bt709:in_range=tv,format=rgb24",
+                               "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                              stdout=subprocess.PIPE)
+    encode = subprocess.Popen([media.FFMPEG, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s",
+                               f"{width * SCALE}x{height * SCALE}", "-framerate", rate, "-i", "-",
+                               "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p", *ENCODE, str(dst)],
+                              stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    frames: queue.Queue = queue.Queue(maxsize=8)
+    done: queue.Queue = queue.Queue(maxsize=8)
+
+    def reader():
+        while chunk := decode.stdout.read(frame_bytes):
+            if len(chunk) < frame_bytes:
+                break
+            frames.put(chunk)
+        frames.put(None)
+
+    def writer():
+        while (out := done.get()) is not None:
+            encode.stdin.write(out)
+        encode.stdin.close()
+
+    threads = [threading.Thread(target=reader, daemon=True), threading.Thread(target=writer, daemon=True)]
+    for t in threads:
+        t.start()
+    count, last = 0, None
+    try:
+        with torch.inference_mode():
+            while (chunk := frames.get()) is not None:
+                if last is None or count not in copies:
+                    x = torch.frombuffer(bytearray(chunk), dtype=torch.uint8).to("cuda", non_blocking=True)
+                    x = x.view(height, width, 3).permute(2, 0, 1).unsqueeze(0).half().div_(255)
+                    y = net(x.contiguous(memory_format=torch.channels_last))
+                    y = y.clamp_(0, 1).mul_(255).round_().byte()[0].permute(1, 2, 0).contiguous()
+                    last = y.cpu().numpy().tobytes()
+                done.put(last)
+                count += 1
+    finally:
+        done.put(None)
+        threads[1].join()
+        decode.wait()
+        err = encode.communicate()[1]
+    if decode.returncode or encode.returncode:
+        raise RuntimeError(f"x2 super-resolution of {src} failed: {(err or b'').decode(errors='replace')[-2000:]}")
+    if count == 0:
+        raise RuntimeError(f"x2 super-resolution of {src}: no frames decoded")
+
+
+def _lanczos(src: Path, dst: Path, start: int, end: int) -> None:
+    width, height, _ = _size(src)
+    media.run([media.FFMPEG, "-v", "error", "-y", "-i", src, "-map", "0:v:0",
+               "-vf", f"{_trim(start, end)},scale={width * SCALE}:{height * SCALE}:flags=lanczos", *ENCODE, dst])
+
+
+def segment(src: Path, dst: Path, start: int, end: int) -> tuple[Path, int]:
+    """Frames [start, end) of src upscaled 2x into dst; returns (dst, the source frame dst starts at). An existing dst
+    from the same src content that covers the range is reused."""
+    src, dst = Path(src), Path(dst)
+    note = dst.with_suffix(".json")
+    backend = _backend()
+    key = {"source": _sha(src), "model": WEIGHTS if backend == "esrgan" else backend}
+    old = read(note, {}) if dst.exists() else {}
+    if {k: old.get(k) for k in key} == key and old.get("start", 1 << 30) <= start and old.get("end", -1) >= end:
+        return dst, old["start"]
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_suffix(".sr.mp4")
+    started = time.monotonic()
+    if backend == "lanczos":
+        _lanczos(src, tmp, start, end)
+    elif backend == "esrgan":
+        with gpu():
+            _esrgan(src, tmp, start, end)
+    else:
+        raise ValueError(f"VIDEO_BOOMER_UPSCALE={backend!r}: use esrgan (default) or lanczos (tests only)")
+    tmp.replace(dst)
+    write(note, {**key, "start": start, "end": end})
+    _log(f"x2 {src.name} frames {start}-{end} -> {dst.parent.name}/{dst.name} ({time.monotonic() - started:.0f}s)")
+    return dst, start

@@ -12,7 +12,7 @@ from pathlib import Path
 
 FFMPEG = "ffmpeg"
 FFPROBE = "ffprobe"
-AUDIO_RATE = 24000          # PCM samples per second, exactly 960 samples per 25 fps frame
+AUDIO_RATE = 24000          # PCM samples per second, exactly 1000 samples per 24 fps frame
 
 
 def run(args: list, cwd: Path | None = None) -> None:
@@ -251,7 +251,7 @@ def motion(src: Path) -> list[float]:
 
 
 def fps(src: Path) -> float:
-    """The video stream's frame rate (Magi-2 renders 25 fps)."""
+    """The video stream's frame rate (Seedance 2.6 renders 24 fps)."""
     rate = next(s for s in probe(src)["streams"] if s["codec_type"] == "video")["r_frame_rate"]
     num, den = (float(x) for x in rate.split("/"))
     return num / den

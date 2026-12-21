@@ -1,6 +1,6 @@
 """Generate stills and video, split groups and prepare local review material.
 
-Every Magi-2 submission's generation id is written to state.json before waiting, so a rerun resumes the wait instead
+Every Seedance 2.6 submission's generation id is written to state.json before waiting, so a rerun resumes the wait instead
 of paying for a new generation (also a rerun of a `--force` command: force only replaces a generation that already
 finished). A failed request is retried 4 times, 3 minutes apart (LUMOS_RETRIES), resubmitting only after the
 generation itself failed; then the clip is skipped and reported. A shot is reshot for quality at most
@@ -162,9 +162,22 @@ def _light(path: Path, limit: int = 3_000_000) -> Path:
     return out
 
 
+def check_image(path: Path) -> None:
+    """Seedance 2.6 takes reference images with edges of 300-6000 px and an aspect ratio within 2:5-5:2."""
+    from lumos_api import lumos
+    from PIL import Image
+    with Image.open(path) as im:
+        w, h = im.size
+    (low, high), (narrow, wide) = lumos.SEEDANCE_LIMITS["image_edge"], lumos.SEEDANCE_LIMITS["image_aspect"]
+    if not (low <= min(w, h) and max(w, h) <= high and narrow <= w / h <= wide):
+        raise ValueError(f"{path}: {w}x{h} -- Seedance 2.6 reference images need edges of {low}-{high} px and an "
+                         f"aspect ratio within 2:5-5:2; redraw or pad it")
+
+
 def _upload(path: Path, kind: str) -> dict:
     """Upload once per file version and kind (a redrawn keyframe at the same path goes up again)."""
     from lumos_api import lumos
+    check_image(path)
     path = _light(path)
     stat = path.stat()
     key = (str(path), stat.st_size, stat.st_mtime_ns, kind)
@@ -567,11 +580,13 @@ def cover(p: Project, force: bool = False) -> Path:
 
 # ---------------------------------------------------------------- clips
 
-# Magi-2 takes 4-30 s, so every take of the pipeline -- auto group, manual group or solo -- is 4-30 s.
+# Seedance 2.6 takes 4-30 s, so every take of the pipeline -- auto group, manual group or solo -- is 4-30 s.
 GEN_MIN_SECONDS, GEN_MAX_SECONDS = 4, 30
 GROUP_MAX_SECONDS = 30
+RESOLUTION = "720p"        # generated at 720p; the cut upscales every clip 2x (boomer.drama.upscale) to 2K
+MODEL = "seedance-2.6"     # in the take fingerprint: a changed model or resolution never resumes an old job
 
-# Every Magi-2 take runs in 参考图片 mode: the take is given the people's character sheets (three views and a face),
+# Every Seedance 2.6 take runs in 参考图片 mode: the take is given the people's character sheets (three views and a face),
 # the location's plate and staging master and the keyframes it has, all named in the prompt, and keeps to them from
 # start to end. The first-frame mode is not used: it starts the take on the drawn keyframe's pixels, and the take
 # keeps that image's over-sharp, noisy look, so the shot's look jumps against the rest of the film.
@@ -686,7 +701,7 @@ def reference_images(p: Project, s: dict, shots: list[dict], solo: bool = False)
 def reference_legend(images: list[tuple[Path, str, bool]]) -> str:
     if not images:
         return ""
-    return ("；".join(f"图{n}是{text}" for n, (_, text, _) in enumerate(images, 1))
+    return ("；".join(f"[图片{n}]是{text}" for n, (_, text, _) in enumerate(images, 1))
             + "。全程人物外观和场景都照参考图，不换地方，不换衣服。")
 
 
@@ -1015,9 +1030,9 @@ def _shoot(p: Project, s: dict, g: dict, force: bool) -> Path | dict:
     if not images:
         draw_keyframe(p, s, first)      # without a keyframe_prompt this says what to add
         images = reference_images(p, s, shots, solo)
-    if len(images) > lumos.MAGI_LIMITS["images"]:
-        raise ValueError(f"{g['id']}: {len(images)} reference images, Magi-2 takes at most "
-                         f"{lumos.MAGI_LIMITS['images']} -- split this group")
+    if len(images) > lumos.SEEDANCE_LIMITS["images"]:
+        raise ValueError(f"{g['id']}: {len(images)} reference images, Seedance 2.6 takes at most "
+                         f"{lumos.SEEDANCE_LIMITS['images']} -- split this group")
     refs = [path for path, _, _ in images]
     generated = [path for path, _, made in images if made]
 
@@ -1035,9 +1050,10 @@ def _shoot(p: Project, s: dict, g: dict, force: bool) -> Path | dict:
             raise ValueError(f"{'、'.join(spent)} 已质量返工 {QUALITY_RESHOOTS} 次，达到上限，未提交。回到脚本、分镜或参考图"
                              f"找原因，再请用户决定是否继续（计数在 state.json 的 reshoot:<镜号>）。")
         uploaded = [_upload(r, "image-to-video") for r in refs]
-        return lumos.submit_image_to_video(prompt, uploaded, duration=seconds, aspect_ratio=aspect)
+        return lumos.submit_seedance_reference(prompt, uploaded, duration=seconds, aspect_ratio=aspect,
+                                               resolution=RESOLUTION)
 
-    fp = _fingerprint(prompt, seconds, "magi-2", "reference", aspect, *(_content(r) for r in refs))
+    fp = _fingerprint(prompt, seconds, MODEL, RESOLUTION, "reference", aspect, *(_content(r) for r in refs))
     _wait_download(p, f"clip:{g['id']}", submit, dst, fingerprint=fp, reroll=force)
     result = split_group(p, g, dst) if not solo else dst
     if solo:

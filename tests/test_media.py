@@ -15,7 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from boomer.drama import creative, dialogue, edit, listen, media, render, review
+from boomer.drama import creative, dialogue, edit, listen, media, render, review, upscale
 from boomer.drama.project import Project, read, write
 
 
@@ -73,7 +73,7 @@ class MediaTest(unittest.TestCase):
         mp4 = Path(report["video"])
         info = media.probe(mp4)
         main, audio, thumb = info["streams"]
-        self.assertEqual((main["width"], main["height"], main["r_frame_rate"]), (1920, 1080, "25/1"))
+        self.assertEqual((main["width"], main["height"], main["r_frame_rate"]), (2560, 1440, "24/1"))
         self.assertEqual((main["codec_name"], main["pix_fmt"], audio["codec_name"], audio["sample_rate"]),
                          ("h264", "yuv420p", "aac", "44100"))
         self.assertEqual(thumb["disposition"]["attached_pic"], 1)
@@ -123,10 +123,41 @@ class MediaTest(unittest.TestCase):
         edl = read(self.p.path("edl.json"))
         report = read(self.p.path("review", "final_review.json"))
         main = media.probe(report["video"])["streams"][0]
-        self.assertEqual((main["width"], main["height"]), (1080, 1920))
+        self.assertEqual((main["width"], main["height"]), (1440, 2560))
         self.assertEqual(int(main["nb_frames"]), round(edit.total_seconds(edl) * edit.FPS))
         self.assertFalse(any(sound(report["audio"]["mix"])[1]))
         self.assertFalse(Path(report["subtitles"]).read_text(encoding="utf8"))
+
+    def test_upscaled_segments_are_reused_while_they_cover_the_trim(self):
+        # 24 fps with every 4th frame a copy of the one before, the way Seedance pads its motion
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=18:d=2", "-vf", "fps=24", "-c:v", "libx264",
+               "-pix_fmt", "yuv420p", self.first)
+        copies = upscale.repeats(self.first, 0, 48)
+        self.assertGreaterEqual(len(copies), 10)
+        self.assertTrue(all(b - a >= 2 for a, b in zip(sorted(copies), sorted(copies)[1:])))
+        dst = self.p.path("clips", "x2", "S01.mp4")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(upscale.segment(self.first, dst, 6, 40), (dst, 6))
+            made = dst.stat().st_mtime_ns
+            self.assertEqual(upscale.segment(self.first, dst, 10, 30), (dst, 6))   # inside: reused
+            self.assertEqual(dst.stat().st_mtime_ns, made)
+            self.assertEqual(upscale.segment(self.first, dst, 2, 30), (dst, 2))    # starts earlier: upscaled again
+        main = media.probe(dst)["streams"]
+        self.assertEqual([(x["codec_type"], x["width"], x["height"], x["nb_frames"]) for x in main],
+                         [("video", 640, 360, "28")])
+
+    def test_reference_images_must_fit_seedance(self):
+        from PIL import Image
+        for size, ok in (((1536, 1024), True), ((299, 600), False), ((3000, 1000), False), ((6001, 3000), False)):
+            path = self.p.path(f"ref-{size[0]}x{size[1]}.png")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", size).save(path)
+            with self.subTest(size=size):
+                if ok:
+                    render.check_image(path)
+                else:
+                    with self.assertRaisesRegex(ValueError, "Seedance 2.6"):
+                        render.check_image(path)
 
     def test_split_preserves_all_frames_and_invalidates_prior_review(self):
         source = self.p.path("clips", "groups", "S01-S02.mp4")
@@ -152,13 +183,13 @@ class MediaTest(unittest.TestCase):
         seconds, spans = render.group_timing(group["shots"])
         cut = spans[0][1]
         video = self.p.path("test.mp4")
-        ffmpeg("-f", "lavfi", "-i", f"color=black:size=160x90:rate=24:d={cut}[a];"
-               f"color=white:size=160x90:rate=24:d={seconds - cut}[b];[a][b]concat=n=2:v=1:a=0",
+        ffmpeg("-f", "lavfi", "-i", f"color=black:size=640x360:rate=24:d={cut}[a];"
+               f"color=white:size=640x360:rate=24:d={seconds - cut}[b];[a][b]concat=n=2:v=1:a=0",
                "-f", "lavfi", "-i", f"sine=f=330:r=44100:d={seconds}", "-c:v", "libx264", "-c:a", "aac", video)
 
         def draw(prompt, dst, *args, **kwargs):
             dst.parent.mkdir(parents=True, exist_ok=True)
-            Image.new("RGB", (320, 180), "orange").save(dst)
+            Image.new("RGB", (640, 360), "orange").save(dst)
 
         def record_fixture(*files):
             path = self.p.path("review", "references.json")
@@ -169,8 +200,8 @@ class MediaTest(unittest.TestCase):
             write(path, records)
 
         api, net = Mock(), Mock()
-        api.submit_image_to_video.side_effect = [{"generation_id": "group"}, {"generation_id": "solo"}]
-        api.MAGI_LIMITS = {"images": 10}
+        api.submit_seedance_reference.side_effect = [{"generation_id": "group"}, {"generation_id": "solo"}]
+        api.SEEDANCE_LIMITS = {"images": 30, "image_edge": (300, 6000), "image_aspect": (0.4, 2.5)}
         api.result_urls.return_value = ["file"]
         api.upload.return_value = {"id": "ref"}
         net.download.side_effect = lambda url, dst, timeout: shutil.copyfile(video, dst)
@@ -184,30 +215,31 @@ class MediaTest(unittest.TestCase):
             first = render.clips(self.p)
             self.assertEqual(set(first), {"S01-S02", "qa:S01", "qa:S02"})
             self.assertTrue(self.p.path(first["qa:S02"]["audio"]).is_file())
-            prompt, uploaded = api.submit_image_to_video.call_args.args
+            prompt, uploaded = api.submit_seedance_reference.call_args.args
             self.assertIn("守夜人压低声音说", prompt)
             self.assertEqual(prompt.count(sample["shots"][0]["dialogue"][0]["line"]), 1)
             # The take is shown the empty location and the opening composition, both named in the prompt.
             self.assertEqual(len(uploaded), 2)
-            self.assertIn("图1是这个地点的空景", prompt)
-            self.assertIn("图2是镜头1的构图", prompt)
-            self.assertEqual(api.submit_image_to_video.call_args.kwargs["duration"], seconds)
+            self.assertIn("[图片1]是这个地点的空景", prompt)
+            self.assertIn("[图片2]是镜头1的构图", prompt)
+            self.assertEqual(api.submit_seedance_reference.call_args.kwargs["duration"], seconds)
+            self.assertEqual(api.submit_seedance_reference.call_args.kwargs["resolution"], "720p")
             qa = self.second.with_suffix(".qa.json")
             write(qa, dict(read(qa), matches_script=True))
             again = render.clips(self.p)
             self.assertTrue(again["qa:S02"]["matches_script"])
-            api.submit_image_to_video.assert_called_once()
+            api.submit_seedance_reference.assert_called_once()
             with patch.object(render.traceback, "print_exception"):
                 pending = render.clips(self.p, only=["S02"], force=True, solo=True)
             self.assertIn("clips/S02.first.png", str(pending["S02"]))
-            api.submit_image_to_video.assert_called_once()
+            api.submit_seedance_reference.assert_called_once()
             record_fixture("clips/S02.first.png")
             take = render.clips(self.p, only=["S02"], force=True, solo=True)
             self.assertTrue(self.second.with_suffix(".first.png").is_file())
             self.assertFalse(self.second.with_suffix(".src.json").exists())
             self.assertIsNone(take["qa:S02"]["matches_script"])
-            self.assertEqual(api.submit_image_to_video.call_count, 2)
-            self.assertIn("图2是这个镜头开头的构图", api.submit_image_to_video.call_args.args[0])
+            self.assertEqual(api.submit_seedance_reference.call_count, 2)
+            self.assertIn("[图片2]是这个镜头开头的构图", api.submit_seedance_reference.call_args.args[0])
             self.assertEqual(generate.call_count, 3)
 
     def test_local_ear_hears_blind_and_records_only_current_takes(self):

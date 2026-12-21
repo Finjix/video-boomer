@@ -12,9 +12,11 @@ r"""A drama-ad project folder: the brief, the creative files, generated media an
   masters/<location>.png     staging masters: the location's people in its blocking, wide (character sheets + plate
                              as references); a reference for every keyframe there with people in it
   keyframes/<shot>.png       first frames (Codex image_gen, character sheets + plate + master as references)
-  clips/<shot>.mp4           Magi-2 clips (+ <shot>.audio.wav, <shot>.qa.json and <shot>.src.json when cut out
-                             of a clip group, <shot>.first.png when a solo re-shoot starts from the old clip's opening)
+  clips/<shot>.mp4           Seedance 2.6 clips at 720p (+ <shot>.audio.wav, <shot>.qa.json and <shot>.src.json
+                             when cut out of a clip group, <shot>.first.png when a solo re-shoot starts from the old
+                             clip's opening)
   clips/groups/              clip-group generations, their prompts and cut reports
+  clips/x2/<shot>.mp4        the frames the cut uses, upscaled 2x for the 2K render (boomer.drama.upscale)
   cover.png                  cover (Codex image_gen)
   review/keyframes.jpg       plates, masters, keyframes and cover on one sheet
   edl.json                   edit decision list: trims and subtitles per shot (editable)
@@ -34,7 +36,7 @@ from boomer.common import data_dir
 
 ROOT = Path(__file__).resolve().parents[2]
 ASSETS = ROOT / "assets"
-ASPECTS = {"16:9": (1920, 1080), "9:16": (1080, 1920)}
+ASPECTS = {"16:9": (2560, 1440), "9:16": (1440, 2560)}     # 2K deliveries: 720p clips upscaled 2x
 _STATE_LOCK = threading.Lock()
 
 

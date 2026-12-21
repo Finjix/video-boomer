@@ -32,26 +32,26 @@ class VideoCommandTest(unittest.TestCase):
         self.upload.assert_called_once()
         self.assertEqual(download.call_args.args[1].name, "second-1.mp4")
 
-    def test_v2v_generates_with_magi(self):
+    def test_v2v_generates_with_seedance(self):
         self.invoke("v2v", "restyle clip", "--video", "src.mp4", "--image", "a.png", "--duration", "6",
                     "--aspect", "9:16")
         self.post.assert_called_once()
         method, path, body = self.post.call_args.args
         self.assertEqual((method, path), ("POST", "/generations/video-to-video"))
-        self.assertEqual(body["model"], "magi-2")
-        self.assertEqual((body["duration"], body["aspect_ratio"], body["resolution"]), (6, "9:16", "1080p"))
+        self.assertEqual((body["model"], body["generation_mode"]), ("doubao-seedance-2-6-261215", "reference_video"))
+        self.assertEqual((body["duration"], body["aspect_ratio"], body["resolution"]), (6, "9:16", "720p"))
         self.assertEqual(len(body["reference_videos"]), 1)
         self.assertEqual(len(body["reference_images"]), 1)
 
-    def test_v2v_rejects_what_magi_cannot_take_before_upload(self):
+    def test_v2v_rejects_what_seedance_cannot_take_before_upload(self):
         for options in (["--mode", "edit"], ["--resolution", "720P"], ["--duration", "auto"]):
             with self.subTest(options=options), patch.object(sys, "argv", ["boomer", "v2v", "p", "--video", "v.mp4",
                                                                           *options]), \
                     patch.object(sys, "stderr"), self.assertRaises(SystemExit) as exit:
                 cli.main()
             self.assertEqual(exit.exception.code, 2)
-        self.invoke("v2v", "p", "--video", *[f"{n}.mp4" for n in range(6)], expected=2)
-        self.invoke("v2v", "p", "--video", "v.mp4", "--audio", *[f"{n}.mp3" for n in range(6)], expected=2)
+        self.invoke("v2v", "p", "--video", *[f"{n}.mp4" for n in range(11)], expected=2)
+        self.invoke("v2v", "p", "--video", "v.mp4", "--audio", *[f"{n}.mp3" for n in range(11)], expected=2)
         self.upload.assert_not_called()
         self.post.assert_not_called()
 
@@ -59,17 +59,19 @@ class VideoCommandTest(unittest.TestCase):
         self.invoke("i2v", "prompt", "--image", "a.png", "--duration", "8", "--aspect", "9:16")
         method, path, body = self.post.call_args.args
         self.assertEqual((method, path), ("POST", "/generations/image-to-video"))
-        self.assertEqual((body["model"], body["generation_mode"]), ("magi-2", "image"))
-        self.assertEqual((body["duration"], body["aspect_ratio"], body["resolution"]), (8, "9:16", "1080p"))
+        self.assertEqual((body["model"], body["generation_mode"]), ("doubao-seedance-2-6-261215", "image"))
+        self.assertEqual((body["duration"], body["aspect_ratio"], body["resolution"]), (8, "9:16", "720p"))
+        self.invoke("i2v", "prompt", "--image", "a.png", "--resolution", "1080p", "--aspect", "adaptive")
+        self.assertEqual(self.post.call_args.args[2]["resolution"], "1080p")
 
-    def test_i2v_rejects_what_magi_cannot_take_before_upload(self):
-        for options in (["--duration", "3"], ["--duration", "31"], ["--duration", "auto"], ["--aspect", "adaptive"],
+    def test_i2v_rejects_what_seedance_cannot_take_before_upload(self):
+        for options in (["--duration", "3"], ["--duration", "31"], ["--duration", "auto"], ["--aspect", "2:1"],
                         ["--resolution", "720P"]):
             with self.subTest(options=options), patch.object(sys, "argv", ["boomer", "i2v", "p", "--image", "a.png",
                                                                           *options]), \
                     patch.object(sys, "stderr"), self.assertRaises(SystemExit) as exit:
                 cli.main()
             self.assertEqual(exit.exception.code, 2)
-        self.invoke("i2v", "p", "--image", *[f"{n}.png" for n in range(11)], expected=2)
+        self.invoke("i2v", "p", "--image", *[f"{n}.png" for n in range(31)], expected=2)
         self.upload.assert_not_called()
         self.post.assert_not_called()

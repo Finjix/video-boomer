@@ -6,27 +6,31 @@ A shot lasts frames(r) / FPS s on the timeline; every timeline computation goes 
 subtitles and music stay in sync.
 
 Audio pass: per-shot dialogue levelled to the same loudness, BGM sections by mood with fades and ducking under speech,
-two-pass loudness normalisation to -12 LUFS. Video pass: 25 fps CFR (Magi-2's own rate), ASS subtitles (Source Han Sans SC Heavy, styled
-after the sample), the warning overlay, a cover frame at the head and the cover embedded as the thumbnail.
-H.264 CRF 22, 1080p, AAC 192 kbps 44.1 kHz.
+two-pass loudness normalisation to -12 LUFS. Video pass: the 720p clips' used frames upscaled 2x (boomer.drama.upscale),
+24 fps CFR (Seedance 2.6's own rate), ASS subtitles (Source Han Sans SC Heavy, styled after the sample), the warning
+overlay, a cover frame at the head and the cover embedded as the thumbnail. H.264 CRF 22, 2K (2560x1440 / 1440x2560),
+AAC 192 kbps 44.1 kHz.
 """
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from boomer.drama import creative, dialogue, media
+from boomer.drama import creative, dialogue, media, upscale
 from boomer.drama.project import ASSETS, Project, read, write
 
-FPS = 25                       # Magi-2 renders 25 fps; the cut keeps that rate
+FPS = 24                       # Seedance 2.6 renders 24 fps; the cut keeps that rate
 SAMPLE_RATE = 44100
 FONT_DIR = ASSETS / "fonts" / "source-han-sans-sc"
 FONT_NAME = "Source Han Sans SC Heavy"
-# calibrated against the sample: 8 glyphs = 526 px wide at 1920x1080, glyph bottom at y=894
+# calibrated against the sample: 8 glyphs = 526 px wide at 1920x1080, glyph bottom at y=894; the subtitles keep that
+# 1080p layout (PlayRes) and libass scales them to the 2K frame
+SUB_LAYOUT = {"16:9": (1920, 1080), "9:16": (1080, 1920)}
 SUB_STYLE = {"16:9": {"size": 96, "margin_v": 172, "max_chars": 16, "outline": 3, "shadow": 2},
              "9:16": {"size": 96, "margin_v": 306, "max_chars": 11, "outline": 3, "shadow": 2}}
 WARNING = {"16:9": ASSETS / "overlay" / "warning_16x9.png", "9:16": ASSETS / "overlay" / "warning_9x16.png"}
@@ -43,6 +47,7 @@ TAIL_KEEP = 2.5                # the generated clip is used as it is, from its f
                                # loses what lingers more than this after the last word, and every shot ends on its
                                # last moving frame (a frozen tail reads as a stall before the cut)
 AUDIO_TAIL = 0.3               # L-cut: a shot's sound may run this far past its picture, fading under the next shot
+SR_HANDLE = 0.2                # seconds upscaled on each side of a trim, so a nudged in/out reuses the 2x frames
 
 
 def _q(t: float) -> float:
@@ -337,7 +342,7 @@ def subtitle_events(edl: dict) -> list[tuple[float, float, str]]:
 
 
 def write_subs(p: Project, edl: dict) -> tuple[Path, Path]:
-    w, h = p.size
+    w, h = SUB_LAYOUT[p.brief["aspect"]]
     st = SUB_STYLE[p.brief["aspect"]]
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -492,6 +497,21 @@ def render_audio(p: Project, edl: dict) -> Path:
     return out
 
 
+def upscaled(p: Project, r: dict) -> tuple[Path, float]:
+    """The row's frames (with SR_HANDLE either side) upscaled 2x, and the source time the segment starts at."""
+    clip = p.path(r["clip"])
+    rate = (r.get("motion") or media.motion_stats(clip))["fps"]
+    start = max(0, math.floor((r["in"] - SR_HANDLE) * rate + 1e-6))
+    end = math.ceil((r["out"] + SR_HANDLE) * rate - 1e-6) + 4          # the render reads 3 frames past the out-point
+    path, first = upscale.segment(clip, p.path("clips", "x2", f"{r['id']}.mp4"), start, end)
+    return path, first / rate
+
+
+def _upscale_rows(p: Project, rows: list[dict]) -> list[tuple[Path, float]]:
+    with upscale.gpu():
+        return [upscaled(p, r) for r in rows]
+
+
 def render(p: Project, out_name: str | None = None) -> Path:
     edl = read(p.path("edl.json"))
     w, h = p.size
@@ -500,8 +520,11 @@ def render(p: Project, out_name: str | None = None) -> Path:
         # the sound and subtitles start one frame in for the cover frame; without it they would run a frame late
         raise FileNotFoundError(f"{p.path('cover.png')} missing: run `cover {p.name}` first")
     p.path("final").mkdir(parents=True, exist_ok=True)
-    ass, _ = write_subs(p, edl)
-    mix = render_audio(p, edl)
+    with ThreadPoolExecutor(max_workers=1) as pool:      # the GPU upscales while the sound is mixed
+        pictures = pool.submit(lambda: _upscale_rows(p, edl["shots"]))
+        ass, _ = write_subs(p, edl)
+        mix = render_audio(p, edl)
+        sources = pictures.result()
     cover = p.path("cover.png")
     cover_jpg = p.path("final", "cover.jpg")
     if cover.exists():
@@ -517,22 +540,23 @@ def render(p: Project, out_name: str | None = None) -> Path:
                      f"in_color_matrix=bt601:out_color_matrix=bt709,crop={w}:{h},setsar=1,format=yuv420p")
         chains.append(f"[0:v]{cover_fit},fps={FPS},trim=end_frame=1,setpts=PTS-STARTPTS,setparams=range=tv[vh]")
         labels.append("[vh]")
-    for i, r in enumerate(edl["shots"]):
-        inputs += ["-i", str(p.path(r["clip"]))]
+    for i, (r, (source, offset)) in enumerate(zip(edl["shots"], sources)):
+        inputs += ["-i", str(source)]
         idx = n_in() - 1
         speed = r.get("speed", 1.0)
         clip = p.path(r["clip"])
+        a, b = r["in"] - offset, r["out"] - offset         # times in the upscaled segment
         # a clip padded with repeated frames (e.g. every 4th frame a copy) loses the copies first,
         # so the blend below spreads the real frames evenly instead of stuttering on each copy
         motion = r.get("motion") or media.motion_stats(clip)
         dedup = "mpdecimate=max=1," if motion["dedup"] else ""
         if abs(speed - 1.0) < 1e-3 and abs(motion["fps"] - FPS) < 0.01 and not dedup:     # source frames as they are
-            cut = f"trim=start_frame={round(r['in'] * FPS)}:end_frame={round(r['in'] * FPS) + frames(r)},setpts=PTS-STARTPTS"
+            cut = f"trim=start_frame={round(a * FPS)}:end_frame={round(a * FPS) + frames(r)},setpts=PTS-STARTPTS"
         else:
             # a sped-up shot (or a clip at another rate) is retimed by blending (framerate), never by fps=,
             # which repeats or drops whole frames; take 3 extra source frames so the exact frame count below
             # never needs a cloned (frozen) frame
-            cut = (f"trim=start={r['in']}:end={r['out'] + 3 / FPS:.4f},{dedup}setpts=(PTS-STARTPTS)/{speed:.4f},"
+            cut = (f"trim=start={a:.4f}:end={b + 3 / FPS:.4f},{dedup}setpts=(PTS-STARTPTS)/{speed:.4f},"
                    f"framerate=fps={FPS}:interp_start=32:interp_end=224")
         chains.append(f"[{idx}:v]{cut},{fit},tpad=stop_mode=clone:stop=2,trim=end_frame={frames(r)},"
                       f"setpts=PTS-STARTPTS,setparams=range=tv[v{i}]")
@@ -544,7 +568,7 @@ def render(p: Project, out_name: str | None = None) -> Path:
     fonts = FONT_DIR.as_posix().replace(":", "\\:")
     subs = ass.relative_to(p.dir).as_posix()
     chains.append(f"{''.join(labels)}concat=n={len(labels)}:v=1:a=0,subtitles={subs}:fontsdir='{fonts}'[vs]")
-    chains.append(f"[{warn_idx}:v]scale={w}:{h},format=rgba[warn]")
+    chains.append(f"[{warn_idx}:v]scale={w}:{h}:flags=lanczos,format=rgba[warn]")
     chains.append("[vs][warn]overlay=0:0:format=auto,format=yuv420p,"
                   "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709[vout]")
     name = out_name or f"{p.name}_{aspect.replace(':', 'x')}.mp4"
