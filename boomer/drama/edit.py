@@ -532,7 +532,6 @@ def render(p: Project, out_name: str | None = None) -> Path:
                    f"scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h}", "-q:v", "2", cover_jpg])
     inputs, chains, labels = [], [], []
     n_in = lambda: sum(1 for x in inputs if x == "-i")
-    fit = f"scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h},setsar=1,format=yuv420p"
     head = bool(edl.get("cover_frame") and cover_jpg.exists())
     if head:
         inputs += ["-loop", "1", "-framerate", str(FPS), "-t", f"{1 / FPS:.4f}", "-i", str(cover_jpg)]
@@ -558,7 +557,7 @@ def render(p: Project, out_name: str | None = None) -> Path:
             # never needs a cloned (frozen) frame
             cut = (f"trim=start={a:.4f}:end={b + 3 / FPS:.4f},{dedup}setpts=(PTS-STARTPTS)/{speed:.4f},"
                    f"framerate=fps={FPS}:interp_start=32:interp_end=224")
-        chains.append(f"[{idx}:v]{cut},{fit},tpad=stop_mode=clone:stop=2,trim=end_frame={frames(r)},"
+        chains.append(f"[{idx}:v]{cut},setsar=1,format=yuv420p,tpad=stop_mode=clone:stop=2,trim=end_frame={frames(r)},"
                       f"setpts=PTS-STARTPTS,setparams=range=tv[v{i}]")
         labels.append(f"[v{i}]")
     inputs += ["-i", str(WARNING[aspect])]

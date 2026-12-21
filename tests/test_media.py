@@ -43,10 +43,10 @@ class MediaTest(unittest.TestCase):
         write(self.p.path("script.json"), {"title": "示例", "shots": self.shots})
 
     def clips(self):
-        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:d=2.5",
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24:d=2.5",
                "-f", "lavfi", "-i", "sine=f=400:r=44100:d=1",
                "-af", "adelay=300:all=1,apad=whole_dur=2.5", "-c:v", "libx264", "-c:a", "aac", self.first)
-        ffmpeg("-f", "lavfi", "-i", "color=orange:size=320x180:rate=24:d=2.5", "-c:v", "libx264", self.second)
+        ffmpeg("-f", "lavfi", "-i", "color=orange:size=1280x720:rate=24:d=2.5", "-c:v", "libx264", self.second)
 
     def command(self, *args):
         cmd = [sys.executable, "-m", "boomer.drama", args[0], str(self.p.dir), *args[1:]]
@@ -112,7 +112,7 @@ class MediaTest(unittest.TestCase):
 
     def test_no_audio_sample_and_static_portrait_render(self):
         for clip, colour in [(self.first, "red"), (self.second, "blue")]:
-            ffmpeg("-f", "lavfi", "-i", f"color={colour}:size=180x320:rate=24:d=2", "-c:v", "libx264", clip)
+            ffmpeg("-f", "lavfi", "-i", f"color={colour}:size=720x1280:rate=24:d=2", "-c:v", "libx264", clip)
         write(self.p.path("brief.json"), dict(self.p.brief, aspect="9:16"))
         sample = creative.prepare_analysis(self.p)
         self.assertIsNone(sample["sample_audio"])
