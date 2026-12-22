@@ -5,7 +5,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from boomer.drama import dialogue, edit, media
+from boomer.drama import dialogue, edit, listen, media
 from boomer.drama.project import Project, write
 
 
@@ -44,7 +44,9 @@ class TimingTest(unittest.TestCase):
 
     def test_dedup_only_for_periodic_repeats(self):
         for diffs, expected in [([0.0] * 24, False), ([0.0, 3.0, 2.0, 5.0] * 6, True)]:
-            with patch.object(media, "motion", return_value=diffs), patch.object(media, "fps", return_value=24):
+            lit = [100.0] * len(diffs)
+            with patch.object(media, "signal", return_value=(diffs, lit, lit)), \
+                    patch.object(media, "fps", return_value=24):
                 self.assertEqual(media.motion_stats(Path("clip.mp4"))["dedup"], expected)
 
     def test_trim_stays_on_one_side_of_a_hard_cut(self):
@@ -57,13 +59,14 @@ class TimingTest(unittest.TestCase):
         self.assertIn("inside the line", out.getvalue())
 
     def test_final_check_reports_a_hard_cut_inside_a_shot(self):
-        diffs = [1.0] * 100
+        diffs = [1.0] * 96
         diffs[2 * edit.FPS] = diffs[70] = 40.0  # the edit point at 2 s, and a stray cut at 2.92 s (24 fps) inside S02
         with tempfile.TemporaryDirectory() as d:
             p = Project(Path(d))
             write(p.path("edl.json"), {"shots": [{"id": "S01", "in": 0, "out": 2, "speed": 1},
                                                  {"id": "S02", "in": 0, "out": 2, "speed": 1}]})
-            with patch.object(media, "motion", return_value=diffs):
+            lit = [100.0] * len(diffs)
+            with patch.object(media, "signal", return_value=(diffs, lit, lit)):
                 problems = edit.check_cuts(p, Path("final.mp4"))
         self.assertEqual(len(problems), 1)
         self.assertTrue(problems[0].startswith("S02: hard cut inside the shot at 2.92s"))
@@ -73,6 +76,34 @@ class TimingTest(unittest.TestCase):
         self.assertEqual(dialogue.lines({"draft_lines": draft}), draft)
         self.assertEqual(dialogue.lines({"draft_lines": draft, "lines": []}), [])
         self.assertEqual(dialogue.lines({"draft_lines": draft, "lines": [{"text": "停手"}]}), [{"text": "停手"}])
+
+
+class SpeechSpeedTest(unittest.TestCase):
+    def test_a_short_shout_keeps_its_delivery(self):
+        slow = [{"text": "坐稳了！", "start": 1.1, "end": 2.2}]
+        self.assertEqual(edit.speech_speed(slow), 1.0)
+        # the same pace in a spoken sentence is sped up
+        self.assertGreater(edit.speech_speed([{"text": "坐稳了吗我们走", "start": 0.0, "end": 2.6}]), 1.0)
+        # a shot with a shout and a sentence takes its pace from the sentence alone
+        both = slow + [{"text": "木头只够搭帐篷", "start": 2.5, "end": 3.9}]
+        self.assertEqual(edit.speech_speed(both), edit.speech_speed(both[1:]))
+
+
+class AlignLinesTest(unittest.TestCase):
+    @staticmethod
+    def chars(text: str, start: float = 0.2, step: float = 0.2):
+        return [{"text": ch, "start": round(start + k * step, 2), "end": round(start + (k + 1) * step, 2)}
+                for k, ch in enumerate(text)]
+
+    def test_a_misheard_last_word_still_ends_where_the_voice_does(self):
+        self.assertEqual(listen.align_lines(["坐稳了！"], self.chars("坐稳啦")), [(0.2, 0.8)])
+        self.assertEqual(listen.align_lines(["无尽冬日", "开砍！"], self.chars("无尽冬日开卡")), [(0.2, 1.0), (1.0, 1.4)])
+
+    def test_heard_words_between_two_lines_belong_to_neither(self):
+        # 嗯 is heard between the lines and in no script line: neither line takes it
+        self.assertEqual(listen.align_lines(["走吧", "快点"], self.chars("走吧嗯快点")), [(0.2, 0.6), (0.8, 1.2)])
+        # a stretch misheard across two lines is not split between them
+        self.assertEqual(listen.align_lines(["走吧", "快点"], self.chars("走八怪点")), [(0.2, 0.4), (0.8, 1.0)])
 
 
 class LocalReviewTest(unittest.TestCase):
@@ -157,7 +188,7 @@ class LocalReviewTest(unittest.TestCase):
 
     def test_existing_hand_edited_times_are_not_realigned(self):
         actual = [{"text": "机位二", "start": 0.8, "end": 1.4}]
-        write(self.qa, {"lines": actual, "best_in": 0.3})
+        write(self.qa, dict(dialogue.prepare(self.p, self.shot), lines=actual))
         with redirect_stdout(io.StringIO()):
             row = edit.build_edl(self.p)["shots"][0]
         self.assertEqual(row["voice"], [0.8, 1.4])

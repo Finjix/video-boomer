@@ -1,27 +1,31 @@
 """Drama-ad workflow. Give projects as paths, or use --data DIR / VIDEO_BOOMER_DATA.
 
-  new NAME --direction TEXT_OR_FILE [--assets DIR ...] [--sample-video MP4] [--aspect 16:9|9:16]
+  new NAME --direction TEXT_OR_FILE [--assets DIR ...] [--sample-video MP4] [--sample-script TEXT_OR_FILE]
+      [--aspect 16:9|9:16] [--max-seconds 60] [--notes TEXT_OR_FILE]
   analyze NAME              sample sheets, audio for direct listening and asset paths
-  check NAME...             check inputs and write script.md, keeping changed script versions
+  check NAME...             check inputs, write script.md (keeping changed script versions), draw stage/ diagrams
   variant SRC NAME --aspect 9:16    copy the story and music for reframing
-  groups NAME               show generation lengths and shot timing
-  images NAME...            draw missing plates, masters, first frames and covers
-  plates|masters|keyframes NAME... [--shots ID ...] [--force]
-  sheet|cover NAME...       make a contact sheet or generate a cover
-  clips NAME... [--shots ID ...] [--force] [--solo] [--no-qa]
-                            shoot by group, split and prepare each shot for review
-  qa NAME... [--shots ID ...] [--force]    local audio, sheets and subtitle timing drafts
+  groups NAME               each take: length, shot timing, counts of sheets / diagrams / stills / relay frames, the
+                            takes it waits for, how long the waiting chain is, takes that could merge, stale references
+  stills NAME [--ids ID ...] [--force] | --ok ID ...
+                            draw the script's reference stills (Nano Banana 3), one image each with a board and clues;
+                            once looked at and accepted (--ok) it is what the takes of the still's shots get
+  clips NAME... [--shots ID ...] [--force] [--solo] [--fresh] [--no-qa] [--workers N]
+                            shoot by take, split and prepare each shot for listening and looking
+  qa NAME... [--shots ID ...] [--force] [--workers N]   local audio, sheets, picture hints and subtitle timing drafts
   listen NAME... [--shots ID ...] [--force]  hear the takes with local ASR (Qwen3-ASR), beside the script
   listen NAME --sample | --final [--shots ID ...] | --range START END [--source final|sample|ID]
-  note NAME JSON_OR_FILE    record what was heard in clips/<shot>.qa.json
-  refs NAME [FILE ...] [--all]   list reference images to open (default: those without a valid record)
-  note-refs NAME JSON_OR_FILE    record what was seen on the listed images
+  look NAME... [--shots ID ...] [--force]    each take's checklist, picture hints and boards, faces across shots
+  note NAME JSON_OR_FILE    record what was heard and seen (clips/<shot>.qa.json, clips/<shot>.look.json)
+  cover NAME...             preview the cover: a frame of the cut with the title (final/cover.jpg)
   edl NAME...               edit from dialogue timings and review/edl_overrides.json
-  final NAME... [--rebuild] [--no-review]  render, then export review material
+  final NAME... [--rebuild] [--unreviewed] [--no-review]  render, then export review material
   review NAME...            sheets, pacing, cut checks and audio from the final MP4
 
-Generation commands share --workers across the named projects. `clips` runs every named project's groups from one
-queue in this process, all at once unless --workers caps it.
+`clips` runs every named project's takes from one queue in this process, all at once unless --workers caps the
+generations; a take that is given frames of earlier takes at its location waits for them. `final` rebuilds edl.json
+when a clip, a listening or picture record, review/edl_overrides.json, the script or the music library changed,
+and stops (leaving edl.json as it was) while a shot is still unheard or unseen. `review` and `listen --final` read final/edl.json, the EDL the MP4 was cut from.
 """
 from __future__ import annotations
 
@@ -37,10 +41,10 @@ import traceback
 from pathlib import Path
 
 from boomer.common import DATA_ENV, data_dir, use_data_dir
-from boomer.drama import creative, edit, listen, media, render, review
-from boomer.drama.project import Project, collect_assets, write
+from boomer.drama import creative, edit, listen, look, media, render, review, stage, stills
+from boomer.drama.project import Project, collect_assets, read, write
 
-MULTI = ("check", "images", "plates", "masters", "keyframes", "qa", "cover", "sheet", "edl", "final", "review")
+MULTI = ("check", "qa", "cover", "edl", "final", "review")
 
 
 def _work_folder(a) -> None:
@@ -73,37 +77,43 @@ def _print_check(p: Project) -> bool:
     p.snapshot_script()
     write(p.path("script.md"), creative.script_markdown(p.script()))
     print(f"CHECK: ok  {p.path('script.md')}")
+    for diagram in stage.draw_all(p, p.script()):
+        print("stage:", diagram)
     for note in creative.notes(p):
         print("note:", note)
     return True
 
 
-def _generate(a, p: Project, workers: int) -> bool:
-    """Run the requested stage directly. Only explicit stage inputs are needed."""
-    if getattr(a, "shots", None):
-        key = "locations" if a.cmd in ("plates", "masters") else "shots"
-        unknown = set(a.shots) - {x["id"] for x in p.script().get(key, [])}
+def _qa(a, p: Project, workers: int) -> bool:
+    if a.shots:
+        unknown = set(a.shots) - {x["id"] for x in p.script().get("shots", [])}
         if unknown:
-            print(f"unknown {key}: {', '.join(sorted(unknown))}")
+            print(f"unknown shots: {', '.join(sorted(unknown))}")
             return False
-    if a.cmd == "cover":
-        print(render.cover(p, force=a.force))
-        return True
-    if a.cmd == "images":
-        results = render.images(p, workers=workers)
-    else:
-        results = getattr(render, a.cmd)(p, only=a.shots, force=a.force, workers=workers)
+    results = render.qa(p, only=a.shots, force=a.force, workers=workers)
     failed = {k: str(v) for k, v in results.items() if isinstance(v, Exception)}
     print(json.dumps({"done": sorted(k for k in results if k not in failed), "failed": failed}, ensure_ascii=False,
                      indent=1, default=str))
-    if a.cmd == "images" and "sheet" in results and not isinstance(results["sheet"], Exception):
-        print("sheet:", results["sheet"])
     return not failed
 
 
 def _final(a, p: Project) -> bool:
-    if a.rebuild or not p.path("edl.json").exists():
-        edit.build_edl(p)
+    """Export the cut. A rebuilt EDL is planned in memory and written only when the export goes ahead."""
+    exists = p.path("edl.json").exists()
+    reasons = [] if a.rebuild or not exists else edit.stale_reasons(p, read(p.path("edl.json")))
+    fresh = a.rebuild or bool(reasons) or not exists
+    edl = edit.build_edl(p, save=False) if fresh else read(p.path("edl.json"))
+    missing = edit.unreviewed(edl)
+    if missing and not a.unreviewed:
+        print(f"final: 还没审完：{'、'.join(missing)}。listen / look 之后用 note 记录；要先出一版草稿看，加 --unreviewed"
+              + (f"（edl.json 未改：{'; '.join(reasons)}）" if reasons else ""))
+        return False
+    if missing:
+        print(f"warning: 草稿，未审：{'、'.join(missing)}")
+    if fresh:
+        write(p.path("edl.json"), edl)
+        if reasons:
+            print(f"edl.json rebuilt: {'; '.join(reasons)}")
     out = edit.render(p)
     info = media.probe(out)
     v = next(s for s in info["streams"] if s["codec_type"] == "video")
@@ -119,10 +129,10 @@ def _one(a, p: Project, workers: int) -> bool:
     """One project's run of a MULTI command."""
     if a.cmd == "check":
         return _print_check(p)
-    elif a.cmd in ("plates", "masters", "keyframes", "qa", "images", "cover"):
-        return _generate(a, p, workers)
-    elif a.cmd == "sheet":
-        print(render.contact_sheet(p))
+    elif a.cmd == "qa":
+        return _qa(a, p, workers)
+    elif a.cmd == "cover":
+        print(edit.cover(p))
     elif a.cmd == "edl":
         e = edit.build_edl(p)
         for problem in edit.check_speech_cuts(p, e):
@@ -145,7 +155,7 @@ def _options(a, workers: int) -> list[str]:
     out = []
     if getattr(a, "shots", None):
         out += ["--shots", *a.shots]
-    for flag in ("force", "no_review", "rebuild"):
+    for flag in ("force", "no_review", "rebuild", "unreviewed"):
         if getattr(a, flag, False):
             out.append("--" + flag.replace("_", "-"))
     if hasattr(a, "workers"):
@@ -157,11 +167,14 @@ def _clips(a) -> None:
     """Every named project's groups from one shared queue (render.clips_many), reported per project."""
     projects = [Project(d) for d in dict.fromkeys(Project(name).dir for name in a.names)]
     for p in projects:
+        problems = creative.check(p)        # the script may have changed since `check`: never shoot from a bad one
+        if problems:
+            raise SystemExit(f"{p.name}: fix the script first (python -m boomer.drama check):\n  " + "\n  ".join(problems))
         unknown = set(a.shots or []) - {x["id"] for x in p.script().get("shots", [])}
         if unknown:
             raise SystemExit(f"{p.name}: unknown shots: {', '.join(sorted(unknown))}")
     results = render.clips_many(projects, only=a.shots, force=a.force, workers=a.workers, solo=a.solo,
-                                check=not a.no_qa)
+                                check=not a.no_qa, fresh=a.fresh)
     ok = True
     for p in projects:
         r = results[p.dir]
@@ -173,6 +186,51 @@ def _clips(a) -> None:
                          indent=1, default=str), flush=True)
     if not ok:
         raise SystemExit(3)
+
+
+def _stills(a, p: Project) -> None:
+    """Generate the script's stills (all at once) or accept looked-at ones."""
+    s = p.script()
+    known = [st["id"] for st in stills.entries(s)]
+    try:
+        if a.ok:
+            for line in stills.accept(p, a.ok):
+                print(line)
+            return
+        unknown = set(a.ids or []) - set(known)
+        if unknown or not known:
+            raise ValueError(f"unknown stills: {', '.join(sorted(unknown))}" if unknown else
+                             "the script asks for no stills (script.json \"stills\")")
+        problems = creative.check(p)
+        if problems:
+            raise SystemExit(f"{p.name}: fix the script first (python -m boomer.drama check):\n  " + "\n  ".join(problems))
+        results = stills.generate(p, a.ids, force=a.force)
+    except ValueError as error:
+        raise SystemExit(f"error: {error}") from None
+    failed = {k: str(v) for k, v in results.items() if isinstance(v, Exception)}
+    for sid, rec in results.items():
+        if sid in failed:
+            continue
+        print(f"still {sid}: board {rec['board']}")
+        ready, _ = stills.status(p, s, next(st for st in stills.entries(s) if st["id"] == sid))
+        print(f"  {stills.path(p, sid)}  {'；'.join(rec['hints']) or '没有自动提示'}" + ("（已认可）" if ready else ""))
+        if not ready:
+            print(f"  看对照图和原图：能用就 stills {p.name} --ok {sid}；不能用就改 prompt 再生成，"
+                  f"或 stills {p.name} --ids {sid} --force 重新生成")
+    if failed:
+        print(json.dumps({"failed": failed}, ensure_ascii=False, indent=1))
+        raise SystemExit(3)
+
+
+def _look(a) -> None:
+    try:
+        for name in a.names:
+            p = Project(name)
+            if len(a.names) > 1:
+                print(f"\n======== {p.name} ========", flush=True)
+            look.run(p, a.shots, force=a.force)
+    except (ValueError, OSError, RuntimeError) as error:
+        raise SystemExit(f"error: {error}") from None
 
 
 def _listen(a) -> None:
@@ -202,7 +260,7 @@ def _many(a) -> None:
         if not _one(a, Project(projects[0]), budget):
             raise SystemExit(3)
         return
-    if a.cmd in ("check", "sheet"):
+    if a.cmd in ("check", "cover"):
         ok = True
         for folder in projects:
             print(f"\n======== {folder.name} ========", flush=True)
@@ -257,44 +315,52 @@ def main() -> None:
     va.add_argument("--aspect", choices=("16:9", "9:16"), required=True)
     for name in ("analyze", "groups"):
         add(name).add_argument("name")
-    for name in ("check", "sheet", "edl"):
+    st = add("stills"); st.add_argument("name"); st.add_argument("--ids", nargs="+", help="only these stills")
+    st.add_argument("--force", action="store_true", help="draw the image again even if it matches the script")
+    st.add_argument("--ok", nargs="+", metavar="ID", help="the image was looked at and is good enough for its takes")
+    for name in ("check", "cover", "edl"):
         add(name).add_argument("names", nargs="+")
     fi = add("final")
     fi.add_argument("names", nargs="+")
     fi.add_argument("--no-review", action="store_true", help="skip local review material")
     fi.add_argument("--rebuild", action="store_true", help="rebuild an existing edl.json from current clips and timings")
+    fi.add_argument("--unreviewed", action="store_true",
+                    help="export even though some shots are not listened to or looked at yet (a draft)")
     add("review").add_argument("names", nargs="+")
-    for name in ("plates", "masters", "keyframes", "clips", "qa"):
+    for name in ("clips", "qa", "look"):
         g = add(name); g.add_argument("names", nargs="+"); g.add_argument("--shots", nargs="+")
         g.add_argument("--force", action="store_true")
         if name == "clips":
             g.add_argument("--workers", type=int, default=0,
-                           help="generations at once across all the named projects (default 0: every group at once)")
-        else:
-            g.add_argument("--workers", type=int, default=8, help="parallel jobs, shared by all the named projects")
-        if name == "clips":
+                           help="generations at once across all the named projects (default 0: every take at once)")
             g.add_argument("--solo", action="store_true", help="generate the --shots one by one, not with their clip group")
-            g.add_argument("--no-qa", action="store_true", help="do not run QA on the new clips")
-    im = add("images"); im.add_argument("names", nargs="+"); im.add_argument("--workers", type=int, default=8)
-    cv = add("cover"); cv.add_argument("names", nargs="+"); cv.add_argument("--force", action="store_true")
+            g.add_argument("--fresh", action="store_true",
+                           help="a reshoot is not given the old clip's opening (when the fault is in it: a wrong face, "
+                                "costume or staging from the start)")
+            g.add_argument("--no-qa", action="store_true", help="do not prepare the new clips for review")
+        elif name == "qa":
+            g.add_argument("--workers", type=int, default=6, help="parallel jobs, shared by all the named projects")
     li = add("listen"); li.add_argument("names", nargs="+"); li.add_argument("--shots", nargs="+")
     li.add_argument("--force", action="store_true", help="transcribe again even if this take was heard")
     li.add_argument("--sample", action="store_true", help="the sample video's sound")
     li.add_argument("--final", action="store_true", help="each shot of the exported mix, beside its subtitles")
     li.add_argument("--range", nargs=2, type=float, metavar=("START", "END"), help="a stretch, in seconds")
     li.add_argument("--source", default="final", help="for --range: final (timeline), sample or a shot id")
-    for name in ("note", "note-refs"):
-        g = add(name); g.add_argument("name"); g.add_argument("observations", help="JSON text or a .json file")
-    rf = add("refs"); rf.add_argument("name"); rf.add_argument("files", nargs="*")
-    rf.add_argument("--all", action="store_true", help="also images that already have a valid record")
+    g = add("note"); g.add_argument("name"); g.add_argument("observations", help="JSON text or a .json file")
     a = ap.parse_args()
     if a.cmd == "clips" and (a.force or a.solo) and not a.shots:
         ap.error("clips --force / --solo re-shoots (and pays for) every group: name them with --shots")
+    if a.cmd == "stills" and a.ok and (a.ids or a.force):
+        ap.error("stills --ok accepts images already drawn: run it without --ids / --force")
+    if a.cmd == "stills" and a.force and not a.ids:
+        ap.error("stills --force draws (and pays for) every still again: name them with --ids")
     _work_folder(a)
     if a.cmd in MULTI:
         return _many(a)
     if a.cmd == "listen":
         return _listen(a)
+    if a.cmd == "look":
+        return _look(a)
     if a.cmd == "clips":
         return _clips(a)
     p = Project(a.name)
@@ -325,24 +391,35 @@ def main() -> None:
         shutil.copy2(src.path("script.json"), p.path("source_script.json"))
         print(f"project {p.dir}: {a.aspect} variant of {src.name}")
         print("re-frame script.json for the new aspect by hand (framing fields only; docs/drama-script-spec.md, "
-              "横竖版), then check and images")
+              "横竖版), then check, stills (when the script has any: they are drawn again for this aspect) and clips")
     elif a.cmd == "analyze":
         print(json.dumps(creative.prepare_analysis(p), ensure_ascii=False, indent=1))
+    elif a.cmd == "stills":
+        _stills(a, p)
 
-    elif a.cmd in ("note", "note-refs", "refs"):
+    elif a.cmd == "note":
         try:
-            if a.cmd == "refs":
-                listen.refs(p, a.files, everything=a.all)
-            else:
-                (listen.note if a.cmd == "note" else listen.note_refs)(p, listen.read_observations(a.observations))
+            listen.note(p, listen.read_observations(a.observations))
         except (ValueError, FileNotFoundError) as error:
             raise SystemExit(f"error: {error}") from None
 
     elif a.cmd == "groups":
-        for g in render.clip_groups(p.script()):
+        s = p.script()
+        takes = render.clip_groups(s)
+        for g in takes:
             total, spans = render.group_timing(g["shots"])
-            print(f"{g['id']:8} {total:2d}s  " + "  ".join(
-                f"{x['id']} {a:g}-{b:g}" for x, (a, b) in zip(g["shots"], spans)))
+            images = render.reference_images(p, s, g["shots"])
+            kinds = {k: sum(i["kind"] == k for i in images) for k in ("sheet", "stage", "still", "relay")}
+            waits = render.waits_for(s, takes, g)
+            unready = [st["id"] for st in stills.for_shots(s, g["shots"]) if not stills.status(p, s, st)[0]]
+            print(f"{g['id']:8} {total:2d}s  " + "  ".join(f"{x['id']} {a:g}-{b:g}" for x, (a, b) in zip(g["shots"], spans))
+                  + f"  | 定妆照 {kinds['sheet']} 站位图 {kinds['stage']} 参考照 {kinds['still']} 接力帧 {kinds['relay']}"
+                  + (f" | 等 {', '.join(waits)}" if waits else "")
+                  + (f" | 参考照还不能用 {', '.join(unready)}（不拍）" if unready else ""))
+        for note in render.plan_notes(s, takes):
+            print("note:", note)
+        for note in render.stale(p, s):
+            print("warning:", note)
 
 
 if __name__ == "__main__":

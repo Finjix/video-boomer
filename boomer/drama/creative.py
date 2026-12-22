@@ -16,6 +16,12 @@ def chars(line: str) -> int:
     return len(spoken(line))
 
 
+def off_screen(shot: dict, line: dict) -> bool:
+    """A line said by a character the shot's `cast` leaves out (no `cast`: nobody in frame, as everywhere else):
+    heard, not seen."""
+    return line.get("who") not in (None, "extra") and line.get("who") not in (shot.get("cast") or [])
+
+
 def prepare_analysis(p: Project) -> dict:
     """The agent sees and hears the reference directly, on the same timeline."""
     out = {"assets": [a["path"] for a in p.assets()]}
@@ -29,10 +35,102 @@ def prepare_analysis(p: Project) -> dict:
     return out
 
 
+# Script fields the pipeline reads; anything else is a typo.
+FIELDS = {
+    "script": {"title", "style", "cast", "locations", "shots", "clip_groups", "cover", "story", "logline", "must_know",
+               "terms", "review_notes", "stills"},
+    "cast": {"id", "asset", "name", "look_zh", "voice"},
+    "location": {"id", "place", "blocking", "stage", "background_motion"},
+    "shot": {"id", "seconds", "location", "cast", "shot", "camera", "video_prompt", "dialogue", "must_show", "acting",
+             "end_state", "changes", "stage", "background", "music", "window", "gen_seconds", "solo", "continue_from",
+             "beat", "logic"},
+    "dialogue": {"who", "speaker", "line", "emotion", "at"},
+    "cover": {"title", "subtitle", "shot", "at"},
+}
+# Fields of the old workflow that drew a still for every place and take: an old script says to delete them (a
+# reference still is asked for only where needed, in the script's `stills`).
+RETIRED = {"look_en", "plate_prompt", "keyframe_prompt", "prompt", "mode"}
+
+
+def _fields(kind: str, where: str, value) -> list[str]:
+    if not isinstance(value, dict):
+        return [f"{where}: must be an object"]
+    return [f"{where}: unknown field {key!r}" + (" (no longer used: stills are not drawn for every place and take any "
+                                                 "more; ask for one where needed in the script's stills, then delete it)"
+                                                 if key in RETIRED else "")
+            for key in sorted(set(value) - FIELDS[kind])]
+
+
+def _label(kind: str, value) -> str:
+    return f"{kind} {value.get('id') if isinstance(value, dict) else repr(value)}"
+
+
+# Fields read as text; a number, list or null there is an input error.
+TEXT = {"script": ("title", "style", "logline", "review_notes"), "cast": ("asset", "name", "look_zh", "voice"),
+        "location": ("place", "blocking", "background_motion"),
+        "shot": ("location", "shot", "camera", "video_prompt", "must_show", "acting", "end_state", "changes",
+                 "background", "logic", "music"),
+        "dialogue": ("speaker", "emotion"), "cover": ("title", "subtitle")}
+
+
+def _ids_list(value) -> bool:
+    return isinstance(value, list) and all(isinstance(i, str) for i in value)
+
+
+def _types(s: dict) -> list[str]:
+    """Values of the wrong type, for a script whose entries are objects with ids: the later checks read them as
+    text and id lists."""
+    errors = [f"script: {key} must be text" for key in TEXT["script"] if key in s and not isinstance(s[key], str)]
+    groups = s.get("clip_groups")
+    if groups is not None and not (isinstance(groups, list) and all(
+            _ids_list(g) or isinstance(g, dict) and _ids_list(g.get("shots", [])) for g in groups)):
+        errors.append('clip_groups: each group is a list of shot ids or {"shots": [shot ids]}')
+    for c in s.get("cast", []):
+        errors += [f"cast {c['id']}: {key} must be text" for key in TEXT["cast"] if key in c and not isinstance(c[key], str)]
+    for loc in s.get("locations", []):
+        errors += [f"location {loc['id']}: {key} must be text" for key in TEXT["location"]
+                   if key in loc and not isinstance(loc[key], str)]
+    cover = s.get("cover")
+    if isinstance(cover, dict):
+        errors += [f"cover: {key} must be text" for key in TEXT["cover"] if key in cover and not isinstance(cover[key], str)]
+    for x in s["shots"]:
+        sid = x["id"]
+        errors += [f"{sid}: {key} must be text" for key in TEXT["shot"] if key in x and not isinstance(x[key], str)]
+        if "cast" in x and not _ids_list(x["cast"]):
+            errors.append(f"{sid}: cast must be a list of cast ids")
+        if "continue_from" in x and not (isinstance(x["continue_from"], str) or _ids_list(x["continue_from"])):
+            errors.append(f"{sid}: continue_from must be a shot id or a list of shot ids")
+        if any(not isinstance(d.get("line"), str) for d in x.get("dialogue", [])):
+            errors.append(f"{sid} dialogue: line must be text")
+        if any(key in d and not isinstance(d[key], str) for d in x.get("dialogue", []) for key in TEXT["dialogue"]):
+            errors.append(f"{sid} dialogue: speaker and emotion must be text")
+    return errors
+
+
 def check(p: Project) -> list[str]:
     """Only concrete input errors. Creative choices and timing targets are reviewed separately."""
-    from boomer.drama import render
+    from boomer.drama import render, stage, stills
     s, errors = p.script(), []
+    errors += _fields("script", "script", s)
+    if errors:
+        return errors
+    for key, kind in (("cast", "cast"), ("locations", "location"), ("shots", "shot")):
+        if not isinstance(s.get(key, []), list):
+            errors.append(f"{key} must be a list")
+            continue
+        for x in s.get(key, []):
+            errors += _fields(kind, str(x.get("id")) if kind == "shot" and isinstance(x, dict) else _label(kind, x), x)
+    if errors:
+        return errors                           # what follows reads every entry as an object
+    for x in s.get("shots", []):
+        if not isinstance(x.get("dialogue", []), list):
+            errors.append(f"{x.get('id')}: dialogue must be a list")
+            continue
+        errors += [e for d in x.get("dialogue", []) for e in _fields("dialogue", f"{x.get('id')} dialogue", d)]
+    if s.get("cover"):
+        errors += _fields("cover", "cover", s["cover"])
+    if errors:
+        return errors
     shots = s.get("shots", [])
     if not shots:
         return ["script has no shots"]
@@ -44,11 +142,14 @@ def check(p: Project) -> list[str]:
             errors.append(f"{key}: duplicate id")
     if errors:
         return errors
+    errors += _types(s)
+    if errors:
+        return errors                           # what follows reads these fields as text and id lists
     assets = {a["id"] for a in p.assets()}
     cast = {c["id"] for c in s.get("cast", [])}
     locations = {loc["id"] for loc in s.get("locations", [])}
     for c in s.get("cast", []):
-        if c.get("asset") not in assets:
+        if "asset" in c and c["asset"] not in assets:
             errors.append(f"cast {c['id']}: asset {c.get('asset')!r} not in brief")
     for x in shots:
         sid = x["id"]
@@ -57,18 +158,7 @@ def check(p: Project) -> list[str]:
         for who in x.get("cast", []):
             if who not in cast:
                 errors.append(f"{sid}: unknown cast {who}")
-        for d in x.get("dialogue", []):
-            if d.get("who") not in cast | {"extra"}:
-                errors.append(f"{sid}: unknown speaker {d.get('who')!r}")
-            if not chars(d.get("line", "")):
-                errors.append(f"{sid}: empty line")
-            at = d.get("at")
-            length = x.get("seconds")
-            length = render.gen_seconds(x) if isinstance(length, (int, float)) and length > 0 else render.GEN_MAX_SECONDS
-            if at is not None and not (isinstance(at, list) and len(at) == 2
-                                       and all(isinstance(v, (int, float)) and math.isfinite(v) for v in at)
-                                       and 0 <= at[0] < at[1] <= length):
-                errors.append(f"{sid}: dialogue at must be [start, end] seconds inside the take")
+        timing = len(errors)
         for key in ("seconds", "window", "gen_seconds"):
             if key not in x and key != "seconds":
                 continue
@@ -77,14 +167,54 @@ def check(p: Project) -> list[str]:
                 errors.append(f"{sid}: {key} must be a positive number")
             elif key == "gen_seconds" and not (render.GEN_MIN_SECONDS <= value <= render.GEN_MAX_SECONDS and int(value) == value):
                 errors.append(f"{sid}: gen_seconds must be a whole number from {render.GEN_MIN_SECONDS} to {render.GEN_MAX_SECONDS}")
-        if "changes" in x and (not isinstance(x["changes"], str) or not x["changes"].strip()):
+        length = render.gen_seconds(x) if len(errors) == timing else render.GEN_MAX_SECONDS
+        for d in x.get("dialogue", []):
+            if not isinstance(d.get("who"), str) or d["who"] not in cast | {"extra"}:
+                errors.append(f"{sid}: unknown speaker {d.get('who')!r}")
+            if not chars(d["line"]):
+                errors.append(f"{sid}: empty line")
+            at = d.get("at")
+            if at is not None and not (isinstance(at, list) and len(at) == 2
+                                       and all(isinstance(v, (int, float)) and math.isfinite(v) for v in at)
+                                       and 0 <= at[0] < at[1] <= length):
+                errors.append(f"{sid}: dialogue at must be [start, end] seconds inside the take")
+        if "changes" in x and not x["changes"].strip():
             errors.append(f"{sid}: changes must describe the lasting change in words")
         if x.get("changes") and not x.get("location"):
             errors.append(f"{sid}: changes need a location")
-        if "mode" in x:
-            errors.append(f"{sid}: {render.NO_MODE}")
+        earlier = {y["id"] for y in shots[:shots.index(x)]}
+        for ref in render._ids(x.get("continue_from")):
+            if ref not in earlier:
+                errors.append(f"{sid}: continue_from {ref!r} must be an earlier shot")
+        lines = [spoken(d.get("line", "")) for d in x.get("dialogue", [])]
+        for field in ("video_prompt", "acting", "must_show"):
+            raw = x.get(field, "")
+            for m in QUOTED.finditer(raw):
+                # text on a sign or screen that someone reads out is written in the prompt and said in a line
+                if spoken(m[1]) and any(spoken(m[1]) in line for line in lines) and not any(
+                        w in raw[max(0, m.start() - 8):m.start()] for w in SCREEN_WORDS):
+                    errors.append(f"{sid}: {field} quotes the line “{m[1]}”; lines belong in dialogue only "
+                                  f"(the prompt would say it twice)")
+    used = {x.get("location") for x in shots}
+    for loc in s.get("locations", []):
+        if loc["id"] in used and not (isinstance(loc.get("place"), str) and loc["place"].strip()):
+            errors.append(f"location {loc['id']}: place must describe the place in words (Chinese): layout, furnishing, light")
+    cover = s.get("cover") or {}
+    if cover:
+        if not (isinstance(cover.get("title"), str) and cover["title"].strip()):
+            errors.append("cover: title is required")
+        if cover.get("shot") and (not isinstance(cover["shot"], str) or cover["shot"] not in {x["id"] for x in shots}):
+            errors.append(f"cover: unknown shot {cover['shot']}")
+        if "at" in cover and not (isinstance(cover["at"], (int, float)) and cover["at"] >= 0):
+            errors.append("cover: at must be seconds into the shot's clip")
+        if "at" in cover and not cover.get("shot"):
+            errors.append("cover: at needs shot (it counts seconds into that shot's clip)")
+    errors += stage.problems(s)
+    errors += stills.problems(s)
     if not errors:
         errors += render.group_problems(s)
+    if not errors:
+        errors += render.take_problems(p, s)
         errors += variant_problems(p)
     return errors
 
@@ -104,7 +234,7 @@ def variant_problems(p: Project) -> list[str]:
         return [f"variant of {p.brief['variant_of']}: shot ids or order changed"]
     errors = [f"{a['id']}: variant changed location, cast, duration, music or dialogue"
               for a, b in zip(src["shots"], s["shots"]) if story(a) != story(b)]
-    if any(src.get("cover", {}).get(k) != s.get("cover", {}).get(k) for k in ("title", "subtitle")):
+    if any((src.get("cover") or {}).get(k) != (s.get("cover") or {}).get(k) for k in ("title", "subtitle")):
         errors.append("variant changed cover text")
     return errors
 
@@ -115,16 +245,29 @@ SCREEN_WORDS = ("显示", "写着", "屏幕", "面板", "字样", "标着", "牌
 
 def notes(p: Project) -> list[str]:
     """Quick editing cues, never prerequisites for generation."""
-    from boomer.drama import render
     s, out = p.script(), []
     shots = s["shots"]
     total = sum(x["seconds"] for x in shots)
     limit = p.brief["max_seconds"]
     if total > limit:
         out.append(f"planned {total:g}s, target {limit:g}s before checking the actual cut")
-    for x in shots:
+    names = {c["id"]: c.get("name") or c["id"] for c in s.get("cast", [])}
+    seen = set()
+    for k, x in enumerate(shots):
         if not x.get("cast"):
             out.append(f"{x['id']}: no cast in frame -- keep an empty shot only if a shot with people can't show this")
+        prev = shots[k - 1] if k else None
+        moved = [w for w in x.get("cast", []) if prev and w in prev.get("cast", [])]
+        if (moved and x.get("location") and x["location"] not in seen and prev.get("location") != x["location"]
+                and not x.get("continue_from")):
+            out.append(f"{x['id']}: {'、'.join(names.get(w, w) for w in moved)}从 {prev['id']} 来到新地点 {x['location']}，"
+                       f"衣着和随身带的东西只有文字和定妆照 -- 要接住就写 continue_from: "
+                       f"\"{prev['id']}\"（这次生成会等它拍完）")
+        seen.add(x.get("location"))
+        for d in x.get("dialogue", []):
+            if off_screen(x, d):
+                out.append(f"{x['id']}: {names.get(d['who'], d['who'])}不在本镜 cast 里，「{d['line']}」按画外音拍"
+                           f"（只出声音、人不入画）-- 要他出镜就把他加进 cast")
         lines = [spoken(d["line"]) for d in x.get("dialogue", [])]
         if x.get("window") and sum(map(len, lines)) / 4 > x["window"]:
             out.append(f"{x['id']}: the dialogue may run past the {x['window']}s window")
@@ -135,6 +278,17 @@ def notes(p: Project) -> list[str]:
                 if phrase and not any(phrase in line for line in lines) and not any(
                         w in raw[max(0, m.start() - 8):m.start()] for w in SCREEN_WORDS):
                     out.append(f"{x['id']}: check {field} quote “{m[1]}” against dialogue")
+    from boomer.drama import stills
+    for st in stills.entries(s):
+        ready, why = stills.status(p, s, st)
+        if not ready:
+            shot = [x for x in st["shots"] if p.path("clips", f"{x}.mp4").exists()]
+            wait = [x for x in st["shots"] if x not in shot]
+            out.append(f"still {st['id']}: {why} -- " + "; ".join(
+                ([f"{', '.join(wait)} are not shot until it is accepted"] if wait else [])
+                + ([f"{', '.join(shot)} were shot without it (reshoot them once it is accepted)"] if shot else []))
+                + f" (stills {p.name}, look at stills/{st['id']}.board.jpg and stills/{st['id']}.png, then "
+                f"--ok {st['id']} or draw it again)")
     return out
 
 
@@ -159,7 +313,9 @@ def script_markdown(s: dict) -> str:
     seconds = sum(x["seconds"] for x in shots)
     rows = [f"# {s.get('title', '')}（{seconds:g}s）", s.get("logline", ""), ""]
     rows += [f"{i}. {line}" for i, line in enumerate(story if isinstance(story, list) else [story], 1)]
-    rows += [f"- {item.get('shot', '')} 交代 {item.get('fact', '')}" for item in s.get("must_know") or []]
+    must_know = s.get("must_know") or []
+    rows += [f"- {item.get('shot', '')} 交代 {item.get('fact', '')}" if isinstance(item, dict) else f"- {item}"
+             for item in (must_know if isinstance(must_know, list) else [must_know])]
     rows += ["", "| 镜 | 秒 | 节拍 | 景别与运镜 | 画面 | 台词 | 配乐 |", "|---|---|---|---|---|---|---|"]
     names = {c["id"]: c.get("name", c["id"]) for c in s.get("cast", [])}
     for sh in shots:
@@ -169,6 +325,6 @@ def script_markdown(s: dict) -> str:
         cells = [sh["id"], sh["seconds"], sh.get("beat", ""), f"{sh.get('shot', '')} {sh.get('camera', '')}",
                  picture, lines, sh.get("music", "suspense")]
         rows.append("| " + " | ".join(str(c).replace("|", "/").replace("\n", " ") for c in cells) + " |")
-    cover = s.get("cover", {})
+    cover = s.get("cover") or {}
     rows += ["", f"**封面** {cover.get('title', '')} {cover.get('subtitle', '')}", s.get("review_notes", "")]
     return "\n".join(rows)

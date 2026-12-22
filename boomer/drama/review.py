@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from boomer.drama import creative, edit, media
-from boomer.drama.project import Project, read, write
+from boomer.drama.project import Project, write
 
 FAST_CPS = 7.0
 FAST_SUB_CPS = 8.0
@@ -25,7 +25,7 @@ def _shot_at(timeline, t: float) -> str:
     for a, b, r in timeline:
         if a <= t < b:
             return r["id"]
-    return "tail" if timeline and t >= timeline[-1][1] else "cover"
+    return timeline[-1][2]["id"] if timeline and t >= timeline[-1][1] else "cover"
 
 
 def metrics(p: Project, edl: dict, video: Path) -> dict:
@@ -45,6 +45,7 @@ def metrics(p: Project, edl: dict, video: Path) -> dict:
                      "moves": "/".join(sorted(creative.camera_moves(shot))) or "固定",
                      "cast_in_frame": len(set(shot.get("cast", []))), "talks": edit.has_speech(r),
                      "source_audio": qa.get("status", "未标注"), "audio_issues": qa.get("audio_issues") or [],
+                     "picture": qa.get("picture", "画面待看"), "picture_issues": qa.get("picture_issues") or [],
                      "cps": round(chars / talk, 1) if chars and talk > 0.2 else None})
     video_info = media.probe(video)
     total = float(video_info["format"]["duration"])
@@ -84,13 +85,14 @@ def listening_material(p: Project, video: Path, timeline) -> dict:
 
 
 def run(p: Project, video: Path | None = None) -> dict:
-    edl = read(p.path("edl.json"))
+    """Review material of the exported MP4, timed by the EDL it was cut from (edit.exported), not a newer edl.json."""
+    edl = edit.exported(p)
     video = video or p.path("final", f"{p.name}_{p.brief['aspect'].replace(':', 'x')}.mp4")
     timeline = _timeline(edl)
     with ThreadPoolExecutor(max_workers=3) as pool:
         sound = pool.submit(listening_material, p, video, timeline)
         frames = pool.submit(frames_and_sheets, p, video, timeline)
-        cuts = pool.submit(edit.check_cuts, p, video)
+        cuts = pool.submit(edit.check_cuts, p, video, edl)
         result = {
             "video": str(video), "subtitles": str(p.path("final", f"{p.name}.srt")),
             "metrics": metrics(p, edl, video), "speech_cuts": edit.check_speech_cuts(p, edl),
@@ -115,14 +117,18 @@ def markdown(r: dict) -> str:
            "有疑问时听 review/final_audio/镜号.wav，再对照字幕和联系表。"
            "看开头能否抓住人，关键动作是否清楚，人物和道具是否接得上，字幕和警示语是否遮挡画面。"
            "台词是否只说画面给不了的，有没有复述前情或替观众解释。",
-           "", "下表列出源片听审状态。语速和切点由时间码及能量估算，成片仍需实际听看。", ""]
+           "", "下表列出源片听看状态。语速和切点由时间码及能量估算，成片仍需实际听看。", ""]
     issues = [*r["cuts"], *r["speech_cuts"]]
     issues += [f"语速可能偏快 {', '.join(m['fast_shots'])}"] if m["fast_shots"] else []
     issues += [f"字幕偏快 {s}" for s in m["fast_subs"]]
     issues += [f"{x['id']} {issue}" for x in m["rows"] for issue in x["audio_issues"]]
+    issues += [f"{x['id']} 画面：{issue}" for x in m["rows"] for issue in x["picture_issues"]]
+    issues += [f"{x['id']} 画面有问题（没写明）" for x in m["rows"] if x["picture"] == "画面有问题" and not x["picture_issues"]]
+    unseen = [x["id"] for x in m["rows"] if x["picture"] == "画面待看"]
+    issues += [f"画面待看（还没用 look 看过并记录）：{', '.join(unseen)}"] if unseen else []
     out += [f"- {item}" for item in issues] or ["自动检查未发现明显的切点或语速问题。"]
-    out += ["", "| 镜 | 起点 | 时长 | 倍速 | 景别 | 运镜 | 源片声音 | 估算字/秒 |",
-            "|---|---|---|---|---|---|---|---|"]
+    out += ["", "| 镜 | 起点 | 时长 | 倍速 | 景别 | 运镜 | 源片声音 | 源片画面 | 估算字/秒 |",
+            "|---|---|---|---|---|---|---|---|---|"]
     out += [f"| {x['id']} | {x['start']} | {x['seconds']} | {x['speed']} | {x['size']} | "
-            f"{x['moves']} | {x['source_audio']} | {x['cps'] or '—'} |" for x in m["rows"]]
+            f"{x['moves']} | {x['source_audio']} | {x['picture']} | {x['cps'] or '—'} |" for x in m["rows"]]
     return "\n".join(out) + "\n"

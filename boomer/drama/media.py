@@ -97,7 +97,7 @@ def sheet(src: Path, dst: Path, fps: float = 2, columns: int = 5, width: int = 4
 
 
 def image_grid(images: list[Path], dst: Path, columns: int = 4, width: int = 480, labels: list[str] | None = None) -> Path:
-    """Images side by side with labels, for reviewing keyframes at a glance."""
+    """Images side by side with labels, for reviewing frames at a glance."""
     from PIL import Image, ImageDraw, ImageFont
     thumbs = []
     for p in images:
@@ -240,14 +240,79 @@ def draft_spans(levels: list[float], weights: list[int], duration: float, frame:
     return spans
 
 
-def motion(src: Path) -> list[float]:
-    """Per-frame luma difference to the previous frame (YDIF, on a small proxy); index 0 is always 0."""
+def _stat(text: str, key: str) -> list[float]:
+    """One signalstats value per frame; small values come in exponent form (YDIF=3.47222e-05)."""
+    return [float(v) for v in re.findall(rf"signalstats\.{key}=([-+]?\d+(?:\.\d*)?(?:[eE][-+]?\d+)?)", text)]
+
+
+def signal(src: Path, spread: bool = False, crop: float | None = None):
+    """Per frame on a small proxy: the luma difference to the previous frame (YDIF; index 0 is always 0) and the
+    mean luma (YAVG), from one decode; with `spread`, also each frame's luma range (YMAX - YMIN). `crop` measures
+    only the top part of the frame (0.6: the top 60%, above burned-in captions and overlays)."""
+    view = "scale=320:-2"
+    if crop is not None:
+        if not 0 < crop <= 1:
+            raise ValueError(f"crop must be a fraction of the frame height in (0, 1], got {crop}")
+        view += f",crop=iw:max(2\\,trunc(ih*{crop}/2)*2):0:0"
     result = subprocess.run([FFMPEG, "-hide_banner", "-nostats", "-i", str(src), "-map", "0:v:0", "-vf",
-                          "scale=320:-2,signalstats,metadata=print:key=lavfi.signalstats.YDIF:file=-", "-an", "-f", "null", "-"],
-                         capture_output=True, text=True, encoding="utf-8", errors="replace")
+                             f"{view},signalstats,metadata=print:file=-", "-an", "-f", "null", "-"],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode:
         raise RuntimeError(f"could not measure motion of {src}: {result.stderr[-500:]}")
-    return [float(v) for v in re.findall(r"YDIF=([0-9.]+)", result.stdout)]
+    diffs, levels = _stat(result.stdout, "YDIF"), _stat(result.stdout, "YAVG")
+    if not spread:
+        return diffs, levels
+    lows, highs = _stat(result.stdout, "YMIN"), _stat(result.stdout, "YMAX")
+    return diffs, levels, [b - a for a, b in zip(lows, highs)]
+
+
+def motion(src: Path) -> list[float]:
+    """Per-frame luma difference to the previous frame (YDIF, on a small proxy); index 0 is always 0."""
+    return signal(src)[0]
+
+
+BLACK_LEVEL = 24.0     # mean luma (0-255, video range starts at 16) of a black frame ...
+BLACK_SPREAD = 40.0    # ... whose brightest and darkest pixels are this close: nothing to see
+FADE_FRAMES = 6        # a steady slide to or from black over at least this many frames at a clip's edge: a fade
+FADE_PAUSE = 2         # ... which may hold still this many frames at a time (padding copies); then it has ended
+
+
+def blank(level: float, spread: float) -> bool:
+    return level < BLACK_LEVEL and spread < BLACK_SPREAD
+
+
+def dark_edges(levels: list[float], spreads: list[float]) -> tuple[int, int]:
+    """(frames at the head, frames at the tail) that are black or fade to or from black. A hard-cut film never
+    fades, so these frames are left out of the cut."""
+    n = len(levels)
+
+    def run(order) -> int:
+        order = list(order)
+        k = 0
+        while k < len(order) and blank(levels[order[k]], spreads[order[k]]):
+            k += 1
+        if k == 0 and (not order or levels[order[0]] >= BLACK_LEVEL + 12):
+            return 0                     # neither black nor nearly black at the edge
+        j = rose = k                     # then the steady climb out of the dark, up to where it levels off
+        while j + 1 < len(order) and j + 1 - rose <= FADE_PAUSE:
+            step = levels[order[j + 1]] - levels[order[j]]
+            if step < -0.3 or step >= 12:
+                break
+            j += 1
+            if step >= 0.5:
+                rose = j
+        j = rose
+        ramp = j - k
+        rise = levels[order[min(j, len(order) - 1)]] - levels[order[min(k, len(order) - 1)]]
+        if ramp >= FADE_FRAMES and rise >= 20:
+            return j
+        return k
+
+    head = run(range(n))
+    tail = run(range(n - 1, -1, -1))
+    if head + tail >= n:
+        return 0, 0                      # a dark shot throughout: that is the picture, not a fade
+    return head, tail
 
 
 def fps(src: Path) -> float:
@@ -279,20 +344,27 @@ def cut_peaks(diffs: list[float]) -> list[int]:
     return peaks
 
 
+# media.motion of a moving frame: calm Seedance 2.6 takes (a talking close-up, a fixed wide shot) run 0.12-0.5 with a
+# median of 0.27-0.47, a held frame measures under 0.02, and the padding copies (18 fps sent as 24) about 0.15-0.2
+MOVING_DIFF = 0.2
+
+
 def motion_stats(src: Path) -> dict:
-    """One scan for motion bounds, hard cuts and the periodic repeats seen in reference-mode video."""
-    diffs = motion(src)
+    """One scan for motion bounds, hard cuts and the periodic repeats seen in reference-mode video. Black frames
+    and fades at the clip's edges, and the held frames a take may open or end on, are outside the bounds."""
+    diffs, levels, spreads = signal(src, spread=True)
     rate = fps(src)
     if len(diffs) < 4:
         return {"start": 0.0, "end": duration(src), "dedup": False, "fps": rate, "cuts": []}
+    head, tail = dark_edges(levels, spreads)
     body = sorted(diffs[1:])
-    still = max(0.6, 0.15 * body[len(body) // 2])
-    moving = [i for i, d in enumerate(diffs[1:], 1) if d >= still]
+    still = max(MOVING_DIFF, 0.15 * body[len(body) // 2])
+    moving = [i for i, d in enumerate(diffs[1:], 1) if d >= still and head < i < len(diffs) - tail]
     # Look for a repeated frame every fourth frame (18 fps padded to 24), not a stationary shot.
     repeated = [i for i, d in enumerate(diffs[1:], 1) if d < 0.2]
     periodic = sum(b - a == 4 for a, b in zip(repeated, repeated[1:]))
-    return {"start": round((moving[0] - 1) / rate, 3) if moving else 0.0,
-            "end": round(((moving[-1] + 1) if moving else len(diffs)) / rate, 3),
+    return {"start": round(max(head, moving[0] - 1) / rate, 3) if moving else round(head / rate, 3),
+            "end": round(min(len(diffs) - tail, (moving[-1] + 1) if moving else len(diffs)) / rate, 3),
             "dedup": len(repeated) > 0.1 * len(body) and periodic >= len(repeated) / 2,
             "fps": rate,
             # hard cuts inside the clip: where a new composition starts (the model cut on its own, or the group

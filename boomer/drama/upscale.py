@@ -1,9 +1,11 @@
 """x2 super-resolution of generated clips before the 2K cut: Real-ESRGAN x2plus on the local NVIDIA GPU.
 
 Seedance 2.6 renders 720p (1280x720 / 720x1280). The cut upscales just the frames each shot uses (with a short
-handle on both sides) 2x to 2560x1440 / 1440x2560, cached as clips/x2/<shot>.mp4 with a note of the source's content
-hash and frame range: a rebuilt cut whose trim stays inside that range reuses it, a reshot clip or a longer trim is
-upscaled again. Frames keep the source's timing; the sound is mixed from the source clip, so the segment has none.
+handle on both sides) 2x to 2560x1440 / 1440x2560, cached as clips/x2/<row>.mp4 with a note of the source's content
+hash and frame range: a rebuilt cut whose trim stays inside that range reuses it, a trim that reaches past it
+upscales only the frames it adds (joined to the cached ones), a reshot clip starts over. A segment's edges are kept
+off Seedance's padding copies, so a join never lands on one. Frames keep the source's timing; the sound is mixed
+from the source clip, so the segment has none.
 
 The network (RRDBNet, BSD-3 Real-ESRGAN) is written out here and its weights are hash pinned, so neither basicsr nor
 realesrgan has to be installed; CUDA PyTorch is required. VIDEO_BOOMER_UPSCALE=lanczos swaps in an FFmpeg resize for
@@ -239,9 +241,17 @@ def _esrgan(src: Path, dst: Path, start: int, end: int) -> None:
         frames.put(None)
 
     def writer():
-        while (out := done.get()) is not None:
-            encode.stdin.write(out)
-        encode.stdin.close()
+        try:
+            while (out := done.get()) is not None:
+                encode.stdin.write(out)
+        except OSError:             # the encoder died: keep draining, or the GPU loop blocks on a full queue
+            while done.get() is not None:
+                pass
+        finally:
+            try:
+                encode.stdin.close()
+            except OSError:
+                pass
 
     threads = [threading.Thread(target=reader, daemon=True), threading.Thread(target=writer, daemon=True)]
     for t in threads:
@@ -261,10 +271,12 @@ def _esrgan(src: Path, dst: Path, start: int, end: int) -> None:
     finally:
         done.put(None)
         threads[1].join()
+        decode.stdout.close()
         decode.wait()
         err = encode.communicate()[1]
     if decode.returncode or encode.returncode:
-        raise RuntimeError(f"x2 super-resolution of {src} failed: {(err or b'').decode(errors='replace')[-2000:]}")
+        raise RuntimeError(f"x2 super-resolution of {src} failed (decode exit {decode.returncode}, encode exit "
+                           f"{encode.returncode}): {(err or b'').decode(errors='replace')[-2000:]}")
     if count == 0:
         raise RuntimeError(f"x2 super-resolution of {src}: no frames decoded")
 
@@ -275,27 +287,108 @@ def _lanczos(src: Path, dst: Path, start: int, end: int) -> None:
                "-vf", f"{_trim(start, end)},scale={width * SCALE}:{height * SCALE}:flags=lanczos", *ENCODE, dst])
 
 
-def segment(src: Path, dst: Path, start: int, end: int) -> tuple[Path, int]:
-    """Frames [start, end) of src upscaled 2x into dst; returns (dst, the source frame dst starts at). An existing dst
-    from the same src content that covers the range is reused."""
-    src, dst = Path(src), Path(dst)
-    note = dst.with_suffix(".json")
+def _key(src: Path) -> dict:
     backend = _backend()
-    key = {"source": _sha(src), "model": WEIGHTS if backend == "esrgan" else backend}
-    old = read(note, {}) if dst.exists() else {}
+    return {"source": _sha(src), "model": WEIGHTS if backend == "esrgan" else backend}
+
+
+def cached(src: Path, dst: Path, start: int, end: int) -> int | None:
+    """The source frame dst starts at if dst holds frames [start, end) of src's current content, else None."""
+    note = Path(dst).with_suffix(".json")
+    old = read(note, {}) if Path(dst).exists() else {}
+    key = _key(src)
     if {k: old.get(k) for k in key} == key and old.get("start", 1 << 30) <= start and old.get("end", -1) >= end:
-        return dst, old["start"]
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_suffix(".sr.mp4")
-    started = time.monotonic()
+        return old["start"]
+    return None
+
+
+def _frame_count(src: Path) -> int:
+    v = next(s for s in media.probe(src)["streams"] if s["codec_type"] == "video")
+    if v.get("nb_frames"):
+        return int(v["nb_frames"])
+    num, den = (float(x) for x in v["r_frame_rate"].split("/"))
+    return round(float(v.get("duration") or media.duration(src)) * num / den)
+
+
+def _upscale(src: Path, dst: Path, start: int, end: int) -> None:
+    backend = _backend()
     if backend == "lanczos":
-        _lanczos(src, tmp, start, end)
+        _lanczos(src, dst, start, end)
     elif backend == "esrgan":
         with gpu():
-            _esrgan(src, tmp, start, end)
+            _esrgan(src, dst, start, end)
     else:
         raise ValueError(f"VIDEO_BOOMER_UPSCALE={backend!r}: use esrgan (default) or lanczos (tests only)")
-    tmp.replace(dst)
-    write(note, {**key, "start": start, "end": end})
-    _log(f"x2 {src.name} frames {start}-{end} -> {dst.parent.name}/{dst.name} ({time.monotonic() - started:.0f}s)")
-    return dst, start
+
+
+def off_copies(copies: set[int], start: int, end: int, count: int) -> tuple[int, int]:
+    """[start, end) widened so that neither edge sits on a padding copy (`copies`: source frames, as repeats() finds
+    them from frame 0): the range does not start on a copy, nor end right before one. A piece's first frame always
+    goes through the network on its own, so a copy there would no longer match the frame before it at a join."""
+    while start > 0 and start in copies:
+        start -= 1
+    while end < count and end in copies:
+        end += 1
+    return start, end
+
+
+def segment(src: Path, dst: Path, start: int, end: int) -> tuple[Path, int]:
+    """Frames [start, end) of src upscaled 2x into dst, widened off padding copies (off_copies); returns (dst, the
+    source frame dst starts at). An existing dst from the same src content that covers the range is reused; one
+    that overlaps it gets only the missing frames before and after it upscaled and joined on, unless the edge it
+    would be joined at sits on a copy (a segment from before edges were kept off copies): then it is redone."""
+    src, dst = Path(src), Path(dst)
+    count = _frame_count(src)
+    end = max(start + 1, min(end, count))       # a trim's handles may ask past the clip's last frame
+    first = cached(src, dst, start, end)
+    if first is not None:
+        return dst, first
+    key = _key(src)
+    copies = repeats(src, 0, count)
+    start, end = off_copies(copies, start, end, count)
+    note = dst.with_suffix(".json")
+    old = read(note, {}) if dst.exists() else {}
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    joins = {k: old.get(k) for k in key} == key and old.get("start", 1 << 30) < end and old.get("end", -1) > start
+    if joins and ((start < old["start"] and old["start"] in copies) or (end > old["end"] and old["end"] in copies)):
+        joins = False                   # a join would land on a copy: upscale the range whole instead
+    if joins:
+        a, b = min(start, old["start"]), max(end, old["end"])
+        pieces, new = [], []
+        if a < old["start"]:
+            pieces.append(dst.with_suffix(".head.mp4"))
+            new.append((a, old["start"], pieces[-1]))
+        keep = dst.with_suffix(".keep.mp4")
+        dst.replace(keep)
+        pieces.append(keep)
+        if b > old["end"]:
+            pieces.append(dst.with_suffix(".tail.mp4"))
+            new.append((old["end"], b, pieces[-1]))
+        try:
+            for x, y, path in new:
+                _upscale(src, path, x, y)
+            listing = dst.with_suffix(".txt")
+            listing.write_text("".join(f"file '{q.resolve().as_posix()}'\n" for q in pieces), encoding="utf-8")
+            tmp = dst.with_suffix(".sr.mp4")
+            media.run([media.FFMPEG, "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", listing, "-c", "copy",
+                       tmp])
+            tmp.replace(dst)
+        except Exception:
+            if keep.exists() and not dst.exists():
+                keep.replace(dst)
+            raise
+        for q in [*pieces, dst.with_suffix(".txt")]:
+            if q != dst:
+                q.unlink(missing_ok=True)
+        added = sum(y - x for x, y, _ in new)
+    else:
+        a, b = start, end
+        tmp = dst.with_suffix(".sr.mp4")
+        _upscale(src, tmp, a, b)
+        tmp.replace(dst)
+        added = b - a
+    write(note, {**key, "start": a, "end": b})
+    _log(f"x2 {src.name} frames {a}-{b} -> {dst.parent.name}/{dst.name} ({added} upscaled, "
+         f"{time.monotonic() - started:.0f}s)")
+    return dst, a

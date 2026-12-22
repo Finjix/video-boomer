@@ -1,3 +1,5 @@
 lumos-api[login] @ git+https://github.com/Finjix/lumos-api.git
 playwright
 pillow
+# picture review: face and text detection (boomer.drama.faces, boomer.drama.glyphs)
+opencv-python-headless>=4.10

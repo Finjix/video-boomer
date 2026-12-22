@@ -4,12 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from boomer.drama import creative, media
-from boomer.drama.project import Project, read, write
-
-
-def _version(clip: Path) -> str:
-    stat = clip.stat()
-    return f"{stat.st_size}:{stat.st_mtime_ns}"
+from boomer.drama.project import Project, read, version, write
 
 
 def lines(qa: dict) -> list[dict]:
@@ -24,7 +19,7 @@ def prepare(p: Project, shot: dict, force: bool = False) -> dict:
     record = clip.with_suffix(".qa.json")
     sheet, audio = clip.with_suffix(".sheet.jpg"), clip.with_suffix(".audio.wav")
     old = read(record, {})
-    source = _version(clip)
+    source = version(clip)
     same_take = source == old.get("source")
     expected = [(d.get("speaker") or d.get("who"), d["line"]) for d in shot.get("dialogue", [])]
     previous = [(d.get("who"), d["text"]) for d in old.get("draft_lines", [])]
@@ -50,12 +45,11 @@ def prepare(p: Project, shot: dict, force: bool = False) -> dict:
         "silent": max(levels, default=-120) < -70, "draft_lines": draft,
         "matches_script": None, "audio_issues": [],
     }
-    # Old projects may only have hand-edited lines and best_in, with no file version.
-    if same_take or "source" not in old:
-        for key in ("lines", "best_in", "audio_issues"):
+    if same_take:
+        for key in ("lines", "audio_issues"):
             if key in old:
                 result[key] = old[key]
-        if same_take and expected == previous:
+        if expected == previous:
             result["matches_script"] = old.get("matches_script")
     write(record, result)
     return result
@@ -63,7 +57,7 @@ def prepare(p: Project, shot: dict, force: bool = False) -> dict:
 
 def levels_for(p: Project, clip: Path, qa: dict) -> list[float]:
     """Reuse decoded audio for editing and cut checks, including jump cuts from the same source."""
-    if qa.get("source") == _version(clip):
+    if qa.get("source") == version(clip):
         if not qa.get("audio"):
             return []
         audio = p.path(qa["audio"])

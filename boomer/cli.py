@@ -1,13 +1,12 @@
-"""video-boomer: Lumos login, Seedance 2.6 video and Codex image generation from the command line.
+"""video-boomer: Lumos login and Seedance 2.6 video generation from the command line.
 
   python -m boomer login                       Feishu QR login (opens the QR image; scan with Feishu)
   python -m boomer auth                        show the stored login
   python -m boomer v2v  "prompt" --video v.mp4 [--image a.png] [--audio a.mp3]
   python -m boomer i2v  "prompt" --image a.png [b.png ...] [--audio a.mp3]
-  python -m boomer image "prompt" [--image ref.png ...] [--aspect 9:16]   (Codex image_gen, ChatGPT login)
 Video (Seedance 2.6): --duration 4-30 --aspect 16:9 --resolution 720p|1080p|4k --no-audio
 v2v (参考生视频) takes 1-10 videos (2-30 s each); i2v (参考图片) takes 1-30 images; both up to 10 audios.
-Video: --out DIR --no-wait; image: --out FILE.png or DIR (without --out: --data DIR or VIDEO_BOOMER_DATA, + /output)
+--out DIR (without it: --data DIR or VIDEO_BOOMER_DATA, + /output), --no-wait
 """
 from __future__ import annotations
 
@@ -20,7 +19,6 @@ from pathlib import Path
 
 from lumos_api import credentials, lumos, net
 
-from boomer import codex_image
 from boomer.common import data_dir, use_data_dir
 
 
@@ -80,11 +78,6 @@ def main() -> None:
 
     v2v = generation("v2v"); v2v.add_argument("prompt"); v2v.add_argument("--video", nargs="+", required=True)
     v2v.add_argument("--image", nargs="*"); v2v.add_argument("--audio", nargs="*")
-    image = sub.add_parser("image", help="Codex image_gen text/image to image")
-    image.add_argument("prompt"); image.add_argument("--image", nargs="*")
-    image.add_argument("--aspect", default="1:1", choices=codex_image.ASPECTS)
-    image.add_argument("--out", help="FILE.png or folder (default: DATA/output)"); image.add_argument("--data")
-    image.add_argument("--timeout", type=float, default=1200)
     i2v = generation("i2v"); i2v.add_argument("prompt"); i2v.add_argument("--image", nargs="+", required=True)
     i2v.add_argument("--audio", nargs="*")
     args = parser.parse_args()
@@ -106,14 +99,6 @@ def main() -> None:
             code = 0
         elif args.command == "status":
             print(json.dumps(lumos.generation(args.generation_id), ensure_ascii=False, indent=1))
-            code = 0
-        elif args.command == "image":
-            out = Path(args.out)
-            if out.suffix.lower() != ".png":
-                out = out / f"image-{time.strftime('%Y%m%d-%H%M%S')}.png"
-            path = codex_image.generate(args.prompt, out, args.image, aspect=args.aspect, timeout=args.timeout,
-                                        on_thread=lambda t: print(f"codex thread {t}", flush=True))
-            print(f"saved {path}", flush=True)
             code = 0
         else:
             for kind in ("video", "image", "audio"):

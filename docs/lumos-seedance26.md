@@ -1,6 +1,6 @@
 # Lumos Seedance 2.6 视频接口（探测和实测，2026-12-21）
 
-剧情视频工作流自 2026-12-21 起用 Seedance 2.6 参考图片模式（`lumos_api.lumos.submit_seedance_reference`）以 720p 生成片段，成片时本机 x2 超分到 2K，按 24 fps 输出。Legil 4.5.4（2026-12-21）上线该模型。
+剧情视频工作流自 2026-12-21 起用 Seedance 2.6 参考图片模式（`lumos_api.lumos.submit_seedance_reference`）以 720p 生成片段，成片时本机 x2 超分到 2K，按 24 fps 输出。Legil 4.5.4（2026-12-21）上线该模型。参考图默认只有角色定妆照、程序画的站位图和已拍片段的接力帧，不再给每个地点和镜头生成静帧（空景、站位母版、关键帧），地点的样子写在提示词里，见[参考图从哪来](drama-script-spec.md#参考图从哪来)。脚本 `stills` 点名、主创审核认可的 Nano Banana 3 参考照除外，见[参考照](drama-script-spec.md#参考照)。
 
 来源：用已登录的无头浏览器打开 `legil/video-ai/image-to-video`、`video-to-video` 页面，切到 Seedance 2.6 后点击「创建视频」，拦截提交请求（不发出），并读取页面 JS 中的表单配置；随后用共享客户端真实生成一条 13 秒、两镜的剧情组片段验证。
 
@@ -56,9 +56,17 @@
 - 约每 4 帧有一帧几乎与前一帧相同（实为约 18 fps 的动作补到 24 fps）。`motion_stats` 判为 `dedup`，剪辑先用 mpdecimate 去掉重复帧再按 24 fps 补帧。超分会把这对帧之间的噪点放大成真差异，所以超分按源片判定重复帧，直接复用上一帧的放大结果。
 - 两镜按提示硬切，切点在 6.08 秒（计划 5.33 秒），帧差 18.8，`split_group` 能找到。
 - 三人外观、站位、窗户和道具都照参考图；同期声普通话台词与脚本逐字一致（本地 Qwen3-ASR 转写）。
+- 当时的参考图还包括 gpt-image 生成的空景、站位母版和关键帧，视频带上了它们噪点多、油腻的画风，之后改为只用定妆照、站位图和接力帧。
+- 模型偶尔把台词当字幕烧进画面底部（film08-v2 的 S10，提示词已写明不出现字幕），看片的文字检测会标出来。
 
 ## x2 超分
 
 - 模型 Real-ESRGAN x2plus（RRDBNet，BSD-3），代码写在 `boomer/drama/upscale.py`，权重哈希固定，不需要安装 basicsr。
 - RTX 5060 半精度约 0.5 秒/帧，显存约 3 GB；Windows 下没有 Triton，`torch.compile` 用不了。realesr-general-x4v3 快 4 倍，但人脸发蜡、偏暗，不用。
 - 只放大每镜实际用到的帧，前后各多留 0.2 秒，入出点小调时复用。
+
+## Nano Banana 3 参考照
+
+- 模型 `gemini-nano-banana-3`（`lumos_api.lumos.submit_nano_banana`），带参考图走 `/generations/image-to-image`（`generation_mode: image_generate`，图用 `lumos.upload(path, "image-to-image")` 上传），不带图走 `/generations/text-to-image`。最多 14 张参考图，页面说明其中最多 4 张保持人物一致的人像、10 张要画进画面的物体图。分辨率 1K–8K，一次 1–4 张。要几张出了一部分时任务状态是 `PartiallySucceeded`，`lumos.wait` 当作失败抛出。工作流每张参考照只要一张图。来源同上：读取 `legil` 生图页面 JS 的表单配置，再真实生成验证。
+- 实测（2026-12-22）：两张定妆照加文字，2K 两张候选约 1 分钟，PNG 约 2700×1500（两次分别是 2720×1530 和 2752×1536），脸和衣着贴近定妆照，皮肤和雪地细节干净。文字写明“只到大人胸口”的小帐篷，Seedance 单凭文字连拍四条都是成人帐篷；给它这张参考照后，8 秒的一条里帐篷始终只到大人腰部，质感没有变假，但构图、机位和站位几乎照搬参考照。
+

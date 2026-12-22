@@ -5,23 +5,21 @@ was said, when, at what pitch, and where it differs from the script. The reviewe
 `note`. Words over silence or wind (no voiced energy, no pitch) are flagged: ASR can invent them. Pitch is a hint for a
 line in the wrong voice; emotion, lip sync and the music balance still come from the sheets and the numbers.
 
-Reference images are opened with the host's own image viewer; `refs` lists them and remembers which bytes were listed,
-and `note_refs` records the reviewer's observation against exactly those bytes (review/references.json).
+`note` also records the picture verdict of a take (boomer.drama.look) next to what was heard.
 """
 from __future__ import annotations
 
 import difflib
-import hashlib
 import json
 from pathlib import Path
 
-from boomer.drama import asr, creative, dialogue, edit, media, render
-from boomer.drama.project import Project, read, write
+from boomer.drama import asr, creative, dialogue, edit, look, media
+from boomer.drama.project import Project, read, version, write
 
 GAP = 0.2               # a pause longer than this between characters starts a new phrase (the aligner's step is
                         # 0.08 s; quick turns between speakers leave about 0.24 s)
 EDGE = 0.05             # a word this close to a final-cut slice's edge may be clipped or belong to the next shot
-REFERENCE_QUESTION = "人和物比例是否真实协调，表情、姿态和遮挡是否自然"
+PICTURE = {"picture_ok", "picture_issues"}
 
 
 # ---------------------------------------------------------------- hearing
@@ -136,7 +134,31 @@ def clips(p: Project, ids: list[str] | None = None, force: bool = False) -> list
     for sid in ids:
         qa, heard = takes[sid]
         out.append(_report_clip(p, shots[sid], qa, heard))
+    table = voices(p.script(), {sid: takes[sid][1] for sid in ids})
+    if table:
+        print("声线对照（只有一人说话的镜头，音高中位数；喊叫会高很多，听着不像同一个人才算问题）：\n"
+              + "\n".join(f"  {line}" for line in table), flush=True)
     return out
+
+
+def _voice(d: dict) -> str | None:
+    """Who speaks a scripted line: the cast id, or an extra's `speaker` (None for an extra nobody named)."""
+    return (d.get("speaker") or None) if d.get("who") == "extra" else d.get("who")
+
+
+def voices(s: dict, heard: dict[str, dict]) -> list[str]:
+    """Each speaker's pitch in the shots where only they speak, side by side: a voice that changes from shot to
+    shot (a different actor's voice, or the wrong person speaking) shows as a jump. Extras are told apart by
+    `speaker`; an unnamed extra gets no row (nothing says two of them are one person)."""
+    names = {c["id"]: c.get("name") or c["id"] for c in s.get("cast", [])}
+    rows: dict[str, list[str]] = {}
+    for x in s["shots"]:
+        speakers = {_voice(d) for d in x.get("dialogue", [])}
+        pitches = sorted(ph["pitch"] for ph in (heard.get(x["id"]) or {}).get("phrases", [])
+                         if ph.get("pitch") and not ph.get("suspect"))
+        if len(speakers) == 1 and None not in speakers and pitches:
+            rows.setdefault(next(iter(speakers)), []).append(f"{x['id']} {pitches[len(pitches) // 2]:.0f}Hz")
+    return [f"{names.get(who, who)}：" + " · ".join(cells) for who, cells in rows.items() if len(cells) > 1]
 
 
 def _report_clip(p: Project, shot: dict, qa: dict, heard: dict) -> dict:
@@ -192,19 +214,20 @@ def span(p: Project, start: float, end: float, source: str = "final") -> dict:
 
 
 def final(p: Project, ids: list[str] | None = None) -> list[dict]:
-    """Each shot's slice of the exported mix, heard blind, beside its subtitles. Flags words at a slice edge."""
+    """Each shot's slice of the exported mix, heard blind, beside its subtitles (from the EDL the MP4 was cut from,
+    edit.exported). Flags words at a slice edge."""
     audio = read(p.path("review", "final_review.json"))["audio"]
     shots = [s for s in audio["shots"] if not ids or s["id"] in ids or s["id"].split(".")[0] in ids]
     if ids and not shots:
         raise ValueError(f"no final-cut audio for {', '.join(ids)}")
-    edl = read(p.path("edl.json"))
-    subs = edit.subtitle_events(edl)
+    subs = edit.subtitle_events(edit.exported(p))
     heard = hear([Path(s["audio"]) for s in shots])
     write(p.path("review", "final_asr.json"), {s["id"]: h for s, h in zip(shots, heard)})
     out = []
     for s, h in zip(shots, heard):
         length = s["end"] - s["start"]
-        texts = [text for a, b, text in subs if s["start"] <= a < s["end"]]
+        # the slice times are rounded to 0.1 ms; a subtitle starting on the slice's first frame is still its own
+        texts = [text for a, b, text in subs if s["start"] - 1e-3 <= a < s["end"] - 1e-3]
         real = [ph for ph in h["phrases"] if not ph["suspect"]]
         flags = []
         if real and real[0]["start"] < EDGE and s["start"] > 0.1:
@@ -230,12 +253,14 @@ def read_observations(text_or_file: str) -> dict:
     raw = path.read_text(encoding="utf-8-sig") if len(text_or_file) < 260 and path.is_file() else text_or_file
     value = json.loads(raw)
     if not isinstance(value, dict):
-        raise ValueError("observations must be a JSON object keyed by shot id or image path")
+        raise ValueError("observations must be a JSON object keyed by shot id")
     return value
 
 
 def align_lines(script_lines: list[str], chars: list[dict]) -> list[tuple[float, float]]:
-    """Each scripted line's (start, end) from the ASR character times, matching the texts character by character."""
+    """Each scripted line's (start, end) from the ASR character times, matching the texts character by character.
+    Characters heard in place of a line's own (a homophone or a particle: 了 heard as 啦) belong to that line, so a
+    line whose last word was misheard still ends where the voice does."""
     heard, times = [], []
     for c in chars:
         for ch in creative.spoken(c["text"]):
@@ -244,9 +269,13 @@ def align_lines(script_lines: list[str], chars: list[dict]) -> list[tuple[float,
     owner = [k for k, line in enumerate(script_lines) for _ in creative.spoken(line)]
     script = "".join(creative.spoken(line) for line in script_lines)
     found: dict[int, list[int]] = {}
-    for block in difflib.SequenceMatcher(None, script, "".join(heard), autojunk=False).get_matching_blocks():
-        for n in range(block.size):
-            found.setdefault(owner[block.a + n], []).append(block.b + n)
+    matcher = difflib.SequenceMatcher(None, script, "".join(heard), autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for n in range(i2 - i1):
+                found.setdefault(owner[i1 + n], []).append(j1 + n)
+        elif tag == "replace" and len({owner[i] for i in range(i1, i2)}) == 1:
+            found.setdefault(owner[i1], []).extend(range(j1, j2))
     spans = []
     for k, line in enumerate(script_lines):
         hits = found.get(k)
@@ -257,103 +286,78 @@ def align_lines(script_lines: list[str], chars: list[dict]) -> list[tuple[float,
 
 
 def note(p: Project, observations: dict) -> None:
-    """Record verdicts in clips/<shot>.qa.json. Per shot: true / false (matches the script or not), or an object with
-    matches_script, audio_issues and the line timing as one of
-      "lines": [{"text", "start", "end"}, ...]   what was actually said ([] = no dialogue)
-      "lines": "asr"                              the heard phrases as they are
-      "times": [[start, end], ...] or "asr"       the scripted lines at these times / at the heard times
-    A take with sound must have been heard (`listen`) in its current version."""
+    """Record verdicts per shot. `true` means heard and seen: the lines match the script and the picture is right;
+    `false` means the lines differ. An object takes
+      matches_script, audio_issues and the line timing as one of
+        "lines": [{"text", "start", "end"}, ...]   what was actually said ([] = no dialogue)
+        "lines": "asr"                              the heard phrases as they are
+        "times": [[start, end], ...] or "asr"       the scripted lines at these times / at the heard times
+      picture_ok (true / false) and picture_issues (what is wrong in the picture; required with false)
+    in clips/<shot>.qa.json and clips/<shot>.look.json. A take must have been heard (`listen`, when it has sound)
+    and shown by `look` (for picture fields) in its current version. `true` does not clear picture issues already
+    recorded for the take: say {"picture_ok": true} for that. Every entry is checked before any is written."""
     shots = {x["id"]: x for x in p.script()["shots"]}
+    checked = []
     for sid, obs in observations.items():
         if sid not in shots:
             raise ValueError(f"unknown shot {sid}")
-        file = p.path("clips", f"{sid}.qa.json")
-        qa = read(file, {})
-        if not qa:
-            raise FileNotFoundError(f"{sid}: no {file.name}; run qa or listen first")
-        heard = read(_asr_file(p, sid), {})
-        if qa.get("audio") and not qa.get("silent") and heard.get("source") != qa.get("source"):
-            raise ValueError(f"{sid}: 这一版片段还没听过（或已换片），先运行 listen {p.name} --shots {sid}")
-        update = {"matches_script": obs} if isinstance(obs, bool) else dict(obs)
-        unknown = set(update) - {"matches_script", "lines", "audio_issues", "times"}
+        if not isinstance(obs, (bool, dict)):
+            raise ValueError(f"{sid}: give true, false or an object")
+        if obs is True and read(look.record_path(p, sid), {}).get("picture_issues"):
+            raise ValueError(f"{sid}: 已记录画面问题 {read(look.record_path(p, sid))['picture_issues']}；"
+                             f"确认画面没问题就写 {{\"picture_ok\": true}}")
+        update = {"matches_script": obs, **({"picture_ok": True} if obs is True else {})} if isinstance(obs, bool) \
+            else dict(obs)
+        unknown = set(update) - {"matches_script", "lines", "audio_issues", "times"} - PICTURE
         if unknown:
             raise ValueError(f"{sid}: unknown fields {sorted(unknown)}")
-        if update.get("lines") == "asr":
-            update["lines"] = [{"text": ph["text"], "start": ph["start"], "end": ph["end"]}
-                               for ph in heard.get("phrases", []) if not ph.get("suspect")]
-        if "times" in update:
-            times = update.pop("times")
-            lines = shots[sid].get("dialogue", [])
-            if times == "asr":
-                times = align_lines([d["line"] for d in lines], heard.get("chars", []))
-            if len(times) != len(lines):
-                raise ValueError(f"{sid}: {len(lines)} scripted lines but {len(times)} times")
-            update["lines"] = [{"who": d.get("speaker") or d.get("who"), "text": d["line"], "start": a, "end": b}
-                               for d, (a, b) in zip(lines, times)]
-        for line in update.get("lines") or []:
-            if not (line.get("text") and 0 <= line["start"] < line["end"] <= qa["clip_seconds"] + 0.05):
-                raise ValueError(f"{sid}: bad line {line}")
-        if "audio_issues" in update and not isinstance(update["audio_issues"], list):
-            raise ValueError(f"{sid}: audio_issues must be a list")
-        qa.update(update)
-        write(file, qa)
-        print(f"{sid}: {dialogue.status(qa)}")
+        picture = {k: update.pop(k) for k in PICTURE & set(update)}
+        if picture.get("picture_issues") and "picture_ok" not in picture:
+            picture["picture_ok"] = False
+        if picture.get("picture_ok") is True and "picture_issues" not in picture:
+            picture["picture_issues"] = []
+        sound = _sound(p, shots[sid], update) if update else None
+        if picture:
+            look.checked(p, sid, picture)
+        checked.append((sid, sound, picture))
+    for sid, sound, picture in checked:          # nothing is written unless every entry is right
+        if sound:
+            write(*sound)
+        if picture:
+            look.note(p, sid, picture)
+        qa = read(p.path("clips", f"{sid}.qa.json"), {})
+        seen = read(look.record_path(p, sid), {})
+        print(f"{sid}: {dialogue.status(qa)} · {look.status(seen)}")
 
 
-# ---------------------------------------------------------------- reference images
-
-def _digest(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def reference_files(p: Project) -> list[str]:
-    """Every generated image a take can use: plates, masters, stage masters, keyframes, the cover and solo re-shoot openings."""
-    s = p.script()
-    names = [f"{folder}/{l['id']}.png" for l in s.get("locations", []) for folder in ("plates", "masters")]
-    names += render.stage_files(s)
-    names += [f"keyframes/{x['id']}.png" for x in s["shots"]] + ["cover.png"]
-    names += [f"clips/{x['id']}.first.png" for x in s["shots"]]
-    return [n for n in names if p.path(n).exists()]
-
-
-def refs(p: Project, files: list[str] | None = None, everything: bool = False) -> list[Path]:
-    """List the images to look at (by default those without a valid record) and remember their bytes."""
-    notes = read(p.path("review", "references.json"), {})
-    names = files or [n for n in reference_files(p)
-                      if everything or notes.get(n, {}).get("sha256") != _digest(p.path(n))]
-    shown = read(p.path("review", "references.shown.json"), {})
-    out = []
-    for name in names:
-        path = p.path(name)
-        if not path.exists():
-            raise FileNotFoundError(path)
-        shown[name] = _digest(path)
-        status = "已记录" if notes.get(name, {}).get("sha256") == shown[name] else "待看"
-        print(f"{status}  {name}  {path}")
-        out.append(path)
-    write(p.path("review", "references.shown.json"), shown)
-    if names:
-        print(f"逐张打开原图：{REFERENCE_QUESTION}。合格后用 note-refs 记录看到的具体依据。")
-    else:
-        print("参考图都已记录")
-    return out
-
-
-def note_refs(p: Project, observations: dict) -> None:
-    """Record what was seen on each listed image ({"keyframes/S01.png": "依据", ...}; false removes a record)."""
-    records = p.path("review", "references.json")
-    notes = read(records, {})
-    shown = read(p.path("review", "references.shown.json"), {})
-    for name, text in observations.items():
-        if text is False:
-            notes.pop(name, None)
-            continue
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError(f"{name} 请写明实际观察到的比例依据")
-        path = p.path(name)
-        sha = _digest(path) if path.exists() else None
-        if not sha or shown.get(name) != sha:
-            raise ValueError(f"{name} 未列出查看或已换图，请先运行 refs {p.name} {name} 并打开原图")
-        notes[name] = {"sha256": sha, "note": text.strip()}
-    write(records, notes)
-    print(f"已记录 {len(observations)} 张")
+def _sound(p: Project, shot: dict, update: dict) -> tuple[Path, dict]:
+    """(the take's qa file, its record with the sound verdict applied), checked against the current take."""
+    sid = shot["id"]
+    file = p.path("clips", f"{sid}.qa.json")
+    qa = read(file, {})
+    if not qa:
+        raise FileNotFoundError(f"{sid}: no {file.name}; run qa or listen first")
+    clip = p.path("clips", f"{sid}.mp4")
+    if not clip.exists() or qa.get("source") != version(clip):
+        raise ValueError(f"{sid}: 这一版片段还没听过（或已换片），先运行 listen {p.name} --shots {sid}")
+    heard = read(_asr_file(p, sid), {})
+    if qa.get("audio") and not qa.get("silent") and heard.get("source") != qa.get("source"):
+        raise ValueError(f"{sid}: 这一版片段还没听过（或已换片），先运行 listen {p.name} --shots {sid}")
+    if update.get("lines") == "asr":
+        update["lines"] = [{"text": ph["text"], "start": ph["start"], "end": ph["end"]}
+                           for ph in heard.get("phrases", []) if not ph.get("suspect")]
+    if "times" in update:
+        times = update.pop("times")
+        lines = shot.get("dialogue", [])
+        if times == "asr":
+            times = align_lines([d["line"] for d in lines], heard.get("chars", []))
+        if len(times) != len(lines):
+            raise ValueError(f"{sid}: {len(lines)} scripted lines but {len(times)} times")
+        update["lines"] = [{"who": d.get("speaker") or d.get("who"), "text": d["line"], "start": a, "end": b}
+                           for d, (a, b) in zip(lines, times)]
+    for line in update.get("lines") or []:
+        if not (line.get("text") and 0 <= line["start"] < line["end"] <= qa["clip_seconds"] + 0.05):
+            raise ValueError(f"{sid}: bad line {line}")
+    if "audio_issues" in update and not isinstance(update["audio_issues"], list):
+        raise ValueError(f"{sid}: audio_issues must be a list")
+    return file, {**qa, **update}

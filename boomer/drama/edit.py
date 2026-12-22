@@ -1,15 +1,19 @@
 """The cut: edit decision list from script + clip QA, then the final render.
 
-EDL rows: {"id", "clip", "in", "out" (source seconds), "speed" (pitch kept; includes the global FINAL_SPEED),
-"shot_speed" (the shot's own speed before FINAL_SPEED), "subs" (source seconds), "music"}.
+EDL rows: {"id", "clip", "source" (the clip version the row was timed on), "in", "out" (source seconds), "speed"
+(pitch kept; includes the global FINAL_SPEED), "shot_speed" (the shot's own speed before FINAL_SPEED), "subs" (source
+seconds), "music"}. `final` rebuilds the EDL when a clip, a listening or picture record, review/edl_overrides.json, the script or the
+music library changed since, and does not export a cut with
+shots nobody has listened to or looked at, nor write its EDL (`--unreviewed` exports one anyway, to see a draft).
+The render keeps the EDL it exported as final/edl.json: the final review and `listen --final` read that copy.
 A shot lasts frames(r) / FPS s on the timeline; every timeline computation goes through `frames()` so picture, sound,
 subtitles and music stay in sync.
 
 Audio pass: per-shot dialogue levelled to the same loudness, BGM sections by mood with fades and ducking under speech,
 two-pass loudness normalisation to -12 LUFS. Video pass: the 720p clips' used frames upscaled 2x (boomer.drama.upscale),
 24 fps CFR (Seedance 2.6's own rate), ASS subtitles (Source Han Sans SC Heavy, styled after the sample), the warning
-overlay, a cover frame at the head and the cover embedded as the thumbnail. H.264 CRF 22, 2K (2560x1440 / 1440x2560),
-AAC 192 kbps 44.1 kHz.
+overlay, and the cover -- a frame of the cut with the title drawn on (make_cover) -- as one frame at the head and as
+the embedded thumbnail. H.264 CRF 22, 2K (2560x1440 / 1440x2560), AAC 192 kbps 44.1 kHz.
 """
 from __future__ import annotations
 
@@ -21,8 +25,8 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from boomer.drama import creative, dialogue, media, upscale
-from boomer.drama.project import ASSETS, Project, read, write
+from boomer.drama import creative, dialogue, look, media, upscale
+from boomer.drama.project import ASSETS, Project, read, version, write
 
 FPS = 24                       # Seedance 2.6 renders 24 fps; the cut keeps that rate
 SAMPLE_RATE = 44100
@@ -98,12 +102,17 @@ def merge_clauses(clauses: list[str], limit: int = 10) -> list[str]:
 
 # ---------------------------------------------------------------- EDL
 
-def _num(v, default):
-    return float(v) if isinstance(v, (int, float)) else default
+SHOUT_CHARS = 6                # a line of at most this many characters ending in ！ is a shout ("坐稳了！"): drawn out on
+                               # purpose, so it is left out of the pace (sped up for pace it reads as fast-forward)
+
+
+def _shout(text: str) -> bool:
+    return text.rstrip()[-1:] in ("！", "!") and creative.chars(text) <= SHOUT_CHARS
 
 
 def speech_speed(lines: list[dict]) -> float:
-    """Local speech pace before the global speed change."""
+    """Local speech pace before the global speed change. Shouts keep their delivery."""
+    lines = [l for l in lines if not _shout(l["text"])]
     talk = sum(l["end"] - l["start"] for l in lines)
     chars = sum(creative.chars(l["text"]) for l in lines)
     if talk <= 0 or not chars:
@@ -111,8 +120,10 @@ def speech_speed(lines: list[dict]) -> float:
     return min(MAX_SPEED / FINAL_SPEED, round(max(1.0, TARGET_CPS * talk / chars), 3))
 
 
-def build_edl(p: Project) -> dict:
-    """Time the cut from source dialogue and motion. Apply persistent editorial overrides last."""
+def build_edl(p: Project, save: bool = True) -> dict:
+    """Time the cut from source dialogue and motion. Apply persistent editorial overrides last. A take the picture
+    review has not passed is trimmed off a burned-in subtitle at its head or tail when no speech is lost (unless the
+    overrides set the trim). `save` False plans the cut without writing edl.json."""
     s = p.script()
     style = SUB_STYLE[p.brief["aspect"]]
     overrides = read(p.path("review", "edl_overrides.json"), {})
@@ -154,13 +165,18 @@ def build_edl(p: Project) -> dict:
             b = min(dur, max(min(still_end, v1 + TAIL_KEEP), v1 + POST))
             speed = speech_speed(captions)
         else:
-            a = min(max(first, _num(qa.get("best_in"), first)), max(0.0, still_end - 1 / FPS))
-            b = still_end
+            a, b = first, still_end
         a, b = one_side_of_cuts(sid, a, b, motion.get("cuts", []), voice)
-        base = {"id": sid, "clip": f"clips/{sid}.mp4", "in": a, "out": b, "speed": speed,
-                "audio_end": dur, "voice": voice, "motion": motion, "music": shot.get("music", "suspense"),
-                "qa": {"status": status, "matches_script": qa.get("matches_script"), "audio_issues": issues}}
+        seen = read(look.record_path(p, sid), {})
+        current = seen.get("source") == version(clip)
         override = dict(overrides.get(sid, {}))
+        if current and look.status(seen) != "画面已看" and not {"in", "out", "segments", "keep"} & set(override):
+            a, b = off_subtitles(sid, a, b, look.spans(seen, ("subtitle",), pad=0.25), voice)
+        base = {"id": sid, "clip": f"clips/{sid}.mp4", "source": version(clip), "in": a, "out": b, "speed": speed,
+                "audio_end": dur, "voice": voice, "motion": motion, "music": shot.get("music", "suspense"),
+                "qa": {"status": status, "matches_script": qa.get("matches_script"), "audio_issues": issues,
+                       "picture": look.status(seen) if current else "画面待看",
+                       "picture_issues": list(seen.get("picture_issues") or []) if current else []}}
         segments = override.pop("segments", None)          # [[in, out], ...]: jump cuts inside one clip
         base.update(override)
         keep = override.get("keep")     # [a, b] source seconds the cut holds whole: the shot's plot action (must_show)
@@ -204,13 +220,93 @@ def build_edl(p: Project) -> dict:
                     subs.append({"text": part, "start": round(cuts[k], 2), "end": round(cuts[k + 1], 2)})
             row["subs"] = subs
             rows.append(row)
-    edl = {"shots": rows, "cover_frame": bool(s.get("cover") or p.path("cover.png").exists())}
+    unseen = list(dict.fromkeys(r["id"].split(".")[0] for r in rows if r["qa"]["picture"] == "画面待看"))
+    if unseen:
+        print(f"warning: 画面待看 {', '.join(unseen)} -- run look, then note picture_ok / picture_issues")
+    for sid in dict.fromkeys(r["id"].split(".")[0] for r in rows if r["qa"]["picture"] == "画面有问题"):
+        mine = [r for r in rows if r["id"].split(".")[0] == sid]
+        seen = read(look.record_path(p, sid), {})
+        # hint times are rounded to 0.01 s and rows sit on the frame grid: half a frame of tolerance either side
+        inside = [f"{x:.2f}-{y:.2f}s" for x, y in look.spans(seen, look.AVOID)
+                  if any(x < r["out"] - 0.5 / FPS and y > r["in"] + 0.5 / FPS for r in mine)]
+        print(f"warning: {sid} 画面有问题 {mine[0]['qa']['picture_issues'] or '（没写问题）'}"
+              + (f"；剪进去的部分还有提示过的 {', '.join(inside)}" if inside else ""))
+    edl = {"shots": rows, "cover_frame": bool(s.get("cover"))}
     # a reviewer's speed or out-point is final; a shot whose override only moves the in-point still gets fitted
     fixed = {sid for sid, o in overrides.items() if {"speed", "out", "segments"} & set(o)}
     _fit(p, edl, keep={r["id"] for r in rows if r["id"].split(".")[0] in fixed})
     edl["bgm"] = plan_bgm(p, edl)
-    write(p.path("edl.json"), edl)
+    edl["inputs"] = inputs(p)
+    if save:
+        write(p.path("edl.json"), edl)
     return edl
+
+
+def _digest(value) -> str:
+    import hashlib
+    return hashlib.sha1(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()[:12]
+
+
+def inputs(p: Project) -> dict:
+    """What the cut is built from, as short digests: each shot's clip, listening record and picture verdict, the
+    overrides, the script and the music library."""
+    def file(path: Path):
+        return version(path) if path.exists() else None
+
+    shots = {}
+    for x in p.script()["shots"]:
+        clip = p.path("clips", f"{x['id']}.mp4")
+        qa = read(clip.with_suffix(".qa.json"), {})
+        seen = read(look.record_path(p, x["id"]), {})
+        shots[x["id"]] = _digest([file(clip),
+                                  {k: qa.get(k) for k in ("source", "lines", "draft_lines", "matches_script", "audio_issues")},
+                                  {k: seen.get(k) for k in ("source", "picture_ok", "picture_issues")},
+                                  look.spans(seen, ("subtitle",))])
+    return {"shots": shots, "overrides": file(p.path("review", "edl_overrides.json")),
+            "script": _digest(p.script()), "music": file(bgm_dir(p) / "library.json")}
+
+
+def off_subtitles(sid: str, a: float, b: float, spans: list[tuple[float, float]], voice: list | None) -> tuple[float, float]:
+    """Move the trim [a, b] off a burned-in subtitle that covers its start or end, when no speech is lost and at
+    least half a second is left."""
+    for x, y in spans:
+        if x <= a < y and (voice is None or y <= voice[0]) and b - y >= 0.5:
+            print(f"note: {sid}: the cut starts at {y:.2f}s, after the subtitle the model drew ({x:.2f}-{y:.2f}s)")
+            a = y
+        if x < b <= y and (voice is None or x >= voice[1]) and x - a >= 0.5:
+            print(f"note: {sid}: the cut ends at {x:.2f}s, before the subtitle the model drew ({x:.2f}-{y:.2f}s)")
+            b = x
+    return a, b
+
+
+def stale_reasons(p: Project, edl: dict) -> list[str]:
+    """Why edl.json no longer matches the project: a clip, a listening record or a picture verdict changed since it
+    was built, or the overrides, the script (shots, cover) or the music library."""
+    old, now = edl.get("inputs") or {}, inputs(p)
+    out = []
+    for sid, digest in now["shots"].items():
+        if (old.get("shots") or {}).get(sid) != digest:
+            clip = p.path("clips", f"{sid}.mp4")
+            rows = [r for r in edl["shots"] if r["id"].split(".")[0] == sid]
+            new = not rows or not clip.exists() or rows[0].get("source") != version(clip)
+            out.append(f"{sid} {'换了片段' if new else '的听审或看片记录变了'}")
+    for key, label in (("overrides", "review/edl_overrides.json 改了"), ("script", "script.json 改了"),
+                       ("music", "配乐库改了")):
+        if old.get(key) != now[key]:
+            out.append(label)
+    return out
+
+
+def unreviewed(edl: dict) -> list[str]:
+    """Shots nobody has listened to (with sound) or looked at in their current take."""
+    out = []
+    for r in edl["shots"]:
+        sid = r["id"].split(".")[0]
+        if r["qa"]["status"] == "待听":
+            out.append(f"{sid} 待听")
+        if r["qa"]["picture"] == "画面待看":
+            out.append(f"{sid} 画面待看")
+    return list(dict.fromkeys(out))
 
 
 def one_side_of_cuts(sid: str, a: float, b: float, cuts: list[float], voice: list | None) -> tuple[float, float]:
@@ -512,27 +608,117 @@ def _upscale_rows(p: Project, rows: list[dict]) -> list[tuple[Path, float]]:
         return [upscaled(p, r) for r in rows]
 
 
-def render(p: Project, out_name: str | None = None) -> Path:
+# ---------------------------------------------------------------- cover
+
+def cover_frame(s: dict, edl: dict) -> tuple[dict, float]:
+    """The cut's row and source second the cover is taken from: the script's cover.shot (and cover.at, seconds into
+    that shot's clip), else the middle of the shot with the most people in it (the first such shot)."""
+    c = s.get("cover") or {}
+    rows = edl["shots"]
+    mine = [r for r in rows if r["id"].split(".")[0] == c.get("shot")]
+    if mine:          # the jump-cut piece holding cover.at, else the nearest one
+        row = min(mine, key=lambda r: 0.0 if "at" not in c or r["in"] <= c["at"] <= r["out"]
+                  else min(abs(c["at"] - r["in"]), abs(c["at"] - r["out"])))
+    else:
+        people = {x["id"]: len(set(x.get("cast", []))) for x in s["shots"]}
+        row = max(rows, key=lambda r: (people.get(r["id"].split(".")[0], 0), -rows.index(r)))
+    at = c["at"] if "at" in c and row["id"].split(".")[0] == c.get("shot") else (row["in"] + row["out"]) / 2
+    return row, min(max(float(at), row["in"]), row["out"] - 1 / FPS)
+
+
+def make_cover(p: Project, source: Path, t: float) -> Path:
+    """final/cover.jpg: the frame at `t` seconds of `source` (a clip or its 2x segment) at the delivery size, with
+    the script's cover title (and subtitle) drawn on in the sample's heavy, outlined game-ad style."""
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont
+    w, h = p.size
+    c = p.script().get("cover") or {}
+    still = p.path("final", "cover_frame.png")
+    media.run([media.FFMPEG, "-v", "error", "-y", "-ss", f"{max(0.0, t):.3f}", "-i", source, "-frames:v", "1",
+               "-vf", f"scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h}", "-update", "1",
+               still])
+    with Image.open(still) as im:
+        img = im.convert("RGB")
+    vertical = h > w
+    size = int((w * 0.13) if vertical else (h * 0.15))
+    shade = Image.new("L", (1, h))
+    for y in range(h):                          # darken the top so the title reads on any frame
+        shade.putpixel((0, y), int(150 * max(0.0, 1 - y / (h * 0.42))))
+    img = Image.composite(Image.new("RGB", (w, h), "black"), img, shade.resize((w, h)))
+    draw = ImageDraw.Draw(img)
+
+    def lines_of(text: str, font) -> list[str]:
+        out = []
+        for part in text.split("\n"):
+            line = ""
+            for ch in part:
+                if line and font.getlength(line + ch) > w * 0.9:
+                    out.append(line)
+                    line = ""
+                line += ch
+            out.append(line)
+        return out
+
+    y = h * (0.09 if vertical else 0.06)
+    for text, scale, fill in ((c.get("title", ""), 1.0, "#ffd23f"), (c.get("subtitle", ""), 0.45, "#ffffff")):
+        if not text:
+            continue
+        font = ImageFont.truetype(str(FONT_DIR / "SourceHanSansSC-Heavy.otf"), max(24, int(size * scale)))
+        while max(font.getlength(x) for x in lines_of(text, font)) > w * 0.9 and font.size > 24:
+            font = ImageFont.truetype(str(FONT_DIR / "SourceHanSansSC-Heavy.otf"), font.size - 4)
+        for line in lines_of(text, font):
+            x = (w - font.getlength(line)) / 2
+            stroke = max(3, int(font.size * 0.09))
+            shadow = Image.new("L", (w, h), 0)
+            ImageDraw.Draw(shadow).text((x + stroke, y + stroke * 1.4), line, font=font, fill=200,
+                                        stroke_width=stroke, stroke_fill=200)
+            img = Image.composite(Image.new("RGB", (w, h), "black"), img, shadow.filter(ImageFilter.GaussianBlur(stroke)))
+            draw = ImageDraw.Draw(img)
+            draw.text((x, y), line, font=font, fill=fill, stroke_width=stroke, stroke_fill="#1a1206")
+            y += font.size * 1.18
+        y += size * 0.12
+    dst = p.path("final", "cover.jpg")
+    img.save(dst, quality=94)
+    return dst
+
+
+def cover(p: Project) -> Path:
+    """A preview of the cover from the current cut: the 2x segment when it is already upscaled from the current
+    clip, else the clip. Without edl.json the cut is planned in memory (nothing is written)."""
+    if not p.script().get("cover"):
+        raise ValueError("script.json has no cover (title, optional subtitle, shot, at)")
+    edl = read(p.path("edl.json")) if p.path("edl.json").exists() else build_edl(p, save=False)
+    if stale_reasons(p, edl):
+        edl = build_edl(p, save=False)
+    row, at = cover_frame(p.script(), edl)
+    clip = p.path(row["clip"])
+    segment = p.path("clips", "x2", f"{row['id']}.mp4")
+    rate = (row.get("motion") or media.motion_stats(clip))["fps"]
+    start = upscale.cached(clip, segment, round(at * rate), round(at * rate) + 1)
+    if start is not None:
+        return make_cover(p, segment, at - start / rate)
+    return make_cover(p, clip, at)
+
+
+def render(p: Project) -> Path:
     edl = read(p.path("edl.json"))
+    reasons = stale_reasons(p, edl)
+    if reasons:
+        raise ValueError(f"edl.json is out of date ({'; '.join(reasons)}): run final --rebuild")
     w, h = p.size
     aspect = p.brief["aspect"]
-    if edl.get("cover_frame") and not p.path("cover.png").exists():
-        # the sound and subtitles start one frame in for the cover frame; without it they would run a frame late
-        raise FileNotFoundError(f"{p.path('cover.png')} missing: run `cover {p.name}` first")
     p.path("final").mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(max_workers=1) as pool:      # the GPU upscales while the sound is mixed
         pictures = pool.submit(lambda: _upscale_rows(p, edl["shots"]))
         ass, _ = write_subs(p, edl)
         mix = render_audio(p, edl)
         sources = pictures.result()
-    cover = p.path("cover.png")
-    cover_jpg = p.path("final", "cover.jpg")
-    if cover.exists():
-        media.run([media.FFMPEG, "-v", "error", "-y", "-i", cover, "-vf",
-                   f"scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos,crop={w}:{h}", "-q:v", "2", cover_jpg])
+    head = bool(edl.get("cover_frame"))
+    if head:
+        row, at = cover_frame(p.script(), edl)
+        source, offset = sources[edl["shots"].index(row)]
+        cover_jpg = make_cover(p, source, at - offset)
     inputs, chains, labels = [], [], []
     n_in = lambda: sum(1 for x in inputs if x == "-i")
-    head = bool(edl.get("cover_frame") and cover_jpg.exists())
     if head:
         inputs += ["-loop", "1", "-framerate", str(FPS), "-t", f"{1 / FPS:.4f}", "-i", str(cover_jpg)]
         cover_fit = (f"scale={w}:{h}:force_original_aspect_ratio=increase:flags=lanczos:in_range=pc:out_range=tv:"
@@ -549,14 +735,16 @@ def render(p: Project, out_name: str | None = None) -> Path:
         # so the blend below spreads the real frames evenly instead of stuttering on each copy
         motion = r.get("motion") or media.motion_stats(clip)
         dedup = "mpdecimate=max=1," if motion["dedup"] else ""
-        if abs(speed - 1.0) < 1e-3 and abs(motion["fps"] - FPS) < 0.01 and not dedup:     # source frames as they are
+        rate = motion["fps"]
+        if abs(speed - 1.0) < 1e-3 and abs(rate - FPS) < 0.01 and not dedup:     # source frames as they are
             cut = f"trim=start_frame={round(a * FPS)}:end_frame={round(a * FPS) + frames(r)},setpts=PTS-STARTPTS"
         else:
             # a sped-up shot (or a clip at another rate) is retimed by blending (framerate), never by fps=,
             # which repeats or drops whole frames; take 3 extra source frames so the exact frame count below
-            # never needs a cloned (frozen) frame
-            cut = (f"trim=start={a:.4f}:end={b + 3 / FPS:.4f},{dedup}setpts=(PTS-STARTPTS)/{speed:.4f},"
-                   f"framerate=fps={FPS}:interp_start=32:interp_end=224")
+            # never needs a cloned (frozen) frame. Trimmed by frame index: a rounded start time can fall just past
+            # the in-frame and open a frame late, off the sound
+            cut = (f"trim=start_frame={round(a * rate)}:end_frame={round(b * rate) + 3},{dedup}"
+                   f"setpts=(PTS-STARTPTS)/{speed:.4f},framerate=fps={FPS}:interp_start=32:interp_end=224")
         chains.append(f"[{idx}:v]{cut},setsar=1,format=yuv420p,tpad=stop_mode=clone:stop=2,trim=end_frame={frames(r)},"
                       f"setpts=PTS-STARTPTS,setparams=range=tv[v{i}]")
         labels.append(f"[v{i}]")
@@ -570,12 +758,12 @@ def render(p: Project, out_name: str | None = None) -> Path:
     chains.append(f"[{warn_idx}:v]scale={w}:{h}:flags=lanczos,format=rgba[warn]")
     chains.append("[vs][warn]overlay=0:0:format=auto,format=yuv420p,"
                   "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709[vout]")
-    name = out_name or f"{p.name}_{aspect.replace(':', 'x')}.mp4"
+    name = f"{p.name}_{aspect.replace(':', 'x')}.mp4"
     dst = p.path("final", name)
     tmp = dst.with_suffix(".render.mp4")
     args = [media.FFMPEG, "-v", "error", "-y", "-abort_on", "empty_output_stream", *inputs]
     maps = ["-map", "[vout]", "-map", f"{mix_idx}:a"]
-    if cover.exists():
+    if head:
         args += ["-i", str(cover_jpg)]
         maps += ["-map", f"{mix_idx + 1}:v", "-c:v:1", "mjpeg", "-disposition:v:1", "attached_pic"]
     args += ["-filter_complex", ";".join(chains), *maps,
@@ -585,26 +773,50 @@ def render(p: Project, out_name: str | None = None) -> Path:
              "-metadata", f"title={p.script().get('title', p.name)}", tmp]
     media.run(args, cwd=p.dir)
     tmp.replace(dst)
+    write(p.path("final", "edl.json"), edl)        # what this MP4 was cut from, for its review (see exported)
     shutil.copy2(dst, p.dir.parent / dst.name)     # a copy of the deliverable sits directly in the work folder
     return dst
 
 
-def check_cuts(p: Project, path: Path | None = None) -> list[str]:
-    """Still (repeated) frames in the last 4 frames before any cut: the stutter viewers notice right before a cut.
-    And hard cuts that are not edit points: a few frames of another composition inside a shot read as a jump."""
-    edl = read(p.path("edl.json"))
+def exported(p: Project) -> dict:
+    """The EDL the exported MP4 was cut from: final/edl.json when present, else edl.json. edl.json may already be
+    ahead of the MP4 (`edl` was run since)."""
+    copy = p.path("final", "edl.json")
+    return read(copy) if copy.exists() else read(p.path("edl.json"))
+
+
+CHECK_TOP = 0.6        # check_cuts measures the top of the frame, above the subtitles and the warning overlay
+HELD_DIFF = 0.1        # ... where a held (repeated) frame measures at most ~0.05 and calm real motion 0.12-0.45
+
+
+def check_cuts(p: Project, path: Path | None = None, edl: dict | None = None) -> list[str]:
+    """Black frames around a cut, and still (repeated) frames in the last 4 frames before one: the stutter viewers
+    notice right before a cut. And hard cuts that are not edit points: a few frames of another composition inside
+    a shot read as a jump. Measured above the subtitles and the warning overlay (burned into every frame)."""
+    edl = edl or exported(p)
     path = path or p.path("final", f"{p.name}_{p.brief['aspect'].replace(':', 'x')}.mp4")
-    diffs = media.motion(path)
+    diffs, levels, spreads = media.signal(path, spread=True, crop=CHECK_TOP)
     t, problems = (1 / FPS if edl.get("cover_frame") else 0.0), []
     bounds = [round(t * FPS)]
     for r in edl["shots"]:
+        a = bounds[-1]
+        start = t
         bounds.append(round((t := t + span(r)) * FPS))
+        k = bounds[-1]
+        # each shot's own first and last 4 frames, so black at a shot's head is never blamed on the shot before it
+        end = "end of the film" if r is edl["shots"][-1] else "cut"
+        for frames, where, at in ((range(a, min(a + 4, k, len(levels))), "start of the shot", start),
+                                  (range(max(a + 4, k - 4), min(k, len(levels))), end, t)):
+            if [i for i in frames if media.blank(levels[i], spreads[i])]:
+                problems.append(f"{r['id']}: black frames at the {where} at {at:.2f}s (a dip to black, not a hard cut)")
         if r is edl["shots"][-1]:
             break
-        k = bounds[-1]
         tail = diffs[max(0, k - 4):k]
-        if tail and min(tail) < 0.3:
+        if tail and min(tail) < HELD_DIFF:
             problems.append(f"{r['id']}: still frame before the cut at {t:.2f}s (diffs {[round(x, 2) for x in tail]})")
+    if abs(len(levels) - bounds[-1]) > 1:           # every boundary below would be off
+        return [f"{path.name} has {len(levels)} frames, the EDL {bounds[-1]}: not the cut this EDL describes -- "
+                f"export it again (final)"]
     for i in media.cut_peaks(diffs):
         k = next((k for k in range(1, len(bounds)) if i < bounds[k]), None)
         if k is not None and all(abs(i - b) > 1 for b in bounds):

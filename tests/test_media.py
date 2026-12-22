@@ -1,5 +1,4 @@
 """Small, entirely local media fixtures. No accounts, production assets or services."""
-import hashlib
 import io
 import json
 import os
@@ -15,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from boomer.drama import creative, dialogue, edit, listen, media, render, review, upscale
+from boomer.drama import creative, dialogue, edit, faces, listen, look, media, render, review, upscale
 from boomer.drama.project import Project, read, write
 
 
@@ -37,10 +36,12 @@ class MediaTest(unittest.TestCase):
         self.first = self.p.path("clips", "S01.mp4")
         self.second = self.p.path("clips", "S02.mp4")
         write(self.p.path("brief.json"), {"aspect": "16:9", "max_seconds": 60, "sample_video": str(self.first)})
-        self.shots = [{"id": "S01", "seconds": 1.5, "music": "silence",
+        self.shots = [{"id": "S01", "seconds": 1.5, "music": "silence", "location": "L",
                        "dialogue": [{"who": "extra", "line": "无尽冬日"}]},
-                      {"id": "S02", "seconds": 1.5, "music": "silence", "dialogue": []}]
-        write(self.p.path("script.json"), {"title": "示例", "shots": self.shots})
+                      {"id": "S02", "seconds": 1.5, "music": "silence", "location": "L", "dialogue": []}]
+        self.locations = [{"id": "L", "place": "测试间", "stage": {"marks": [{"item": "桌", "x": 0.5, "z": 0.5}]}}]
+        write(self.p.path("script.json"), {"title": "示例", "locations": self.locations, "shots": self.shots,
+                                           "cover": {"title": "示例标题", "subtitle": "副标题", "shot": "S01"}})
 
     def clips(self):
         ffmpeg("-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24:d=2.5",
@@ -48,15 +49,14 @@ class MediaTest(unittest.TestCase):
                "-af", "adelay=300:all=1,apad=whole_dur=2.5", "-c:v", "libx264", "-c:a", "aac", self.first)
         ffmpeg("-f", "lavfi", "-i", "color=orange:size=1280x720:rate=24:d=2.5", "-c:v", "libx264", self.second)
 
-    def command(self, *args):
+    def command(self, *args, ok=True):
         cmd = [sys.executable, "-m", "boomer.drama", args[0], str(self.p.dir), *args[1:]]
         result = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        return result.stdout
+        self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        return result.stdout if ok else result.stdout + result.stderr
 
     def test_end_to_end_with_cover_and_silent_shot(self):
         self.clips()
-        ffmpeg("-f", "lavfi", "-i", "smptebars=size=320x180", "-frames:v", "1", "-update", "1", self.p.path("cover.png"))
         result = json.loads(self.command("analyze"))
         self.assertEqual(len(result["sample_sheets"]), 1)
         self.assertEqual(sound(result["sample_audio"])[0], media.AUDIO_RATE)
@@ -67,7 +67,10 @@ class MediaTest(unittest.TestCase):
         self.assertAlmostEqual(q["draft_lines"][0]["start"], 0.3, delta=0.04)
         self.assertAlmostEqual(q["draft_lines"][0]["end"], 1.3, delta=0.04)
         self.assertIsNone(read(self.second.with_suffix(".qa.json"))["audio"])
-        self.command("final")  # missing EDL is built automatically
+        # nothing heard or looked at yet: no cut without --unreviewed (a draft)
+        self.assertIn("还没审完：S01 待听、S01 画面待看、S02 画面待看", self.command("final", ok=False))
+        self.assertFalse(self.p.path("final").exists())
+        self.assertIn("草稿，未审", self.command("final", "--unreviewed"))  # missing EDL is built automatically
         report = read(self.p.path("review", "final_review.json"))
         edl = read(self.p.path("edl.json"))
         mp4 = Path(report["video"])
@@ -77,6 +80,9 @@ class MediaTest(unittest.TestCase):
         self.assertEqual((main["codec_name"], main["pix_fmt"], audio["codec_name"], audio["sample_rate"]),
                          ("h264", "yuv420p", "aac", "44100"))
         self.assertEqual(thumb["disposition"]["attached_pic"], 1)
+        from PIL import Image
+        with Image.open(self.p.path("final", "cover.jpg")) as cover:
+            self.assertEqual(cover.size, (2560, 1440))
         self.assertEqual(int(main["nb_frames"]), 1 + sum(map(edit.frames, edl["shots"])))
         self.assertIn("无尽冬日", Path(report["subtitles"]).read_text(encoding="utf8"))
         self.assertEqual(mp4.read_bytes(), (self.p.dir.parent / mp4.name).read_bytes())
@@ -118,8 +124,12 @@ class MediaTest(unittest.TestCase):
         self.assertIsNone(sample["sample_audio"])
         self.assertTrue(Path(sample["sample_sheets"][0]).is_file())
         self.shots[0]["dialogue"] = []
-        write(self.p.path("script.json"), {"shots": self.shots})
-        self.command("final")
+        write(self.p.path("script.json"), {"locations": self.locations, "shots": self.shots})
+        self.command("qa")
+        self.assertIn("还没看过", self.command("note", '{"S01": {"picture_ok": true}}', ok=False))
+        self.assertIn("画面待看", self.command("look"))
+        self.command("note", '{"S01": {"picture_ok": true}, "S02": {"picture_ok": true}}')
+        self.assertNotIn("草稿", self.command("final"))
         edl = read(self.p.path("edl.json"))
         report = read(self.p.path("review", "final_review.json"))
         main = media.probe(report["video"])["streams"][0]
@@ -137,14 +147,29 @@ class MediaTest(unittest.TestCase):
         self.assertTrue(all(b - a >= 2 for a, b in zip(sorted(copies), sorted(copies)[1:])))
         dst = self.p.path("clips", "x2", "S01.mp4")
         with redirect_stdout(io.StringIO()):
-            self.assertEqual(upscale.segment(self.first, dst, 6, 40), (dst, 6))
+            self.assertEqual(upscale.segment(self.first, dst, 6, 40), (dst, 5))   # 6 is a copy: from 5
             made = dst.stat().st_mtime_ns
-            self.assertEqual(upscale.segment(self.first, dst, 10, 30), (dst, 6))   # inside: reused
+            self.assertEqual(upscale.segment(self.first, dst, 10, 30), (dst, 5))   # inside: reused
             self.assertEqual(dst.stat().st_mtime_ns, made)
-            self.assertEqual(upscale.segment(self.first, dst, 2, 30), (dst, 2))    # starts earlier: upscaled again
+            # starts earlier: only frames 1-4 (2 is a copy) are upscaled and joined on before the cached 5-39
+            self.assertEqual(upscale.segment(self.first, dst, 2, 30), (dst, 1))
+            self.assertEqual(read(dst.with_suffix(".json"))["start"], 1)
+            self.assertEqual(upscale.segment(self.first, dst, 20, 46), (dst, 1))   # and the tail 40-47 after it (46 is a copy)
+            self.assertEqual(upscale.cached(self.first, dst, 3, 45), 1)
+            self.assertIsNone(upscale.cached(self.first, dst, 0, 45))
         main = media.probe(dst)["streams"]
         self.assertEqual([(x["codec_type"], x["width"], x["height"], x["nb_frames"]) for x in main],
-                         [("video", 640, 360, "28")])
+                         [("video", 640, 360, "46")])
+        # the joined pieces line up frame for frame with the source: its copies fall on the same frames
+        self.assertEqual(upscale.repeats(dst, 0, 46), upscale.repeats(self.first, 1, 47))
+        self.assertEqual(sorted(q.name for q in dst.parent.iterdir()), ["S01.json", "S01.mp4"])
+        # another source (the shot was reshot) starts over
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+               self.first)
+        self.assertIsNone(upscale.cached(self.first, dst, 10, 20))
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(upscale.segment(self.first, dst, 10, 20), (dst, 10))
+        self.assertEqual(media.probe(dst)["streams"][0]["nb_frames"], "10")
 
     def test_reference_images_must_fit_seedance(self):
         from PIL import Image
@@ -172,9 +197,7 @@ class MediaTest(unittest.TestCase):
         self.assertFalse(self.first.with_suffix(".qa.json").exists())
         self.assertEqual(read(self.second.with_suffix(".src.json"))["index"], 1)
 
-    def test_documented_project_from_images_through_group_and_solo_reshoot(self):
-        from PIL import Image
-
+    def test_documented_project_from_group_take_through_solo_reshoot(self):
         spec = Path("docs/drama-script-spec.md").read_text(encoding="utf8")
         sample, *_ = [json.loads(v) for v in re.findall(r"```json\s+([\s\S]*?)\s+```", spec)]
         write(self.p.path("script.json"), sample)
@@ -183,64 +206,154 @@ class MediaTest(unittest.TestCase):
         seconds, spans = render.group_timing(group["shots"])
         cut = spans[0][1]
         video = self.p.path("test.mp4")
-        ffmpeg("-f", "lavfi", "-i", f"color=black:size=640x360:rate=24:d={cut}[a];"
-               f"color=white:size=640x360:rate=24:d={seconds - cut}[b];[a][b]concat=n=2:v=1:a=0",
+        ffmpeg("-f", "lavfi", "-i", f"testsrc2=size=640x360:rate=24:d={cut}[a];"
+               f"testsrc2=size=640x360:rate=24:d={seconds - cut},negate,hflip[b];[a][b]concat=n=2:v=1:a=0",
                "-f", "lavfi", "-i", f"sine=f=330:r=44100:d={seconds}", "-c:v", "libx264", "-c:a", "aac", video)
-
-        def draw(prompt, dst, *args, **kwargs):
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            Image.new("RGB", (640, 360), "orange").save(dst)
-
-        def record_fixture(*files):
-            path = self.p.path("review", "references.json")
-            records = read(path, {})
-            for file in files:
-                records[file] = {"note": "synthetic fixture",
-                                 "sha256": hashlib.sha256(self.p.path(file).read_bytes()).hexdigest()}
-            write(path, records)
 
         api, net = Mock(), Mock()
         api.submit_seedance_reference.side_effect = [{"generation_id": "group"}, {"generation_id": "solo"}]
         api.SEEDANCE_LIMITS = {"images": 30, "image_edge": (300, 6000), "image_aspect": (0.4, 2.5)}
         api.result_urls.return_value = ["file"]
-        api.upload.return_value = {"id": "ref"}
+        api.upload.side_effect = lambda path, kind: {"id": Path(path).name}
         net.download.side_effect = lambda url, dst, timeout: shutil.copyfile(video, dst)
         service = SimpleNamespace(lumos=api, net=net)
-        with (patch.dict(sys.modules, {"lumos_api": service}), redirect_stdout(io.StringIO()),
-              patch("boomer.codex_image.generate", side_effect=draw) as generate):
-            images = render.images(self.p)
-            self.assertTrue(images["sheet"].exists())
-            self.assertEqual(generate.call_count, 3)  # plate, first frame and cover
-            record_fixture("plates/L1.png", "keyframes/S01.png")
+        with patch.dict(sys.modules, {"lumos_api": service}), redirect_stdout(io.StringIO()):
             first = render.clips(self.p)
             self.assertEqual(set(first), {"S01-S02", "qa:S01", "qa:S02"})
             self.assertTrue(self.p.path(first["qa:S02"]["audio"]).is_file())
+            self.assertTrue(look.record_path(self.p, "S01").is_file())   # picture hints made as the take landed
             prompt, uploaded = api.submit_seedance_reference.call_args.args
             self.assertIn("守夜人压低声音说", prompt)
             self.assertEqual(prompt.count(sample["shots"][0]["dialogue"][0]["line"]), 1)
-            # The take is shown the empty location and the opening composition, both named in the prompt.
-            self.assertEqual(len(uploaded), 2)
-            self.assertIn("[图片1]是这个地点的空景", prompt)
-            self.assertIn("[图片2]是镜头1的构图", prompt)
+            # The first take is shown only the code-drawn staging diagram, named in the prompt.
+            self.assertEqual(uploaded, [{"id": "L1.png"}])
+            self.assertIn("[图片1]是这个地点的站位示意图", prompt)
+            self.assertIn("地点：木板搭的小避寒棚", prompt)
             self.assertEqual(api.submit_seedance_reference.call_args.kwargs["duration"], seconds)
             self.assertEqual(api.submit_seedance_reference.call_args.kwargs["resolution"], "720p")
-            qa = self.second.with_suffix(".qa.json")
+            qa = self.p.path("clips", "S02.qa.json")
             write(qa, dict(read(qa), matches_script=True))
             again = render.clips(self.p)
             self.assertTrue(again["qa:S02"]["matches_script"])
             api.submit_seedance_reference.assert_called_once()
-            with patch.object(render.traceback, "print_exception"):
-                pending = render.clips(self.p, only=["S02"], force=True, solo=True)
-            self.assertIn("clips/S02.first.png", str(pending["S02"]))
-            api.submit_seedance_reference.assert_called_once()
-            record_fixture("clips/S02.first.png")
             take = render.clips(self.p, only=["S02"], force=True, solo=True)
-            self.assertTrue(self.second.with_suffix(".first.png").is_file())
-            self.assertFalse(self.second.with_suffix(".src.json").exists())
+            self.assertFalse(self.p.path("clips", "S02.src.json").exists())
             self.assertIsNone(take["qa:S02"]["matches_script"])
             self.assertEqual(api.submit_seedance_reference.call_count, 2)
-            self.assertIn("[图片2]是这个镜头开头的构图", api.submit_seedance_reference.call_args.args[0])
-            self.assertEqual(generate.call_count, 3)
+            prompt, uploaded = api.submit_seedance_reference.call_args.args
+            # The reshoot sees the staging, the end of the shot before it and its own last opening.
+            self.assertEqual(uploaded, [{"id": "L1.png"}, {"id": "S01-end.png"}, {"id": "S02.first.png"}])
+            self.assertIn("[图片2]是同一地点上一个镜头结束时的画面", prompt)
+            self.assertIn("[图片3]是这个镜头上一版的开头画面", prompt)
+            self.assertEqual(read(self.p.path("clips", "S02.refs.json"))["relay"],
+                             {"S01": render._content(self.p.path("clips", "S01.mp4"))})
+            self.assertEqual(render.stale(self.p, sample), [])
+
+    def test_relay_frames_come_from_clean_moments_or_are_left_out(self):
+        from PIL import Image, ImageStat
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:d=1.5[a];color=black:size=640x360:rate=24:d=0.5[b];"
+               "[a][b]concat=n=2:v=1:a=0", "-c:v", "libx264", "-pix_fmt", "yuv420p", self.first)
+        ffmpeg("-f", "lavfi", "-i", "color=orange:size=640x360:rate=24:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+               self.second)
+        path, source = render.relay_frame(self.p, "S01", "end")
+        self.assertEqual(source, render._content(self.first))
+        self.assertLessEqual(read(path.with_suffix(".json"))["t"], 1.5)       # before the black tail
+        with Image.open(path) as im:
+            self.assertGreater(ImageStat.Stat(im.convert("L")).mean[0], 40)
+        # a take that never moves (a still picture) has nothing fit to hand on
+        self.assertEqual(render.relay_frame(self.p, "S02", "end"), (None, render._content(self.second)))
+        with patch.object(render, "_pick") as pick:
+            self.assertIsNone(render.relay_frame(self.p, "S02", "end")[0])  # remembered for this clip
+        pick.assert_not_called()
+        self.assertIsNone(render.opening_frame(self.p, "S02"))
+        self.assertFalse(self.p.path("clips", "S02.first.png").exists())
+        images = [{"kind": "relay", "shot": sid, "which": "end", "path": render.relay_path(self.p, sid, "end"),
+                   "text": sid} for sid in ("S02", "S01")]
+        with redirect_stdout(io.StringIO()) as out:
+            kept = render.materialize(self.p, images)
+        self.assertEqual([(i["shot"], i["source"]) for i in kept], [("S01", source)])
+        self.assertIn("S02: 整镜没有能接的干净画面", out.getvalue())
+
+    def test_look_shows_each_take_and_measures_it_again_when_its_inputs_change(self):
+        self.clips()
+        rec = look.prepare(self.p, self.shots[0])
+        self.assertNotIn("shown", rec)
+        with redirect_stdout(io.StringIO()) as out:
+            look.run(self.p)
+        for clip in (self.first, self.second):
+            rec = read(clip.with_suffix(".look.json"))
+            self.assertEqual(rec["shown"], rec["source"])
+            self.assertTrue(clip.with_suffix(".sheet.jpg").is_file())
+            self.assertTrue(self.p.path(rec["board"]).is_file())
+        self.assertIn("整镜几乎不动", out.getvalue())                       # the orange still
+        look.note(self.p, "S01", {"picture_ok": True})
+        measured = read(look.record_path(self.p, "S01"))
+        write(self.p.path("script.json"), dict(read(self.p.path("script.json")),
+                                               cast=[{"id": "extra", "name": "路人"}],
+                                               shots=[dict(self.shots[0], cast=["extra"]), self.shots[1]]))
+        rec = look.prepare(self.p, dict(self.shots[0], cast=["extra"]))
+        self.assertNotEqual(rec["inputs"], measured["inputs"])
+        self.assertEqual((rec["picture_ok"], rec["shown"]), (True, measured["shown"]))   # the verdict stays
+        # face and text detection that cannot run leaves a hint and is tried again next time
+        with patch.dict(os.environ, {"VIDEO_BOOMER_VISION": "1"}), \
+                patch.object(faces, "frames", side_effect=RuntimeError("model download failed")) as frames:
+            rec = look.prepare(self.p, self.shots[1])
+            self.assertTrue(rec["vision"].startswith("failed"))
+            self.assertIn("vision", [h["kind"] for h in rec["hints"]])
+            look.prepare(self.p, self.shots[1])
+        self.assertEqual(frames.call_count, 2)
+
+    def test_the_cut_is_rebuilt_when_what_it_was_built_from_changes(self):
+        self.clips()
+        with redirect_stdout(io.StringIO()):
+            edl = edit.build_edl(self.p)
+            self.assertEqual(edit.stale_reasons(self.p, edl), [])
+            write(self.p.path("review", "edl_overrides.json"), {"S02": {"speed": 1.1}})
+            self.assertEqual(edit.stale_reasons(self.p, edl), ["review/edl_overrides.json 改了"])
+            with self.assertRaisesRegex(ValueError, "out of date"):
+                edit.render(self.p)
+            edl = edit.build_edl(self.p)
+            look.run(self.p, ["S02"])
+            look.note(self.p, "S02", {"picture_ok": True})
+            self.assertEqual(edit.stale_reasons(self.p, edl), ["S02 的听审或看片记录变了"])
+            edl = edit.build_edl(self.p)
+            self.assertEqual(edl["shots"][1]["qa"]["picture"], "画面已看")
+            self.assertEqual(edit.unreviewed(edl), ["S01 待听", "S01 画面待看"])
+            ffmpeg("-f", "lavfi", "-i", "color=blue:size=1280x720:rate=24:d=2", "-c:v", "libx264", self.second)
+            self.assertEqual(edit.stale_reasons(self.p, edl), ["S02 换了片段"])
+            # the cover preview plans the cut in memory and leaves edl.json alone
+            self.p.path("edl.json").unlink()
+            cover = edit.cover(self.p)
+        self.assertTrue(cover.is_file())
+        self.assertFalse(self.p.path("edl.json").exists())
+
+    @unittest.skipUnless(all((faces._folder() / name).is_file() for name, _, _ in faces.MODELS.values()),
+                         "the face and text models are not downloaded")
+    def test_look_reads_text_drawn_into_the_frame(self):
+        # testsrc2 prints its timecode in the middle of the frame
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24:d=1.5", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+               self.first)
+        with patch.dict(os.environ, {"VIDEO_BOOMER_VISION": "1"}):
+            rec = look.prepare(self.p, self.shots[0])
+        self.assertIn("text", [h["kind"] for h in rec["hints"]])
+        self.assertNotIn("subtitle", [h["kind"] for h in rec["hints"]])
+
+    def test_look_finds_a_cut_inside_a_shot_and_keeps_the_verdict_per_take(self):
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:d=1[a];color=white:size=640x360:rate=24:d=1[b];"
+               "[a][b]concat=n=2:v=1:a=0", "-c:v", "libx264", "-pix_fmt", "yuv420p", self.first)
+        rec = look.prepare(self.p, self.shots[0])
+        self.assertEqual([h["kind"] for h in rec["hints"]], ["cut"])
+        self.assertAlmostEqual(rec["hints"][0]["t"], 1.0, delta=0.05)
+        self.assertTrue(self.p.path(rec["board"]).is_file())
+        self.assertEqual(look.status(rec), "画面待看")
+        with redirect_stdout(io.StringIO()) as out:
+            look.run(self.p, ["S01"])
+        self.assertIn("镜头里自己硬切了", out.getvalue())
+        look.note(self.p, "S01", {"picture_ok": False, "picture_issues": ["1 秒处跳成白屏"]})
+        self.assertEqual(look.status(look.prepare(self.p, self.shots[0])), "画面有问题")    # same take: kept
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+               self.first)
+        self.assertEqual(look.status(look.prepare(self.p, self.shots[0])), "画面待看")      # a new take starts over
 
     def test_local_ear_hears_blind_and_records_only_current_takes(self):
         self.clips()
@@ -290,7 +403,7 @@ class MediaTest(unittest.TestCase):
         self.assertEqual(dialogue.status(qa), "有差异")
         self.assertFalse(dialogue.lines(qa))
         self.assertEqual(qa["audio_issues"], ["只有测试音"])
-        self.command("final")
+        self.command("final", "--unreviewed")
         with patch("boomer.drama.asr.transcribe", side_effect=lambda files: [
                 {"text": "无尽冬", "chars": [dict(c) for c in tone[:3]]} for _ in files]), redirect_stdout(io.StringIO()):
             shots = listen.final(self.p, ["S01"])

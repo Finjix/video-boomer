@@ -8,19 +8,18 @@ r"""A drama-ad project folder: the brief, the creative files, generated media an
   review/                     review sheets, final_audio/, final_review.md and optional edl_overrides.json
   script.json                current shot script, written by the main agent (docs/drama-script-spec.md); every
                              checked version is kept as script.v<N>.json
-  plates/<location>.png      location plates (Codex image_gen), reused as references for keyframes
-  masters/<location>.png     staging masters: the location's people in its blocking, wide (character sheets + plate
-                             as references); a reference for every keyframe there with people in it
-  keyframes/<shot>.png       first frames (Codex image_gen, character sheets + plate + master as references)
-  clips/<shot>.mp4           Seedance 2.6 clips at 720p (+ <shot>.audio.wav, <shot>.qa.json and <shot>.src.json
-                             when cut out of a clip group, <shot>.first.png when a solo re-shoot starts from the old
-                             clip's opening)
-  clips/groups/              clip-group generations, their prompts and cut reports
+  stage/<location>.png       staging diagrams drawn from the script (boomer.drama.stage); <location>@<shot>.png after a
+                             shot's stage update
+  clips/<shot>.mp4           Seedance 2.6 clips at 720p (+ <shot>.audio.wav, <shot>.sheet.jpg and <shot>.qa.json for
+                             listening, <shot>.look.json and <shot>.look.jpg for looking, <shot>.src.json when cut out
+                             of a clip group, <shot>.prompt.txt and <shot>.refs.json when shot alone, <shot>.first.png
+                             when a solo re-shoot starts from the old clip's opening)
+  clips/relay/<shot>-mid.png frames of finished shots given to later takes (relay frames): the middle (-mid) or the
+                             last moving moment (-end), each with a .json note of the clip it came from and the time
+  clips/groups/              clip-group generations, their prompts, reference lists (.refs.json) and cut reports
   clips/x2/<shot>.mp4        the frames the cut uses, upscaled 2x for the 2K render (boomer.drama.upscale)
-  cover.png                  cover (Codex image_gen)
-  review/keyframes.jpg       plates, masters, keyframes and cover on one sheet
   edl.json                   edit decision list: trims and subtitles per shot (editable)
-  final/                     the deliverables
+  final/                     the deliverables; cover.jpg is the title drawn on a frame of the cut (cover_frame.png)
   state.json                 generation ids, so an interrupted run can pick up its submissions
 """
 from __future__ import annotations
@@ -47,8 +46,8 @@ def cache_dir() -> Path:
 
 @contextmanager
 def file_lock(path: Path, timeout: float = 120):
-    """Exclusive across processes (e.g. `keyframes` and `cover` running side by side on one project); the OS drops
-    it if the process dies. Not re-entrant: callers also hold a thread lock."""
+    """Exclusive across processes (e.g. `clips` and a `qa` running side by side on one project); the OS drops it if
+    the process dies. Not re-entrant: callers also hold a thread lock."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as stream:
@@ -91,10 +90,16 @@ def read(path: Path, default=None):
             time.sleep(0.05)
 
 
+def version(path: Path) -> str:
+    """A clip's version for its review records (size and modification time): a new take is a new version."""
+    stat = Path(path).stat()
+    return f"{stat.st_size}:{stat.st_mtime_ns}"
+
+
 def write(path: Path, value) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")   # writers never share one
     text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)
     tmp.write_text(text, encoding="utf-8")
     for attempt in range(20):       # Windows refuses the replace while another thread is reading the file
@@ -148,7 +153,7 @@ class Project:
 
     def remember(self, key: str, value) -> None:
         """Read-modify-write of one state.json key, locked across threads and processes: two commands on one
-        project (keyframes + cover, clips + a keyframe fix) must not drop each other's generation ids."""
+        project (clips of one take and a solo reshoot of another) must not drop each other's generation ids."""
         with _STATE_LOCK, file_lock(self.path("state.json.lock")):
             state = self.state()
             state[key] = value

@@ -2,11 +2,11 @@
 
 独立视频命令 `i2v` 和 `v2v` 默认每 60 秒查询一次，持续等待原任务。服务端明确超时失败后，每隔 3 分钟重新提交，单次命令最多重提 3 次，可能产生新费用。`--timeout` 可指定本地等待秒数，本地超时不会重提。`--no-wait` 仅提交一次。请同步更新 `lumos-api`。
 
-批量制作《无尽冬日》真人剧情广告。主创在当前对话里看画面、写脚本和决定怎么剪，本机 Qwen3-ASR 替主创听声音。Codex image_gen 生成画面参考，Lumos Seedance 2.6 以 720p 生成带同期声的视频，本机显卡 x2 超分到 2K，FFmpeg 负责剪辑、混音、字幕和导出。
+批量制作《无尽冬日》真人剧情广告。主创在当前对话里看画面、写脚本和决定怎么剪，本机 Qwen3-ASR 替主创听声音，OpenCV 的人脸和文字检测给看片提示。Lumos Seedance 2.6 照着角色定妆照、程序画的站位图和前面已拍片段的画面，以 720p 生成带同期声的视频。视频模型拍不出来或主创预判拍不到位的地方（反常的大小关系、特殊道具或场景、状态变化），主创在脚本里要一张参考照，用 Lumos 的 Nano Banana 3 生成，主创审核认可后再交给 Seedance，不达标就重新生成。本机显卡 x2 超分到 2K，FFmpeg 负责剪辑、混音、字幕、封面和导出。
 
 ## 准备
 
-用系统 Python 运行，把 `ffmpeg` 和 `ffprobe` 加入 PATH。分析素材时，Python 只需安装 Pillow，无需登录。导出成片要在 NVIDIA 显卡上做 x2 超分，需装 CUDA 版 PyTorch。听审另装本地语音识别，也先装 CUDA 版 PyTorch，模型首次使用时下载到 ModelScope 缓存（约 6 GB，8 GB 显存够用）。要生成新素材，再安装项目依赖并登录。
+用系统 Python 运行，把 `ffmpeg` 和 `ffprobe` 加入 PATH。分析素材时，Python 只需安装 Pillow，无需登录。看片的人脸和文字检测用 `opencv-python-headless`，模型（YuNet、SFace、PP-OCRv3 文本检测，共约 40 MB）首次使用时下载到 `%USERPROFILE%\.cache\video-boomer\vision`（`VIDEO_BOOMER_VISION_DIR` 可改）并校验哈希。下载不了时看片照常进行，提示里写明检测没运行；`VIDEO_BOOMER_VISION=0` 直接跳过检测。导出成片要在 NVIDIA 显卡上做 x2 超分，需装 CUDA 版 PyTorch。听审另装本地语音识别，也先装 CUDA 版 PyTorch，模型首次使用时下载到 ModelScope 缓存（约 6 GB，8 GB 显存够用）。要生成新素材，再安装项目依赖并登录。
 
 ```powershell
 python -m pip install -r requirements.txt
@@ -15,7 +15,7 @@ python -m boomer login
 python -m boomer auth
 ```
 
-视频生成用 Edge 或 Chrome 打开飞书扫码登录，与其他使用 `lumos-api` 的项目共享登录。生图用 Codex 应用的登录，无需单独的密钥。若找不到 `codex`，可设置 `CODEX_EXE`。
+视频生成用 Edge 或 Chrome 打开飞书扫码登录，与其他使用 `lumos-api` 的项目共享登录。
 
 ## 做一条片
 
@@ -27,28 +27,31 @@ python -m boomer.drama new demo --direction 'D:\方向.txt' --sample-video 'D:\�
 python -m boomer.drama analyze demo
 # 主创看示例、听同期声、选择素材，写 demo/script.json
 python -m boomer.drama check demo
-python -m boomer.drama images demo
-python -m boomer.drama refs demo
-# 主创打开列出的原图，核对比例后用 note-refs 记录
+# 主创打开 stage/ 下的站位图核对位置和朝向
+# 脚本写了 stills 时：生成参考照，看 stills/<id>.board.jpg 和原图，能用就 --ok（画在片段帧上的 from 参考照等那一镜 clips 拍完再生成）
+python -m boomer.drama stills demo
+python -m boomer.drama stills demo --ok tent
 python -m boomer.drama clips demo
 python -m boomer.drama listen demo
-# 对照识别结果和联系表，用 note 记录，按需修正台词或切点，准备好项目 BGM
+python -m boomer.drama look demo
+# 对照识别结果、检查项、联系表和细看图，用 note 记录，按需修正台词或切点，准备好项目 BGM
 python -m boomer.drama final demo
 ```
 
-- `check` 生成 `script.md`，有变更时保留一份脚本快照。输入错误和创作建议分开显示。无需审批文件。
-- `images` 补齐各组首帧所需的场景、站位母版和封面，汇总到 `review/keyframes.jpg`。按[参考图检查](docs/drama-script-spec.md#参考图检查)看原图，核对人和物比例是否真实协调、表情和遮挡是否自然。新提交前会检查记录，换图或自动补图后需复看。
-- `clips` 默认用 Seedance 2.6 参考图片模式、720p 生成，上传本组人物定妆照（三视图）、场景空镜、站位母版和已有关键帧，最多 30 张，提示词按「[图片1]」「[图片2]」指认。参考图边长需在 300–6000 像素、宽高比在 2:5–5:2 之间，不符时在上传前报错。按地点和时长自动合组到 30 秒，所有组同时提交（`--workers N` 可设上限），手动分组和单拍为 4–30 秒。切开后立即准备音画材料。`groups` 可预览分组。中断后重跑可续接已提交的任务。Lumos 每 60 秒查询原任务，默认持续等待。服务端明确超时失败后，等待 3 分钟重提，最多重提 4 次。每组超时次数写入 `state.json`，相同输入重跑沿用计数。其他错误另有 4 次重试，查询或下载出错时沿用原 ID。仍失败的组跳过并在 `failed` 里报告。改稿后重拍某一镜用 `clips demo --shots S05 --solo --force`，单拍沿用该镜所在组的模式，去掉 `--solo` 会重拍该镜所在的整组。`--force` 和 `--solo` 必须带 `--shots`。每镜质量返工（`--force` 替换已有片段）最多 4 次，计数在 `state.json` 的 `reshoot:<镜号>`，到上限后不再提交。带 `at` 时间的一镜到底总是单独生成。
-- `final` 缺少剪辑表时会先建表，已有 `edl.json` 时沿用。要先看切点可运行 `edl demo`。修改台词、片段或 `review/edl_overrides.json` 后用 `final demo --rebuild` 重新剪辑并导出。`review demo` 只重新提取成片复核材料。
+- `check` 检查字段和引用，生成 `script.md` 和 `stage/` 下的站位图，有变更时保留一份脚本快照。输入错误和创作建议分开显示。无需审批文件。
+- `stills` 生成脚本 `stills` 里点名的参考照：Nano Banana 3 每张只出一张图 `stills/<id>.png`，画对照图 `stills/<id>.board.jpg`（上面是参考图，下面是这张图，附人脸和文字检测的提示；质感看原图）。主创审核后 `--ok <id>` 认可；不达标就改 `prompt` 重新生成，或 `--ids <id> --force` 重新生成。同样的提示词和参考图最多生成 5 次（`state.json` 的 `still-draws:<id>`，只算真正提交的），到上限后主创换个做法（改 `prompt`、先单独出道具图、少放几个人，或改由动作表现），提示词一变重新计数。脚本、定妆照、它依据的参考照或片段帧变了，认可就作废，要重新生成再审。参考照可以画在已拍片段的一帧上改（`from`，等那一镜拍完再生成；用它的镜头不会和那一镜同组生成），也可以带前面认可的参考照（`stills`）。
+- `clips` 先跑一遍 `check`，脚本有错就不拍。它用 Seedance 2.6 参考图片模式、720p 生成，上传本组人物定妆照（三视图）、地点站位图、脚本给这几镜的参考照和同地点已拍片段的接力帧，最多 30 张，提示词按「[图片1]」「[图片2]」指认，地点的样子写在提示词里。参考图边长需在 300–6000 像素、宽高比在 2:5–5:2 之间，不符时在上传前报错。按地点和时长自动合组到 30 秒，手动分组和单拍为 4–30 秒。接力帧只从片段里能照搬的时刻抽（避开字幕、黑场、闪烁和静帧），没有就不带。要接力帧的组等它接的片段拍完再提交，等的时候不占名额，其他组同时提交（`--workers N` 可设上限）。组片段按帧差找硬切，按顺序对上各镜的计划长度切开（前一镜拍长了后面顺延），切开后立即准备听和看的材料。`groups` 可预览分组、参考图、等待关系、最长等几轮和能合并的相邻组。中断后重跑可续接已提交的任务。Lumos 每 60 秒查询原任务（被别的组等着的每 20 秒），默认持续等待。服务端明确超时失败后，等待 3 分钟重提，最多重提 4 次。每组超时次数写入 `state.json`，相同输入重跑沿用计数。其他错误另有 4 次重试，查询或下载出错时沿用原 ID。仍失败的组跳过并在 `failed` 里报告。参考照还没认可的组不提交，同样记入 `failed`。改稿后重拍某一镜用 `clips demo --shots S05 --solo --force`，单拍另收这一镜上一版的开头画面（`--fresh` 不收），去掉 `--solo` 会重拍该镜所在的整组。前面的片段换过、参考照重新生成或新加后，会提示用了旧画面或拍的时候还没有那张参考照的片段。`--force` 和 `--solo` 必须带 `--shots`。每镜质量返工（`--force` 替换已有片段）最多 4 次，计数在 `state.json` 的 `reshoot:<镜号>`，到上限后不再提交。带 `at` 时间的一镜到底总是单独生成。
+- `look` 逐镜列出脚本要求和通查项，附自动提示（镜内硬切、定格、整镜静止、黑场和淡入淡出、闪烁、长度不符、烧进画面的字幕和文字、多出来的人、脸比人数多、角色分身、认不出的脸、景别不符、口型对错人），并画出细看图 `clips/S01.look.jpg`（含接戏一行）和全片人物对照 `review/people.jpg`。结论和听审一起用 `note` 记录，画面结论要先 `look` 过这一版。
+- `final` 缺少剪辑表时会先建表；片段、听审和看片记录、`review/edl_overrides.json`、脚本或曲库变过时自动重建。还有镜头待听或画面待看时不导出、也不改 `edl.json`，`--unreviewed` 出草稿。导出用的剪辑表存为 `final/edl.json`，`listen --final` 和 `review` 照它核对成片。成片帧数和这张表对不上时（比如没有 `final/edl.json` 时导出的旧片），复核只报这一条，重新 `final` 再看。封面取成片一帧配标题（`cover demo` 预览）。要先看切点可运行 `edl demo`。`final demo --rebuild` 丢掉对 `edl.json` 的手改从头剪。`review demo` 只重新提取成片复核材料。
 
-## 听原声
+## 听原声和看画面
 
 本地命令准备逐镜 WAV、联系表和时间草稿，`listen` 用 Qwen3-ASR（`Qwen/Qwen3-ASR-1.7B` 加 `Qwen/Qwen3-ForcedAligner-0.6B`）盲转写，不把脚本交给模型。它给出实际说的话、每字时间、音高和与脚本的逐字差异，没有人声能量的字标为疑似幻听。情绪、口型、声线和配乐结合联系表与指标判断。
 
 | 阶段 | 画面 | 声音 |
 |---|---|---|
 | `analyze` | `analysis/sample_sheets/*.jpg` | `analysis/sample_audio.wav`，`listen --sample` |
-| `clips` 或 `qa` | `clips/S01.sheet.jpg` | `clips/S01.audio.wav`，`listen --shots S01`，结果在 `clips/S01.asr.json` |
+| `clips` 或 `qa` | `clips/S01.sheet.jpg`，`look --shots S01` 的检查项和细看图 `clips/S01.look.jpg` | `clips/S01.audio.wav`，`listen --shots S01`，结果在 `clips/S01.asr.json` |
 | `final` 或 `review` | `review/final_sheet_*.jpg` | `review/final_audio/mix.wav` 和逐镜 WAV，取自最终编码的 MP4，`listen --final` |
 
 ```powershell
@@ -59,7 +62,7 @@ python -m boomer.drama listen demo --range 0 1.2 --source S02  # 源片时间，
 python -m boomer.drama note demo D:\本批剧情\demo\review\heard.json
 ```
 
-`clips/S01.qa.json` 的 `draft_lines` 来自剧本和音频能量，`matches_script: null` 表示待听。`note` 接受 JSON 文本或文件，批量记录 `true`、`false` 或 `matches_script`、`lines`、`times`、`audio_issues`。`lines` 是听后校正，优先于草稿，`lines: []` 表示这镜确实没有对白，`"times": "asr"` 保留脚本原文、按识别结果对齐时间。片段换过后要重新 `listen` 才能记录。没有音轨、近静音或听者已标记不符时，剪辑不会套用脚本字幕。模型可用 `VIDEO_BOOMER_ASR_MODEL`、`VIDEO_BOOMER_ASR_ALIGNER` 指向本地目录。详见[脚本与听审格式](docs/drama-script-spec.md)。
+`clips/S01.qa.json` 的 `draft_lines` 来自剧本和音频能量，`matches_script: null` 表示待听。`note` 接受 JSON 文本或文件，批量记录 `true`（台词和画面都对）、`false` 或 `matches_script`、`lines`、`times`、`audio_issues`、`picture_ok`、`picture_issues`。画面结论在 `clips/S01.look.json`，要先 `look` 过当前这版片段，`picture_ok: false` 要写明 `picture_issues`，已记过问题的镜头确认没事时写 `{"picture_ok": true}`。一次记录有一条不合格就全部不写。`lines` 是听后校正，优先于草稿，`lines: []` 表示这镜确实没有对白，`"times": "asr"` 保留脚本原文、按识别结果对齐时间。片段换过后要重新 `listen` 才能记录。没有音轨、近静音或听者已标记不符时，剪辑不会套用脚本字幕。模型可用 `VIDEO_BOOMER_ASR_MODEL`、`VIDEO_BOOMER_ASR_ALIGNER` 指向本地目录。详见[脚本与听审格式](docs/drama-script-spec.md)。
 
 ## 批量和交付
 
@@ -67,13 +70,14 @@ python -m boomer.drama note demo D:\本批剧情\demo\review\heard.json
 python -m boomer.drama variant demo demo_v --aspect 9:16
 # 按新画幅调整构图，保留故事、台词和配乐
 python -m boomer.drama check demo demo_v
-python -m boomer.drama images demo demo_v --workers 6
-# 分别核对两个画幅的参考图并记录
+# 脚本有 stills 时，参考照按新画幅重新生成、审核（from 参考照等 demo_v 拍完那一镜再生成）
+python -m boomer.drama stills demo_v
 python -m boomer.drama clips demo demo_v
-python -m boomer.drama final demo demo_v --rebuild
+python -m boomer.drama look demo demo_v
+python -m boomer.drama final demo demo_v
 ```
 
-`clips` 把各项目的组放进同一个队列，默认全部同时生成。生图命令在项目间分配 `--workers`。批量时哪个项目的参考图记录完就先拍哪个。默认成片上限 60 秒，全片 1.2 倍速，2K（横版 2560×1440，竖版 1440×2560）、24 fps（Seedance 2.6 的原生帧率）、H.264 CRF 22、AAC 192 kbps / 44.1 kHz，目标 −12 LUFS。`final` 先把每镜实际用到的帧（前后各多留 0.2 秒）用 Real-ESRGAN x2plus 在本机 NVIDIA 显卡上放大两倍，存到 `clips/x2/`，再按 2K 合成。重新导出时，入出点仍在已放大范围内就直接复用，换过片段或超出范围才重做。放大约 0.5 秒/帧，一条 60 秒成片约 10–15 分钟，和混音同时进行。需要支持 CUDA 的 PyTorch，模型权重首次使用时下载到 `%USERPROFILE%\.cache\video-boomer\sr` 并校验哈希。字幕仍按 1080p 版式排，随画面等比放大。成片含字幕、警示语，配置封面后加首帧和内嵌缩略图。视频和 SRT 在项目的 `final/`，工作目录根下另有一份 MP4。`review/final_review.md` 列出成片实测响度、节奏和可疑切点。
+`clips` 把各项目的组放进同一个队列，默认全部同时生成。批量时哪个项目的脚本和站位图看完就先拍哪个。默认成片上限 60 秒，全片 1.2 倍速，2K（横版 2560×1440，竖版 1440×2560）、24 fps（Seedance 2.6 的原生帧率）、H.264 CRF 22、AAC 192 kbps / 44.1 kHz，目标 −12 LUFS。`final` 先把每镜实际用到的帧（前后各多留 0.2 秒）用 Real-ESRGAN x2plus 在本机 NVIDIA 显卡上放大两倍，存到 `clips/x2/`，再按 2K 合成。重新导出时，入出点仍在已放大范围内就直接复用，超出时只放大多出来的头尾接上，换过片段才重做。每段的首尾都避开 Seedance 补帧留下的重复帧，接缝不落在重复帧上。放大约 0.5 秒/帧，一条 60 秒成片约 10–15 分钟，和混音同时进行。需要支持 CUDA 的 PyTorch，模型权重首次使用时下载到 `%USERPROFILE%\.cache\video-boomer\sr`（`VIDEO_BOOMER_SR_DIR` 可改）并校验哈希。字幕仍按 1080p 版式排，随画面等比放大。成片含字幕、警示语，配置封面后加一帧封面开头和内嵌缩略图。视频和 SRT 在项目的 `final/`，工作目录根下另有一份 MP4。`review/final_review.md` 列出成片实测响度、节奏和可疑切点。
 
 字体为思源黑体 SC Heavy（SIL OFL）。配乐用项目的 `bgm/library.json` 记录来源和授权。团队内部经验保留在本机 `%USERPROFILE%\.video-boomer\playbook-private.md`，不随公开仓库分发。
 
@@ -82,7 +86,6 @@ python -m boomer.drama final demo demo_v --rebuild
 ```powershell
 python -m boomer v2v "提示词" --video src.mp4
 python -m boomer i2v "提示词" --image a.png b.png --audio voice.mp3 --duration 5 --aspect 9:16
-python -m boomer image "提示词" --image ref.png --aspect 9:16 --out out.png
 python -m boomer status <generation_id>
 ```
 
@@ -91,4 +94,4 @@ python -m boomer status <generation_id>
 ## 进一步阅读和验证
 
 - [主创操作步骤](.claude/skills/drama-ad/SKILL.md) · [创作手册](docs/drama-playbook.md) · [脚本和听审格式](docs/drama-script-spec.md) · [Seedance 2.6 接口与实测](docs/lumos-seedance26.md)
-- `python -m unittest discover -v` 运行本地测试。媒体测试通过 FFmpeg 生成短样本，语音识别用模拟结果。测试不提交付费任务，也不加载识别模型。
+- `python -m unittest discover -v` 运行本地测试。媒体测试通过 FFmpeg 生成短样本，语音识别用模拟结果。测试不提交付费任务，也不加载识别模型；人脸和文字检测默认关闭（`VIDEO_BOOMER_VISION=0`），只有一项测试在模型已下载时用真模型检测画面里的字。
