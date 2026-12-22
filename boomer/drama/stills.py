@@ -105,16 +105,6 @@ def _masters(s: dict, location: str | None) -> list[dict]:
     return out
 
 
-def master_of(s: dict, shot: dict) -> str | None:
-    """The master a shot is staged from: the stage master of the last change before it at its location, else the
-    location's staging master (None for a location with no master, or before its first change when nobody is there
-    at the opening)."""
-    for m in _masters(s, shot.get("location")):
-        if any(x["id"] == shot["id"] for x in m["shots"]):
-            return m["id"]
-    return None
-
-
 def props_of(s: dict, shots: list[dict]) -> list[dict]:
     """The script's props these shots list, in the script's order."""
     listed = {i for x in shots for i in x.get("props", [])}

@@ -3,16 +3,18 @@ r"""A drama-ad project folder: the brief, the creative files, generated media an
 <work folder>/<name>/   (the work folder is named for each job: --data DIR / VIDEO_BOOMER_DATA, or a project
                          given as a full path; see boomer.common.data_dir)
   brief.json                 inputs: direction text, aspect, length limit, sample video/script, asset images
-  analysis/                   sample_sheets/, sample_audio.wav and any reference notes
-  script.md                   readable shot list from check
-  review/                     review sheets, final_audio/, final_review.md and optional edl_overrides.json
+  analysis/                  sample_sheets/, sample_audio.wav and any reference notes
+  bgm/                       music tracks and library.json (mood, source, licence)
+  script.md                  readable shot list from check
+  review/                    stills.jpg, people.jpg, places.jpg, cuts.jpg, final_sheet_*.jpg, final_audio/,
+                             final_review.md and the hand-written edl_overrides.json
   script.json                current shot script, written by the main agent (docs/drama-script-spec.md); every
                              checked version is kept as script.v<N>.json
   stage/<location>.png       staging diagrams drawn from the script (boomer.drama.stage); <location>@<shot>.png after a
                              shot's stage update
   stills/<id>.png            reference images Nano Banana 3 draws from the script and the agent accepts
-                             (boomer.drama.stills): plate-<location>, master-<location>, master-<location>@<shot>,
-                             key-<shot>, each with its .json record, .prompt.txt and .board.jpg
+                             (boomer.drama.stills): prop-<prop>, plate-<location>, master-<location>,
+                             master-<location>@<shot>, key-<shot>, each with its .json record, .prompt.txt and .board.jpg
   clips/<shot>.mp4           Seedance 2.6 clips at 720p (+ <shot>.audio.wav, <shot>.sheet.jpg and <shot>.qa.json for
                              listening, <shot>.look.json and <shot>.look.jpg for looking, <shot>.src.json when cut out
                              of a clip group, <shot>.prompt.txt and <shot>.refs.json when shot alone, <shot>.first.png

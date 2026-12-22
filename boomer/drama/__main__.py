@@ -404,7 +404,7 @@ def main() -> None:
         for part in ("analysis", "bgm"):
             if src.path(part).is_dir():
                 shutil.copytree(src.path(part), p.path(part))
-        for part in ("concepts.json", "concepts.md", "script.json", "script.md"):
+        for part in ("concepts.md", "script.json", "script.md"):
             if src.path(part).exists():
                 shutil.copy2(src.path(part), p.path(part))
         shutil.copy2(src.path("script.json"), p.path("source_script.json"))
