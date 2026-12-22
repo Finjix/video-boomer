@@ -274,6 +274,8 @@ def reference_images(p: Project, s: dict, shots: list[dict], solo: bool = False)
     drawn = stills.for_shots(s, shots)
     staged = any(stage.changes_before(s, x) or x.get("changes") for x in shots)
     for e in drawn:
+        if e["kind"] == "prop":
+            continue                                    # with the props below
         mine = [k for k, x in enumerate(shots, 1) if x["id"] in e["shots"]]
         since = f"，镜头{mine[0]}起照这张" if len(shots) > 1 and mine[0] > 1 else ""
         if e["kind"] == "plate":
@@ -296,6 +298,12 @@ def reference_images(p: Project, s: dict, shots: list[dict], solo: bool = False)
                     + "：构图、景别、机位、人物的位置和神情都照这张")
         images.append({"path": stills.path(p, e["id"]), "kind": "still", "shot": None, "still": e["id"],
                        "drawn": e["kind"], "text": text})
+    for x in stills.props_of(s, shots):
+        look_zh = f"（{x['look_zh'].strip().rstrip('。')}）" if x.get("look_zh") else ""
+        image = {"path": stills.prop_image(p, x), "kind": "prop" if x.get("asset") else "still", "shot": None,
+                 "text": f"道具「{x['name']}」{look_zh}的样子：每次出现都是同一件，样式、颜色、材质和新旧照这张；"
+                         "大小、位置和角度按镜头里写的来，不照搬这张图的背景和排列"}
+        images.append(image if x.get("asset") else {**image, "still": f"prop-{x['id']}", "drawn": "prop"})
     for sid, which, role in relay_sources(s, shots):
         images.append(_relay_image(p, s, sid, which, role, location))
     if solo and not any(e["kind"] == "key" for e in drawn):
@@ -335,7 +343,7 @@ def reference_legend(images: list[dict]) -> str:
     tail = []
     if "sheet" in kinds:
         tail.append("人物的脸、发型、体型和服装全程照定妆照，不换衣服")
-    if "still" in kinds:
+    if any(i["kind"] == "still" and i["drawn"] != "prop" for i in images):
         tail.append("画出来的参考图（空景、母版、开头画面）是同一部片的设定，场地、光线、色调和道具都照它们保持一致，"
                     "画面质感按真实电影实拍，不照搬参考图的锐度")
     if kinds & {"relay", "opening"}:
@@ -617,9 +625,10 @@ def take_prompt(p: Project, s: dict, shots: list[dict], images: list[dict] | Non
                     f"{loc['blocking']}")
     if prior or inside:
         head.append("持久变化：变化一旦发生就一直保持，后面的镜头不复原，切回全景也一样。"
-                    + "".join(f"这段开始前已经{text}。" for _, text in prior)
-                    + "".join(f"镜头{k}结束时{text}，镜头{k + 1}起保持。" if k < len(shots) else f"镜头{k}结束时{text}。"
+                    + "".join(f"这段开始前已经{text.rstrip('。')}。" for _, text in prior)
+                    + "".join(f"镜头{k}结束时{text.rstrip('。')}" + (f"，镜头{k + 1}起保持。" if k < len(shots) else "。")
                               for k, text in inside if len(shots) > 1))
+    head += _before(s, shots)
     if loc.get("background_motion") and not all(x.get("background") for x in shots):
         head.append(f"这个地点的背景：{loc['background_motion']}")
     body = []
@@ -628,6 +637,18 @@ def take_prompt(p: Project, s: dict, shots: list[dict], images: list[dict] | Non
         lead = f"镜头{k}（{a:g}–{b:g}秒）：" if len(shots) > 1 else ""
         body.append(f"{lead}{size}。{_ended(shot_action(s, x))}{in_frame(s, x)}")
     return "\n".join(filter(None, head + body + [_style_tail(s, shots, p.brief["aspect"])]))
+
+
+def _before(s: dict, shots: list[dict]) -> list[str]:
+    """How the shot before a take at its location ended, and the shots it continues from: a take is generated on its
+    own and knows nothing of them (inside a take the model sees its own previous shot)."""
+    order = s.get("shots", [])
+    k = next((k for k, x in enumerate(order) if x["id"] == shots[0]["id"]), 0)
+    here = [x for x in order[:k] if x.get("location") and x.get("location") == shots[0].get("location")]
+    ids = [here[-1]["id"]] if here else []
+    ids += [i for i in _ids(shots[0].get("continue_from")) if i not in ids]
+    ends = [x["end_state"].strip().rstrip("。") for x in order[:k] if x["id"] in ids and x.get("end_state")]
+    return [f"这段开始前：{'；'.join(ends)}。手里的东西、衣着和人物状态从这里接着来，除非镜头里写了变化。"] if ends else []
 
 
 def _ended(text: str) -> str:

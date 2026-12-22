@@ -37,13 +37,14 @@ def prepare_analysis(p: Project) -> dict:
 
 # Script fields the pipeline reads; anything else is a typo.
 FIELDS = {
-    "script": {"title", "style", "cast", "locations", "shots", "clip_groups", "cover", "story", "logline", "must_know",
+    "script": {"title", "style", "cast", "locations", "props", "shots", "clip_groups", "cover", "story", "logline", "must_know",
                "terms", "review_notes"},
     "cast": {"id", "asset", "name", "look_zh", "voice"},
+    "prop": {"id", "name", "look_zh", "asset"},
     "location": {"id", "place", "blocking", "stage", "background_motion"},
     "shot": {"id", "seconds", "location", "cast", "shot", "camera", "video_prompt", "dialogue", "must_show", "acting",
              "end_state", "changes", "stage", "background", "music", "window", "gen_seconds", "solo", "continue_from",
-             "beat", "logic", "keyframe_prompt"},
+             "beat", "logic", "keyframe_prompt", "props"},
     "dialogue": {"who", "speaker", "line", "emotion", "at"},
     "cover": {"title", "subtitle", "shot", "at"},
 }
@@ -67,7 +68,7 @@ def _label(kind: str, value) -> str:
 
 # Fields read as text; a number, list or null there is an input error.
 TEXT = {"script": ("title", "style", "logline", "review_notes"), "cast": ("asset", "name", "look_zh", "voice"),
-        "location": ("place", "blocking", "background_motion"),
+        "location": ("place", "blocking", "background_motion"), "prop": ("name", "look_zh", "asset"),
         "shot": ("location", "shot", "camera", "video_prompt", "must_show", "acting", "end_state", "changes",
                  "background", "logic", "music", "keyframe_prompt"),
         "dialogue": ("speaker", "emotion"), "cover": ("title", "subtitle")}
@@ -90,6 +91,8 @@ def _types(s: dict) -> list[str]:
     for loc in s.get("locations", []):
         errors += [f"location {loc['id']}: {key} must be text" for key in TEXT["location"]
                    if key in loc and not isinstance(loc[key], str)]
+    for x in s.get("props", []):
+        errors += [f"prop {x['id']}: {key} must be text" for key in TEXT["prop"] if key in x and not isinstance(x[key], str)]
     cover = s.get("cover")
     if isinstance(cover, dict):
         errors += [f"cover: {key} must be text" for key in TEXT["cover"] if key in cover and not isinstance(cover[key], str)]
@@ -98,6 +101,8 @@ def _types(s: dict) -> list[str]:
         errors += [f"{sid}: {key} must be text" for key in TEXT["shot"] if key in x and not isinstance(x[key], str)]
         if "cast" in x and not _ids_list(x["cast"]):
             errors.append(f"{sid}: cast must be a list of cast ids")
+        if "props" in x and not _ids_list(x["props"]):
+            errors.append(f"{sid}: props must be a list of prop ids")
         if "continue_from" in x and not (isinstance(x["continue_from"], str) or _ids_list(x["continue_from"])):
             errors.append(f"{sid}: continue_from must be a shot id or a list of shot ids")
         if any(not isinstance(d.get("line"), str) for d in x.get("dialogue", [])):
@@ -114,7 +119,7 @@ def check(p: Project) -> list[str]:
     errors += _fields("script", "script", s)
     if errors:
         return errors
-    for key, kind in (("cast", "cast"), ("locations", "location"), ("shots", "shot")):
+    for key, kind in (("cast", "cast"), ("locations", "location"), ("props", "prop"), ("shots", "shot")):
         if not isinstance(s.get(key, []), list):
             errors.append(f"{key} must be a list")
             continue
@@ -134,7 +139,7 @@ def check(p: Project) -> list[str]:
     shots = s.get("shots", [])
     if not shots:
         return ["script has no shots"]
-    for key in ("shots", "locations", "cast"):
+    for key in ("shots", "locations", "cast", "props"):
         ids = [x.get("id") for x in s.get(key, [])]
         if any(not isinstance(i, str) or not i.strip() for i in ids):
             errors.append(f"{key}: missing id")
@@ -151,6 +156,18 @@ def check(p: Project) -> list[str]:
     for c in s.get("cast", []):
         if "asset" in c and c["asset"] not in assets:
             errors.append(f"cast {c['id']}: asset {c.get('asset')!r} not in brief")
+        elif "asset" in c and any(c["id"] in x.get("cast", []) for x in shots) and not p.asset_path(c["asset"]).is_file():
+            errors.append(f"cast {c['id']}: {p.asset_path(c['asset'])} is not there")
+    props = {x["id"] for x in s.get("props", [])}
+    for x in s.get("props", []):
+        if not (x.get("name") or "").strip():
+            errors.append(f"prop {x['id']}: name is required, the word the shots and places call it by")
+        if "asset" in x and x["asset"] not in assets:
+            errors.append(f"prop {x['id']}: asset {x['asset']!r} not in brief")
+        elif "asset" in x and not p.asset_path(x["asset"]).is_file():
+            errors.append(f"prop {x['id']}: {p.asset_path(x['asset'])} is not there")
+        elif "asset" not in x and not (x.get("look_zh") or "").strip():
+            errors.append(f"prop {x['id']}: look_zh must describe it (shape, colour, material, wear), or give an asset")
     for x in shots:
         sid = x["id"]
         if x.get("location") and x["location"] not in locations:
@@ -158,6 +175,7 @@ def check(p: Project) -> list[str]:
         for who in x.get("cast", []):
             if who not in cast:
                 errors.append(f"{sid}: unknown cast {who}")
+        errors += [f"{sid}: unknown prop {i}" for i in x.get("props", []) if i not in props]
         timing = len(errors)
         for key in ("seconds", "window", "gen_seconds"):
             if key not in x and key != "seconds":
@@ -244,6 +262,49 @@ QUOTED = re.compile(r'[“「‘"]([^”」’"\n]+)[”」’"]')
 SCREEN_WORDS = ("显示", "写着", "屏幕", "面板", "字样", "标着", "牌", "字幕", "弹出", "数字")
 
 
+def _story_notes(s: dict) -> list[str]:
+    """What a reader of the script would stop at: no cause written down, a thing or a person the shot talks about but
+    is not given a picture of."""
+    from boomer.drama import render, stage
+    shots, out = s["shots"], []
+    if not s.get("story"):
+        out.append("没写 story：先用几句话写清谁想要什么、被什么挡住、怎么变、结果怎样，再对着它看每一镜")
+    blank = [x["id"] for x in shots if not (x.get("logic") or "").strip()]
+    if blank:
+        out.append(f"{', '.join(blank)} 没写 logic：一句话写这镜因为上一镜的什么才发生；写不出来，多半是这镜和前面没关系")
+    names = {c["id"]: c.get("name") or "" for c in s.get("cast", [])}
+    props = {x["id"]: x["name"] for x in s.get("props", [])}
+    for x in shots:
+        text = " ".join(str(x.get(k) or "") for k in ("video_prompt", "must_show", "keyframe_prompt", "end_state", "changes"))
+        missing = [n for i, n in props.items() if n in text and i not in x.get("props", [])]
+        if missing:
+            out.append(f"{x['id']}: 写到了{'、'.join(missing)}，没列进 props，这镜拿不到它的道具图")
+        away = [n for i, n in names.items() if len(n) > 1 and n in str(x.get("video_prompt") or "")
+                and i not in (x.get("cast") or [])]
+        if away:
+            out.append(f"{x['id']}: 动作里写到{'、'.join(away)}，cast 里没有：入画就加进去（不然长相会变），不入画就写明在画外")
+    seen: dict[str, set] = {}
+    for loc in s.get("locations", []):
+        marks = stage._marks(loc) + [m for x in shots if x.get("location") == loc["id"] for m in stage._marks(x)]
+        for m in marks:
+            if len(m.get("item") or "") > 1:
+                seen.setdefault(m["item"], set()).add(loc["id"])
+        standing = {m["who"] for m in marks if m.get("who")}
+        absent = [n for i, n in names.items() if standing and i not in standing
+                  and any(x.get("location") == loc["id"] and i in (x.get("cast") or []) for x in shots)]
+        if absent:
+            out.append(f"location {loc['id']}: 站位图上没有{'、'.join(absent)}，他们在这里的位置每次生成都可能不一样")
+    for item, where in seen.items():
+        if len(where) > 1 and not any(n in item or item in n for n in props.values()):
+            out.append(f"{item}在 {'、'.join(sorted(where))} 都出现：是同一件就写进 props，不然每个地点会画成不同样子")
+    takes = render.clip_groups(s)
+    for a, b in zip(takes, takes[1:]):
+        last = a["shots"][-1]
+        if last.get("location") and last["location"] == b["shots"][0].get("location") and not last.get("end_state"):
+            out.append(f"{last['id']}: 下一条 {b['id']} 接着在这里拍，写 end_state（结束时人在哪、手里拿着什么），它才接得上")
+    return out
+
+
 def notes(p: Project) -> list[str]:
     """Quick editing cues, never prerequisites for generation."""
     s, out = p.script(), []
@@ -279,6 +340,7 @@ def notes(p: Project) -> list[str]:
                 if phrase and not any(phrase in line for line in lines) and not any(
                         w in raw[max(0, m.start() - 8):m.start()] for w in SCREEN_WORDS):
                     out.append(f"{x['id']}: check {field} quote “{m[1]}” against dialogue")
+    out += _story_notes(s)
     from boomer.drama import stills
     for e in stills.entries(s):
         ready, why = stills.status(p, s, e)
@@ -298,6 +360,11 @@ SIZES = ("大远景", "中全景", "中近景", "大特写", "远景", "全景",
 MOVES = {"推": "推", "拉": "拉", "摇": "摇", "移": "移", "跟": "跟", "升": "升", "降": "升", "手持": "手持", "环绕": "环绕", "甩": "摇"}
 
 
+def shot_sizes(shot: dict) -> list[str]:
+    """Every size the shot names, in order (「中景推到近景」 names two)."""
+    return re.findall("|".join(SIZES), shot.get("shot", ""))
+
+
 def shot_size(shot: dict) -> str:
     text = shot.get("shot", "")
     return next((k for k in SIZES if k in text), "?")
@@ -306,6 +373,30 @@ def shot_size(shot: dict) -> str:
 def camera_moves(shot: dict) -> set:
     text = shot.get("camera", "")
     return {v for k, v in MOVES.items() if k in text}
+
+
+def batch_notes(films: list[tuple[str, dict]]) -> list[str]:
+    """The films of one batch side by side: how each opens and ends, then lines and music they share. The reader
+    decides whether two are the same film twice."""
+    import difflib
+    out = []
+    said = []
+    for name, s in films:
+        lines = [d["line"] for x in s["shots"] for d in x.get("dialogue", [])]
+        said.append(lines)
+        first = s["shots"][0]
+        out.append(f"{name}：{s.get('logline') or s.get('title') or ''}｜开场 {first.get('must_show') or first.get('video_prompt') or ''}"
+                   f"｜第一句「{lines[0] if lines else '无'}」｜最后一句「{lines[-1] if lines else '无'}」")
+    shared: dict[str, list[str]] = {}               # a line of six characters or more -> the films that say it
+    for (name, _), lines in zip(films, said):
+        for line in lines:
+            if chars(line) >= 6:
+                same = next((k for k in shared if difflib.SequenceMatcher(None, spoken(k), spoken(line), autojunk=False)
+                             .ratio() >= 0.8), line)
+                shared.setdefault(same, []).append(name)
+    out += [f"「{line}」在 {'、'.join(dict.fromkeys(names))} 里几乎一样" for line, names in shared.items()
+            if len(set(names)) > 1]
+    return out
 
 
 def script_markdown(s: dict) -> str:
@@ -318,13 +409,14 @@ def script_markdown(s: dict) -> str:
     must_know = s.get("must_know") or []
     rows += [f"- {item.get('shot', '')} 交代 {item.get('fact', '')}" if isinstance(item, dict) else f"- {item}"
              for item in (must_know if isinstance(must_know, list) else [must_know])]
-    rows += ["", "| 镜 | 秒 | 节拍 | 景别与运镜 | 画面 | 台词 | 配乐 |", "|---|---|---|---|---|---|---|"]
+    rows += [f"- 道具 {x.get('name') or x['id']}：{x.get('look_zh') or x.get('asset')}" for x in s.get("props", [])]
+    rows += ["", "| 镜 | 秒 | 节拍 | 因果 | 景别与运镜 | 画面 | 台词 | 配乐 |", "|---|---|---|---|---|---|---|---|"]
     names = {c["id"]: c.get("name", c["id"]) for c in s.get("cast", [])}
     for sh in shots:
         lines = " / ".join(f"{names.get(d['who']) or d.get('speaker') or d['who']}「{d['line']}」"
                            for d in sh.get("dialogue", []))
-        picture = " ".join(sh[k] for k in ("must_show", "video_prompt", "logic") if sh.get(k))
-        cells = [sh["id"], sh["seconds"], sh.get("beat", ""), f"{sh.get('shot', '')} {sh.get('camera', '')}",
+        picture = " ".join(sh[k] for k in ("must_show", "video_prompt") if sh.get(k))
+        cells = [sh["id"], sh["seconds"], sh.get("beat", ""), sh.get("logic", ""), f"{sh.get('shot', '')} {sh.get('camera', '')}",
                  picture, lines, sh.get("music", "suspense")]
         rows.append("| " + " | ".join(str(c).replace("|", "/").replace("\n", " ") for c in cells) + " |")
     cover = s.get("cover") or {}

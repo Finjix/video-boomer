@@ -50,6 +50,35 @@ class VoiceTableTest(unittest.TestCase):
         # member they still make the shot a two-voice one
         self.assertEqual(listen.voices(s, heard), ["阿明：S01 150Hz · S05 155Hz", "老板：S03 110Hz · S09 115Hz"])
 
+    def test_a_voice_far_from_the_persons_other_shots_is_marked(self):
+        s = {"cast": [{"id": "a", "name": "阿明"}],
+             "shots": [{"id": f"S{k}", "dialogue": [{"who": "a", "line": "嗯"}]} for k in range(1, 5)]}
+        heard = {f"S{k}": {"phrases": [{"pitch": hz, "suspect": False}]} for k, hz in enumerate((150, 155, 260, 145), 1)}
+        self.assertEqual(listen.voices(s, heard), ["阿明：S1 150Hz · S2 155Hz · S3 260Hz（偏高） · S4 145Hz"])
+
+
+class JumpCutTest(unittest.TestCase):
+    """Whether a cut keeps everyone where they were (the detector's output is given)."""
+
+    def same(self, before: list, after: list) -> bool:
+        import numpy as np
+        who = {"a": np.array([1.0, 0.0]), "b": np.array([0.0, 1.0])}
+
+        def found(rows):
+            return [{"box": box, "feature": who[w]} for w, box in rows]
+        with patch("boomer.drama.faces.detect", side_effect=[found(before), found(after)]):
+            return review._same_framing(None, None)
+
+    def test_the_same_framing_reads_as_a_jump_and_a_new_one_does_not(self):
+        old = [("a", [400, 200, 90, 120])]
+        self.assertTrue(self.same(old, [("a", [430, 210, 95, 125])]))
+        self.assertFalse(self.same(old, [("a", [400, 200, 150, 200])]))      # closer
+        self.assertFalse(self.same(old, [("a", [800, 200, 90, 120])]))       # elsewhere in the frame
+        self.assertFalse(self.same(old, [("b", [400, 200, 90, 120])]))       # somebody else
+        self.assertFalse(self.same(old, []))
+        two = old + [("b", [900, 200, 90, 120])]
+        self.assertFalse(self.same(two, [("a", [400, 200, 90, 120]), ("b", [100, 200, 90, 120])]))
+
 
 @unittest.skipUnless(HAS_FFMPEG, "requires ffmpeg and ffprobe")
 class CutTest(unittest.TestCase):
@@ -109,6 +138,33 @@ class CutTest(unittest.TestCase):
                     problems = edit.check_cuts(p, p.path("x.mp4"), rows)
                 self.assertEqual(any("S01: still frame before the cut" in x for x in problems), still, problems)
 
+    def test_people_moving_low_in_a_still_wide_shot_are_not_a_held_frame(self):
+        rows = {"shots": [{"id": "S01", "in": 0, "out": 2, "speed": 1}, {"id": "S02", "in": 0, "out": 2, "speed": 1}]}
+        p = self.project([silent("S01"), silent("S02")])
+        lit = [100.0] * 96
+        top = [2.0] * 96
+        top[45:48] = [0.03, 0.04, 0.02]
+        for low, still in ((0.12, False), (0.03, True)):
+            whole = [2.0] * 45 + [low] * 3 + [2.0] * 48
+            with patch.object(media, "signal", side_effect=lambda path, spread=False, crop=None:
+                              (top, lit, lit) if crop else (whole, lit)):
+                self.assertEqual(any("still frame" in x for x in edit.check_cuts(p, p.path("x.mp4"), rows)), still)
+
+    def test_a_short_track_loops_through_its_section_and_a_missing_one_is_named(self):
+        shot = {"id": "S01", "seconds": 4, "location": "L", "dialogue": [], "music": "funny"}
+        p = self.project([shot])
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:d=4", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono",
+               "-shortest", "-c:v", "libx264", "-pix_fmt", "yuv420p", p.path("clips", "S01.mp4"))
+        ffmpeg("-f", "lavfi", "-i", "sine=frequency=440:duration=1", p.path("bgm", "short.wav"))
+        write(p.path("bgm", "library.json"), [{"file": "short.wav", "mood": "funny"}, {"file": "gone.mp3", "mood": "funny"}])
+        with redirect_stdout(io.StringIO()) as out:
+            edl = edit.build_edl(p)
+            mix = edit.render_audio(p, edl)
+        self.assertIn("gone.mp3", out.getvalue())
+        self.assertIn("循环", out.getvalue())
+        levels = media.energy(mix)
+        self.assertGreater(min(sum(levels[k:k + 25]) / 25 for k in range(50, 150, 25)), -45)     # still music at 1-3 s
+
     def test_an_export_of_another_length_is_not_checked_against_the_edl(self):
         p = self.project([silent("S01"), silent("S02")])
         rows = {"cover_frame": False, "shots": [{"id": "S01", "in": 0.0, "out": 2.0}, {"id": "S02", "in": 0.0, "out": 2.0}]}
@@ -161,6 +217,8 @@ class CutTest(unittest.TestCase):
         self.assertNotEqual(planned["shots"][0]["in"], exported["shots"][0]["in"])
         with redirect_stdout(io.StringIO()):
             result = review.run(p)
+        self.assertTrue(p.path("review", "cuts.jpg").exists())
+        self.assertEqual([x["id"] for x in result["story"]], [r["id"] for r in edit.exported(p)["shots"]])
         self.assertEqual([(s["id"], s["start"], s["end"]) for s in result["audio"]["shots"]],
                          [(r["id"], round(a, 4), round(b, 4)) for a, b, r in review._timeline(exported)])
         with patch("boomer.drama.asr.transcribe", side_effect=lambda files: [{"text": "", "chars": []} for _ in files]), \

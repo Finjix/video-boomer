@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -30,6 +31,7 @@ from boomer.drama.project import ASSETS, Project, read, version, write
 
 FPS = 24                       # Seedance 2.6 renders 24 fps; the cut keeps that rate
 SAMPLE_RATE = 44100
+X264_PRESET = os.getenv("VIDEO_BOOMER_X264_PRESET", "slow")     # the tests encode with a fast one
 FONT_DIR = ASSETS / "fonts" / "source-han-sans-sc"
 FONT_NAME = "Source Han Sans SC Heavy"
 # calibrated against the sample: 8 glyphs = 526 px wide at 1920x1080, glyph bottom at y=894; the subtitles keep that
@@ -73,31 +75,59 @@ def has_speech(r: dict) -> bool:
     return bool(r.get("subs") or r.get("qa", {}).get("speech_seconds", r.get("voice")))
 
 
+PUNCTUATION = r"(?:(?<!\d)[,.:]|[,.:](?!\d)|[，。！？、；：!?;~…])"       # 3.5, 1:30 and 1,000 are numbers, kept whole
+
+
 def clean_text(text: str) -> str:
     text = re.sub(r"[“”\"'《》【】()（）]", "", text.strip())
-    text = re.sub(r"^[，。！？、；：,.!?;:~…\s]+|[，。！？、；：,.!?;:~…\s]+$", "", text)
-    return re.sub(r"[，。！？、；：,.!?;:~…]+", " ", text).strip()
+    return re.sub(rf"(?:{PUNCTUATION}|\s)+", " ", text).strip()
 
 
 def split_line(text: str, max_chars: int) -> list[str]:
-    """One subtitle per line; long lines split at a space nearest the middle, else in half."""
+    """One subtitle per line; long lines split at a space nearest the middle, else in half (never inside a number or
+    a Latin word)."""
     if len(text) <= max_chars:
         return [text]
     spaces = [i for i, ch in enumerate(text) if ch == " "]
-    cut = min(spaces, key=lambda i: abs(i - len(text) / 2)) if spaces else len(text) // 2
+    whole = [i for i in range(1, len(text)) if not re.fullmatch(r"[A-Za-z0-9.,:%]{2}", text[i - 1:i + 1])]
+    cut = min(spaces or whole or [len(text) // 2], key=lambda i: abs(i - len(text) / 2))
     left, right = text[:cut].strip(), text[cut:].strip()
     return split_line(left, max_chars) + split_line(right, max_chars)
 
 
-def merge_clauses(clauses: list[str], limit: int = 10) -> list[str]:
-    """Neighbouring clauses share one subtitle while together they stay within `limit` characters."""
-    out = []
-    for c in (x for x in clauses if x):
-        if out and len(out[-1]) + 1 + len(c) <= limit + 1:
-            out[-1] = f"{out[-1]} {c}"
-        else:
-            out.append(c)
-    return out
+def merge_clauses(sentences: list[list[str]], limit: int = 10) -> list[str]:
+    """The clauses of a line as subtitles: neighbours share one while together they stay within `limit` characters.
+    As few subtitles as that allows, broken at the end of a sentence where there is a choice (「又被骗了！走，砍树去！」
+    breaks before 走, not after it), then as even as possible."""
+    clauses = [(c, k == len(s) - 1) for s in ([c for c in s if c] for s in sentences) for k, c in enumerate(s)]
+    best = [((0, 0, 0), [])]                    # for the first n clauses: (subtitles, breaks inside a sentence, unevenness)
+    for n in range(1, len(clauses) + 1):
+        options = []
+        for a in range(n):
+            text = " ".join(c for c, _ in clauses[a:n])
+            if n - a > 1 and len(text) > limit + 1:
+                continue
+            (count, inside, uneven), parts = best[a]
+            options.append(((count + 1, inside + (not clauses[n - 1][1]), uneven + len(text) ** 2), parts + [text]))
+        best.append(min(options, key=lambda o: o[0]))
+    return best[-1][1]
+
+
+def subtitle_parts(text: str, max_chars: int) -> list[str]:
+    """A spoken line as the subtitles it is shown in, punctuation left out."""
+    sentences = [clean_text(x).split(" ") for x in re.split(r"(?<=[。！？!?；])", text)]
+    return [q for c in merge_clauses(sentences) for q in split_line(c, max_chars) if q]
+
+
+def part_starts(parts: list[str], chars: list[dict], line: dict) -> list[float] | None:
+    """When each subtitle after the first starts being spoken, from the heard characters inside the line; None when
+    they do not place every part."""
+    inside = [c for c in chars if line["start"] - 0.05 <= (c["start"] + c["end"]) / 2 <= line["end"] + 0.05]
+    try:
+        spans = dialogue.align_lines(parts, inside, least=0.5) if len(parts) > 1 else []
+    except ValueError:
+        return None
+    return [a for a, _ in spans[1:]]
 
 
 # ---------------------------------------------------------------- EDL
@@ -110,14 +140,35 @@ def _shout(text: str) -> bool:
     return text.rstrip()[-1:] in ("！", "!") and creative.chars(text) <= SHOUT_CHARS
 
 
+WORD_EDGE = 0.3                # a voice may start and die away this far outside the times its characters were heard at
+
+
 def speech_speed(lines: list[dict]) -> float:
-    """Local speech pace before the global speed change. Shouts keep their delivery."""
+    """Local speech pace before the global speed change, over the seconds actually spoken (`talk`). Shouts keep their
+    delivery."""
     lines = [l for l in lines if not _shout(l["text"])]
-    talk = sum(l["end"] - l["start"] for l in lines)
+    talk = sum(l.get("talk", l["end"] - l["start"]) for l in lines)
     chars = sum(creative.chars(l["text"]) for l in lines)
     if talk <= 0 or not chars:
         return 1.0
     return min(MAX_SPEED / FINAL_SPEED, round(max(1.0, TARGET_CPS * talk / chars), 3))
+
+
+OVERRIDES = {"in", "out", "speed", "segments", "keep", "music"}
+
+
+def read_overrides(p: Project) -> dict:
+    """review/edl_overrides.json, with its shot ids and fields checked: a misspelt one would silently do nothing."""
+    found = read(p.path("review", "edl_overrides.json"), {})
+    ids = {x["id"] for x in p.script()["shots"]}
+    problems = [f"没有 {sid} 这个镜头" for sid in found if sid not in ids]
+    for sid, fields in found.items():
+        unknown = sorted(set(fields) - OVERRIDES) if isinstance(fields, dict) else []
+        problems += [f"{sid} 要写成 {{字段: 值}}"] if not isinstance(fields, dict) else []
+        problems += [f"{sid} 的 {', '.join(unknown)} 不认识"] if unknown else []
+    if problems:
+        raise ValueError(f"review/edl_overrides.json：{'；'.join(problems)}。可用字段 {', '.join(sorted(OVERRIDES))}")
+    return found
 
 
 def build_edl(p: Project, save: bool = True) -> dict:
@@ -126,7 +177,7 @@ def build_edl(p: Project, save: bool = True) -> dict:
     overrides set the trim). `save` False plans the cut without writing edl.json."""
     s = p.script()
     style = SUB_STYLE[p.brief["aspect"]]
-    overrides = read(p.path("review", "edl_overrides.json"), {})
+    overrides = read_overrides(p)
     rows = []
     for shot in s["shots"]:
         sid = shot["id"]
@@ -140,7 +191,11 @@ def build_edl(p: Project, save: bool = True) -> dict:
         lead_in = 0.0 if src.get("index") else 0.1      # a take's first shot opens with a few settling frames
         still_end = min(dur, motion["end"])
         first = max(0.0, min(max(lead_in, motion["start"]), still_end - 1 / FPS))
-        lines = dialogue.lines(qa)
+        chars = dialogue.heard(p, sid, qa)
+        timed = dialogue.heard_lines(shot, chars)
+        lines = dialogue.lines(qa, timed)
+        for l in lines:
+            l["talk"] = dialogue.talk_seconds(l, chars)
         levels = dialogue.levels_for(p, clip, qa) if lines else []
         status = dialogue.status(qa)
         issues = list(qa.get("audio_issues") or [])
@@ -157,7 +212,10 @@ def build_edl(p: Project, save: bool = True) -> dict:
         if lines:
             v0, v1 = min(l["start"] for l in lines), max(l["end"] for l in lines)
             if "lines" not in qa:
+                heard = v0, v1
                 v0, v1 = media.speech_bounds(levels, v0, v1)
+                if timed:               # the words are placed: only their ring is added, not a whole engine or wind
+                    v0, v1 = max(v0, heard[0] - WORD_EDGE), min(v1, heard[1] + WORD_EDGE)
             v0, v1 = max(0, v0), min(dur, v1)
             voice = [v0, v1]
             # Speech takes priority even when the first syllable precedes the first moving frame.
@@ -197,22 +255,23 @@ def build_edl(p: Project, save: bool = True) -> dict:
             if crossed:
                 print(f"warning: {row['id']}: the trim {row['in']:.2f}-{row['out']:.2f}s crosses a hard cut inside the "
                       f"clip at {crossed}s (a few frames of another composition read as a jump) -- move in/out to one side")
-            talk = sum(max(0, min(l["end"], row["out"]) - max(l["start"], row["in"])) for l in lines)
+            talk = sum(l["talk"] * max(0, min(l["end"], row["out"]) - max(l["start"], row["in"]))
+                       / max(1e-3, l["end"] - l["start"]) for l in lines)
             row["qa"] = dict(base["qa"], speech_seconds=round(talk, 4))
             subs = []
             for l in captions:
-                text = clean_text(l["text"])
-                if not text or l["end"] <= row["in"] or l["start"] >= row["out"]:
+                parts = subtitle_parts(l["text"], style["max_chars"])
+                if not parts or l["end"] <= row["in"] or l["start"] >= row["out"]:
                     continue
-                parts = [q for c in merge_clauses(text.split(" ")) for q in split_line(c, style["max_chars"]) if q]
+                starts = part_starts(parts, chars, l)
                 start, stop = max(row["in"], l["start"] - 0.1), min(row["out"], l["end"] + 0.15)
                 total = sum(len(x) for x in parts)
                 room = min(0.3, (stop - start) / len(parts))
                 cuts, done = [start], 0
-                for part in parts[:-1]:                     # split where the speaker actually pauses
+                for k, part in enumerate(parts[:-1]):       # as the next part is spoken, else where the voice pauses
                     done += len(part)
                     expect = l["start"] + (l["end"] - l["start"]) * done / total
-                    pause = media.find_pause(levels, l["start"], l["end"], expect)
+                    pause = starts[k] - 0.05 if starts else media.find_pause(levels, l["start"], l["end"], expect)
                     latest = stop - (len(parts) - len(cuts)) * room
                     cuts.append(min(latest, max(cuts[-1] + room, pause)))
                 cuts.append(stop)
@@ -258,10 +317,11 @@ def inputs(p: Project) -> dict:
         clip = p.path("clips", f"{x['id']}.mp4")
         qa = read(clip.with_suffix(".qa.json"), {})
         seen = read(look.record_path(p, x["id"]), {})
+        chars = dialogue.heard(p, x["id"], qa)
         shots[x["id"]] = _digest([file(clip),
                                   {k: qa.get(k) for k in ("source", "lines", "draft_lines", "matches_script", "audio_issues")},
                                   {k: seen.get(k) for k in ("source", "picture_ok", "picture_issues")},
-                                  look.spans(seen, ("subtitle",))])
+                                  look.spans(seen, ("subtitle",)), *([chars] if chars else [])])
     return {"shots": shots, "overrides": file(p.path("review", "edl_overrides.json")),
             "script": _digest(p.script()), "music": file(bgm_dir(p) / "library.json")}
 
@@ -374,6 +434,9 @@ def library(p: Project) -> list[dict]:
 def plan_bgm(p: Project, edl: dict) -> list[dict]:
     """Group consecutive shots by music mood into timeline sections and pick a track for each from NAME/bgm/."""
     tracks = library(p)
+    missing = [x.get("file", "?") for x in read(bgm_dir(p) / "library.json", []) if x not in tracks]
+    if missing:
+        print(f"warning: {bgm_dir(p) / 'library.json'} 里的 {', '.join(missing)} 不在文件夹里，不会用到")
     if not tracks and any(r.get("music") != "silence" for r in edl["shots"]):
         print(f"warning: no music in {bgm_dir(p)}; find and download licensed tracks yourself unless the user gave some, and list them in library.json")
     t = 1 / FPS if edl.get("cover_frame") else 0.0
@@ -526,7 +589,7 @@ def render_audio(p: Project, edl: dict) -> Path:
             gain = target - float(m["input_i"]) if m["input_i"] not in ("-inf", "inf") else 0.0
             gain = max(-18.0, min(gain, cap))
             inputs += ["-i", str(clip)]
-            idx = len(inputs) // 2 - 1
+            idx = inputs.count("-i") - 1
             # the tail fades out under the next shot, but only once the voice has stopped: a last word that runs past
             # the picture is heard whole (not for a jump-cut piece, whose shot's voice goes on in a later piece)
             v_end = (r.get("voice") or [0, 0])[1]
@@ -551,13 +614,17 @@ def render_audio(p: Project, edl: dict) -> Path:
     for j, sec in enumerate(sections):
         if not sec.get("track"):
             continue
-        inputs += ["-i", str(bgm_dir(p) / sec["track"])]
-        idx = len(inputs) // 2 - 1
+        track = bgm_dir(p) / sec["track"]
         # Crossfade neighbouring tracks, never into an explicitly unscored scene.
         start = sec["start"] - (0.2 if j and sections[j - 1].get("track") else 0.0)
         end = sec["end"] + (0.3 if j + 1 < len(sections) and sections[j + 1].get("track") else 0.0)
         start = max(0.0, start)
         length = end - start
+        short = media.duration(track) < sec.get("offset", 0) + length          # it would run out inside its section
+        inputs += [*(["-stream_loop", "-1"] if short else []), "-i", str(track)]
+        idx = inputs.count("-i") - 1
+        if short:
+            print(f"note: {sec['track']} 不够 {sec['start']:.1f}-{sec['end']:.1f}s 这一段用，已接着从头循环；听一下接头")
         fade_filter = ""
         if j + 1 < len(sections):
             fade_filter = f"afade=t=out:st={max(0, length - 0.35):.3f}:d={min(length, 0.35):.3f},"
@@ -767,7 +834,7 @@ def render(p: Project) -> Path:
         args += ["-i", str(cover_jpg)]
         maps += ["-map", f"{mix_idx + 1}:v", "-c:v:1", "mjpeg", "-disposition:v:1", "attached_pic"]
     args += ["-filter_complex", ";".join(chains), *maps,
-             "-c:v:0", "libx264", "-preset", "slow", "-crf", "22", "-profile:v:0", "high", "-pix_fmt:v:0", "yuv420p",
+             "-c:v:0", "libx264", "-preset", X264_PRESET, "-crf", "22", "-profile:v:0", "high", "-pix_fmt:v:0", "yuv420p",
              "-color_range:v:0", "tv", "-colorspace:v:0", "bt709", "-color_primaries:v:0", "bt709", "-color_trc:v:0", "bt709",
              "-r:v:0", str(FPS), "-c:a", "aac", "-b:a", "192k", "-ar", str(SAMPLE_RATE), "-movflags", "+faststart",
              "-metadata", f"title={p.script().get('title', p.name)}", tmp]
@@ -787,6 +854,7 @@ def exported(p: Project) -> dict:
 
 CHECK_TOP = 0.6        # check_cuts measures the top of the frame, above the subtitles and the warning overlay
 HELD_DIFF = 0.1        # ... where a held (repeated) frame measures at most ~0.05 and calm real motion 0.12-0.45
+HELD_FULL = 0.06       # ... and at most this over the whole frame: people moving low in a wide shot are not a held frame
 
 
 def check_cuts(p: Project, path: Path | None = None, edl: dict | None = None) -> list[str]:
@@ -795,7 +863,10 @@ def check_cuts(p: Project, path: Path | None = None, edl: dict | None = None) ->
     a shot read as a jump. Measured above the subtitles and the warning overlay (burned into every frame)."""
     edl = edl or exported(p)
     path = path or p.path("final", f"{p.name}_{p.brief['aspect'].replace(':', 'x')}.mp4")
-    diffs, levels, spreads = media.signal(path, spread=True, crop=CHECK_TOP)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        whole = pool.submit(media.signal, path)
+        diffs, levels, spreads = media.signal(path, spread=True, crop=CHECK_TOP)
+        full = whole.result()[0]
     t, problems = (1 / FPS if edl.get("cover_frame") else 0.0), []
     bounds = [round(t * FPS)]
     for r in edl["shots"]:
@@ -812,7 +883,7 @@ def check_cuts(p: Project, path: Path | None = None, edl: dict | None = None) ->
         if r is edl["shots"][-1]:
             break
         tail = diffs[max(0, k - 4):k]
-        if tail and min(tail) < HELD_DIFF:
+        if any(x < HELD_DIFF and y < HELD_FULL for x, y in zip(tail, full[max(0, k - 4):k])):
             problems.append(f"{r['id']}: still frame before the cut at {t:.2f}s (diffs {[round(x, 2) for x in tail]})")
     if abs(len(levels) - bounds[-1]) > 1:           # every boundary below would be off
         return [f"{path.name} has {len(levels)} frames, the EDL {bounds[-1]}: not the cut this EDL describes -- "

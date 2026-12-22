@@ -106,6 +106,26 @@ class AlignLinesTest(unittest.TestCase):
         self.assertEqual(listen.align_lines(["走吧", "快点"], self.chars("走八怪点")), [(0.2, 0.4), (0.8, 1.0)])
 
 
+class SubtitleTextTest(unittest.TestCase):
+    def test_a_line_breaks_between_its_sentences(self):
+        self.assertEqual(edit.subtitle_parts("可恶……又被骗了！走，砍树去！", 16), ["可恶 又被骗了", "走 砍树去"])
+        self.assertEqual(edit.subtitle_parts("咱的房子呢？", 16), ["咱的房子呢"])
+        self.assertEqual(edit.subtitle_parts("“好兄弟！”", 16), ["好兄弟"])
+        self.assertEqual(edit.subtitle_parts("……", 16), [])
+
+    def test_no_part_is_longer_than_the_line_allows_and_no_word_is_lost(self):
+        text = "想住木屋，伐木场还得多派几个人才行，不然今年冬天咱们全都得睡在外面的雪地里面！"
+        for limit in (11, 16):
+            parts = edit.subtitle_parts(text, limit)
+            self.assertLessEqual(max(map(len, parts)), limit)
+            self.assertEqual("".join(parts).replace(" ", ""), text.replace("，", "").replace("！", ""))
+
+    def test_numbers_stay_whole(self):
+        self.assertEqual(edit.clean_text("一共3.5吨，1,000块，1:30开工。"), "一共3.5吨 1,000块 1:30开工")
+        for part in edit.split_line("今年一共领到了12345678块木头", 11):
+            self.assertTrue("12345678" in part or not any(ch.isdigit() for ch in part), part)
+
+
 class LocalReviewTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -225,6 +245,62 @@ class LocalReviewTest(unittest.TestCase):
             row = edit.build_edl(self.p)["shots"][0]
         self.assertAlmostEqual(row["in"], 0.4, delta=1 / 24)      # a silent shot keeps every moving frame
         self.assertAlmostEqual(row["out"], 2.8, delta=1 / 24)
+
+    def hear(self, *words: tuple[str, float, float]) -> None:
+        """Write what `listen` heard in the current take: each word's characters spread evenly over its time."""
+        chars = [{"text": ch, "start": a + (b - a) * k / len(w), "end": a + (b - a) * (k + 1) / len(w)}
+                 for w, a, b in words for k, ch in enumerate(w)]
+        write(self.p.path("clips", "S01.asr.json"), {"source": dialogue.prepare(self.p, self.shot)["source"], "chars": chars})
+
+    def test_subtitles_follow_the_words_that_were_heard_not_the_noise(self):
+        # noise from 0.08 s; the line is spoken at 0.9-1.3 s, waits, and ends at 2.1 s
+        self.assertAlmostEqual(edit.build_edl(self.p)["shots"][0]["subs"][0]["start"], 0.0, delta=0.05)
+        self.hear(("无尽", 0.9, 1.3), ("冬日", 1.7, 2.1))
+        edl = edit.build_edl(self.p)
+        row = edl["shots"][0]
+        self.assertEqual([(x["text"], x["start"], x["end"]) for x in row["subs"]], [("无尽冬日", 0.8, 2.25)])
+        self.assertEqual(row["qa"]["speech_seconds"], 0.8)              # the wait in the middle is not talking
+        self.assertEqual(row["shot_speed"], 1.0)
+        self.assertGreaterEqual(row["voice"][0], 0.9 - edit.WORD_EDGE)  # the noise before the line is not voice
+        self.assertEqual(edit.stale_reasons(self.p, edl), [])
+        self.hear(("无尽冬日", 0.5, 1.3))
+        self.assertEqual(edit.stale_reasons(self.p, edl), ["S01 的听审或看片记录变了"])
+
+    def test_heard_times_of_another_take_or_another_line_are_not_used(self):
+        self.hear(("快去那边看看", 0.9, 2.1))
+        self.assertIsNone(dialogue.heard_lines(self.shot, dialogue.heard(self.p, "S01", dialogue.prepare(self.p, self.shot))))
+        self.hear(("无尽冬日", 0.9, 2.1))
+        self.clip.write_bytes(b"replacement")
+        self.assertEqual(dialogue.heard(self.p, "S01", dialogue.prepare(self.p, self.shot)), [])
+
+    def test_a_split_line_changes_when_the_next_part_is_spoken(self):
+        self.shot["dialogue"][0]["line"] = "可恶，又被骗了！走，砍树去！"
+        write(self.p.path("script.json"), {"shots": [self.shot]})
+        self.hear(("可恶又被骗了", 0.2, 0.9), ("走砍树去", 1.8, 2.3))
+        row = edit.build_edl(self.p)["shots"][0]
+        self.assertEqual([x["text"] for x in row["subs"]], ["可恶 又被骗了", "走 砍树去"])
+        self.assertAlmostEqual(row["subs"][1]["start"], 1.75, delta=0.02)
+
+    def test_a_verdict_says_back_the_hints_it_passes_over_and_lines_it_cannot_place(self):
+        source = dialogue.prepare(self.p, self.shot)["source"]
+        look_file = self.p.path("clips", "S01.look.json")
+        write(look_file, {"source": source, "shown": source, "hints": [{"t": 1, "kind": "extra", "text": "多出一个人：看是谁"}]})
+        self.hear(("嗯嗯", 0.5, 0.8))
+        with redirect_stdout(io.StringIO()) as out:
+            listen.note(self.p, {"S01": True})
+        self.assertIn("按没问题处理的自动提示：多出一个人", out.getvalue())
+        self.assertIn("用 times 写明", out.getvalue())
+        self.hear(("无尽冬日", 0.5, 1.3))
+        with redirect_stdout(io.StringIO()) as out:
+            listen.note(self.p, {"S01": {"matches_script": True}})
+        self.assertNotIn("提示", out.getvalue())
+        self.assertNotIn("times", out.getvalue())
+
+    def test_a_misspelt_override_is_an_error(self):
+        for bad, word in (({"S9": {"in": 1}}, "S9"), ({"S01": {"int": 1}}, "int"), ({"S01": 1.2}, "S01")):
+            write(self.p.path("review", "edl_overrides.json"), bad)
+            with self.assertRaisesRegex(ValueError, word):
+                edit.build_edl(self.p)
 
     def test_keep_and_speed_override_survive_rebuild(self):
         write(self.p.path("review", "edl_overrides.json"), {"S01": {"keep": [0, 2.75], "speed": 1.05}})

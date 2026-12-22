@@ -28,7 +28,7 @@ python -m boomer.drama analyze demo
 # 主创看示例、听同期声、选择素材，写 demo/script.json
 python -m boomer.drama check demo
 # 主创打开 stage/ 下的站位图核对位置和朝向
-# 画参考图：空景 → 站位母版 → 状态母版和关键帧（每多一处变化多一轮），每轮看 stills/<id>.board.jpg、原图和 review/stills.jpg，能用就 --ok，再跑下一轮
+# 画参考图：道具 → 空景 → 站位母版 → 状态母版和关键帧（每多一处变化多一轮），每轮看 stills/<id>.board.jpg、原图和 review/stills.jpg，能用就 --ok，再跑下一轮
 python -m boomer.drama stills demo
 python -m boomer.drama stills demo --ok plate-L1 plate-L2
 python -m boomer.drama clips demo
@@ -39,10 +39,10 @@ python -m boomer.drama final demo
 ```
 
 - `check` 检查字段和引用，生成 `script.md` 和 `stage/` 下的站位图，有变更时保留一份脚本快照。输入错误和创作建议分开显示。无需审批文件。
-- `stills` 用 Nano Banana 3 画程序按脚本算出的参考图：每个写了 `place`、有镜头的地点一张空景 `plate-<地点>`，两镜以上有人物的地点一张站位母版 `master-<地点>`（空景、定妆照、站位图），之后这里还有镜头的 `changes` 各一张状态母版 `master-<地点>@<镜号>`（在前一张母版上画出变化），每个写了 `keyframe_prompt` 的镜头一张关键帧 `key-<镜号>`（每次生成的第一镜必须写）。站位图由程序画，封面取成片画面，都不用它画。每张只出一张图 `stills/<id>.png`，画对照图 `stills/<id>.board.jpg`（上面是参考图，下面是这张图，附人脸和文字检测的提示；质感看原图），`review/stills.jpg` 把全部图并排放。一张图依据的图认可后它才画，所以分几轮跑。主创审核后 `--ok <id>` 认可；不达标就改它来自的文字（`place`、`blocking`、`changes`、`keyframe_prompt`）重新生成，或 `--ids <id> --force` 重新生成。同样的提示词和参考图最多生成 5 次（`state.json` 的 `still-draws:<id>`，只算画出来的），到上限后主创换个做法，提示词一变重新计数。脚本、定妆照、站位图或它依据的图变了，认可就作废，要重新生成再审。
-- `clips` 先跑一遍 `check`，脚本有错就不拍。它用 Seedance 2.6 参考图片模式、720p 生成，上传本组人物定妆照（三视图）、地点站位图、认可过的空景、这几镜所处时刻的站位母版或状态母版、这几镜的关键帧，写了 `continue_from` 的再加那一镜结尾的接力帧，最多 30 张，提示词按「[图片1]」「[图片2]」指认，地点的样子也写在提示词里。参考图边长需在 300–6000 像素、宽高比在 2:5–5:2 之间，不符时在上传前报错。按地点和时长自动合组到 30 秒，手动分组和单拍为 4–30 秒。同一地点的各组拿同一张空景和母版，同时提交（`--workers N` 可设上限）。接力帧只从片段里能照搬的时刻抽（避开字幕、黑场、闪烁和静帧），没有就不带；要接力帧的组等它接的片段拍完再提交，等的时候不占名额。组片段按帧差找硬切，按顺序对上各镜的计划长度切开（前一镜拍长了后面顺延），切开后立即准备听和看的材料。`groups` 可预览分组、参考图、等待关系、最长等几轮和能合并的相邻组。中断后重跑可续接已提交的任务。Lumos 每 60 秒查询原任务（被别的组等着的每 20 秒），默认持续等待。服务端明确超时失败后，等待 3 分钟重提，最多重提 4 次。每组超时次数写入 `state.json`，相同输入重跑沿用计数。其他错误另有 4 次重试，查询或下载出错时沿用原 ID。仍失败的组跳过并在 `failed` 里报告。参考图还没认可的组不提交，同样记入 `failed`。改稿后重拍某一镜用 `clips demo --shots S05 --solo --force`，单拍带这一镜的关键帧，没有关键帧时另收这一镜上一版的开头画面（`--fresh` 不收），去掉 `--solo` 会重拍该镜所在的整组。前面的片段换过、参考图重新生成或新加后，会提示用了旧画面、旧图或拍的时候还没有那张图的片段。`--force` 和 `--solo` 必须带 `--shots`。每镜质量返工（`--force` 替换已有片段）最多 4 次，计数在 `state.json` 的 `reshoot:<镜号>`，到上限后不再提交。带 `at` 时间的一镜到底总是单独生成。
-- `look` 逐镜列出脚本要求和通查项，附自动提示（镜内硬切、定格、整镜静止、黑场和淡入淡出、闪烁、长度不符、烧进画面的字幕和文字、多出来的人、脸比人数多、角色分身、认不出的脸、景别不符、口型对错人），并画出细看图 `clips/S01.look.jpg`（含接戏一行）和全片人物对照 `review/people.jpg`。结论和听审一起用 `note` 记录，画面结论要先 `look` 过这一版。
-- `final` 缺少剪辑表时会先建表；片段、听审和看片记录、`review/edl_overrides.json`、脚本或曲库变过时自动重建。还有镜头待听或画面待看时不导出、也不改 `edl.json`，`--unreviewed` 出草稿。导出用的剪辑表存为 `final/edl.json`，`listen --final` 和 `review` 照它核对成片。成片帧数和这张表对不上时（比如没有 `final/edl.json` 时导出的旧片），复核只报这一条，重新 `final` 再看。封面取成片一帧配标题（`cover demo` 预览）。要先看切点可运行 `edl demo`。`final demo --rebuild` 丢掉对 `edl.json` 的手改从头剪。`review demo` 只重新提取成片复核材料。
+- `stills` 用 Nano Banana 3 画程序按脚本算出的参考图：镜头列出的每件 `props` 一张道具图 `prop-<道具>`（给了 `asset` 的不画），每个写了 `place`、有镜头的地点一张空景 `plate-<地点>`，两镜以上有人物的地点一张站位母版 `master-<地点>`（空景、定妆照、站位图），之后这里还有镜头的 `changes` 各一张状态母版 `master-<地点>@<镜号>`（在前一张母版上画出变化），每个写了 `keyframe_prompt` 的镜头一张关键帧 `key-<镜号>`（每次生成的第一镜必须写）。站位图由程序画，封面取成片画面，都不用它画。每张只出一张图 `stills/<id>.png`，画对照图 `stills/<id>.board.jpg`（上面是参考图，下面是这张图，附人脸和文字检测的提示；质感看原图），`review/stills.jpg` 把全部图并排放。一张图依据的图认可后它才画，所以分几轮跑。主创审核后 `--ok <id>` 认可；不达标就改它来自的文字（`place`、`blocking`、`changes`、`keyframe_prompt`）重新生成，或 `--ids <id> --force` 重新生成。同样的提示词和参考图最多生成 5 次（`state.json` 的 `still-draws:<id>`，只算画出来的），到上限后主创换个做法，提示词一变重新计数。脚本、定妆照、站位图或它依据的图变了，认可就作废，要重新生成再审。
+- `clips` 先跑一遍 `check`，脚本有错就不拍。它用 Seedance 2.6 参考图片模式、720p 生成，上传本组人物定妆照（三视图）、地点站位图、认可过的空景、这几镜所处时刻的站位母版或状态母版、这几镜的关键帧和道具图，写了 `continue_from` 的再加那一镜结尾的接力帧，最多 30 张，提示词按「[图片1]」「[图片2]」指认，地点的样子也写在提示词里。参考图边长需在 300–6000 像素、宽高比在 2:5–5:2 之间，不符时在上传前报错。按地点和时长自动合组到 30 秒，手动分组和单拍为 4–30 秒。同一地点的各组拿同一张空景和母版，同时提交（`--workers N` 可设上限）。接力帧只从片段里能照搬的时刻抽（避开字幕、黑场、闪烁和静帧），没有就不带；要接力帧的组等它接的片段拍完再提交，等的时候不占名额。组片段按帧差找硬切，按顺序对上各镜的计划长度切开（前一镜拍长了后面顺延），切开后立即准备听和看的材料。`groups` 可预览分组、参考图、等待关系、最长等几轮和能合并的相邻组。中断后重跑可续接已提交的任务。Lumos 每 60 秒查询原任务（被别的组等着的每 20 秒），默认持续等待。服务端明确超时失败后，等待 3 分钟重提，最多重提 4 次。每组超时次数写入 `state.json`，相同输入重跑沿用计数。其他错误另有 4 次重试，查询或下载出错时沿用原 ID。仍失败的组跳过并在 `failed` 里报告。参考图还没认可的组不提交，同样记入 `failed`。改稿后重拍某一镜用 `clips demo --shots S05 --solo --force`，单拍带这一镜的关键帧，没有关键帧时另收这一镜上一版的开头画面（`--fresh` 不收），去掉 `--solo` 会重拍该镜所在的整组。前面的片段换过、参考图重新生成或新加后，会提示用了旧画面、旧图或拍的时候还没有那张图的片段。`--force` 和 `--solo` 必须带 `--shots`。每镜质量返工（`--force` 替换已有片段）最多 4 次，计数在 `state.json` 的 `reshoot:<镜号>`，到上限后不再提交。带 `at` 时间的一镜到底总是单独生成。
+- `look` 逐镜列出脚本要求和通查项，附自动提示（镜内硬切、定格、整镜静止、黑场和淡入淡出、闪烁、长度不符、烧进画面的字幕和文字、多出来的人、脸比人数多、角色分身、认不出的脸、景别不符、口型对错人），并画出细看图 `clips/S01.look.jpg`（含接戏一行）、全片人物对照 `review/people.jpg` 和场景道具对照 `review/places.jpg`。结论和听审一起用 `note` 记录，画面结论要先 `look` 过这一版。
+- `final` 缺少剪辑表时会先建表；片段、听审和看片记录、`review/edl_overrides.json`、脚本或曲库变过时自动重建。还有镜头待听或画面待看时不导出、也不改 `edl.json`，`--unreviewed` 出草稿。导出用的剪辑表存为 `final/edl.json`，`listen --final` 和 `review` 照它核对成片。成片帧数和这张表对不上时（比如没有 `final/edl.json` 时导出的旧片），复核只报这一条，重新 `final` 再看。封面取成片一帧配标题（`cover demo` 预览）。要先看切点可运行 `edl demo`。`final demo --rebuild` 丢掉对 `edl.json` 的手改从头剪。`review demo` 只重新提取成片复核材料：`review/final_review.md`（含逐镜故事核对表）、联系表、每个切点前后各一帧的 `review/cuts.jpg` 和逐镜混音。
 
 ## 听原声和看画面
 
@@ -62,7 +62,7 @@ python -m boomer.drama listen demo --range 0 1.2 --source S02  # 源片时间，
 python -m boomer.drama note demo D:\本批剧情\demo\review\heard.json
 ```
 
-`clips/S01.qa.json` 的 `draft_lines` 来自剧本和音频能量，`matches_script: null` 表示待听。`note` 接受 JSON 文本或文件，批量记录 `true`（台词和画面都对）、`false` 或 `matches_script`、`lines`、`times`、`audio_issues`、`picture_ok`、`picture_issues`。画面结论在 `clips/S01.look.json`，要先 `look` 过当前这版片段，`picture_ok: false` 要写明 `picture_issues`，已记过问题的镜头确认没事时写 `{"picture_ok": true}`。一次记录有一条不合格就全部不写。`lines` 是听后校正，优先于草稿，`lines: []` 表示这镜确实没有对白，`"times": "asr"` 保留脚本原文、按识别结果对齐时间。片段换过后要重新 `listen` 才能记录。没有音轨、近静音或听者已标记不符时，剪辑不会套用脚本字幕。模型可用 `VIDEO_BOOMER_ASR_MODEL`、`VIDEO_BOOMER_ASR_ALIGNER` 指向本地目录。详见[脚本与听审格式](docs/drama-script-spec.md)。
+`clips/S01.qa.json` 的 `draft_lines` 来自剧本和音频能量，只在没有识别结果时用；听过的片段，字幕和语速取识别到的每字时间。`matches_script: null` 表示待听。`note` 接受 JSON 文本或文件，批量记录 `true`（台词和画面都对）、`false` 或 `matches_script`、`lines`、`times`、`audio_issues`、`picture_ok`、`picture_issues`。画面结论在 `clips/S01.look.json`，要先 `look` 过当前这版片段，`picture_ok: false` 要写明 `picture_issues`，已记过问题的镜头确认没事时写 `{"picture_ok": true}`。一次记录有一条不合格就全部不写。`lines` 是听后校正，优先于草稿，`lines: []` 表示这镜确实没有对白，`"times": "asr"` 保留脚本原文、按识别结果对齐时间。片段换过后要重新 `listen` 才能记录。没有音轨、近静音或听者已标记不符时，剪辑不会套用脚本字幕。模型可用 `VIDEO_BOOMER_ASR_MODEL`、`VIDEO_BOOMER_ASR_ALIGNER` 指向本地目录。详见[脚本与听审格式](docs/drama-script-spec.md)。
 
 ## 批量和交付
 

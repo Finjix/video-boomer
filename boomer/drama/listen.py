@@ -16,10 +16,11 @@ from pathlib import Path
 from boomer.drama import asr, creative, dialogue, edit, look, media
 from boomer.drama.project import Project, read, version, write
 
-GAP = 0.2               # a pause longer than this between characters starts a new phrase (the aligner's step is
-                        # 0.08 s; quick turns between speakers leave about 0.24 s)
+GAP = dialogue.GAP
 EDGE = 0.05             # a word this close to a final-cut slice's edge may be clipped or belong to the next shot
 PICTURE = {"picture_ok", "picture_issues"}
+PITCH_JUMP = 1.35       # a speaker this much higher or lower than in their other shots (three or more) is pointed out
+align_lines = dialogue.align_lines
 
 
 # ---------------------------------------------------------------- hearing
@@ -134,11 +135,19 @@ def clips(p: Project, ids: list[str] | None = None, force: bool = False) -> list
     for sid in ids:
         qa, heard = takes[sid]
         out.append(_report_clip(p, shots[sid], qa, heard))
-    table = voices(p.script(), {sid: takes[sid][1] for sid in ids})
+    everyone = {sid: takes[sid][1] if sid in takes else _heard_before(p, sid) for sid in shots}   # takes heard in earlier runs too
+    table = voices(p.script(), everyone)
     if table:
         print("声线对照（只有一人说话的镜头，音高中位数；喊叫会高很多，听着不像同一个人才算问题）：\n"
               + "\n".join(f"  {line}" for line in table), flush=True)
     return out
+
+
+def _heard_before(p: Project, sid: str) -> dict:
+    """What was heard in the shot's current take in an earlier run ({} when it has none)."""
+    clip = p.path("clips", f"{sid}.mp4")
+    old = read(_asr_file(p, sid), {})
+    return old if clip.exists() and old.get("source") == version(clip) else {}
 
 
 def _voice(d: dict) -> str | None:
@@ -148,17 +157,25 @@ def _voice(d: dict) -> str | None:
 
 def voices(s: dict, heard: dict[str, dict]) -> list[str]:
     """Each speaker's pitch in the shots where only they speak, side by side: a voice that changes from shot to
-    shot (a different actor's voice, or the wrong person speaking) shows as a jump. Extras are told apart by
-    `speaker`; an unnamed extra gets no row (nothing says two of them are one person)."""
+    shot (a different actor's voice, or the wrong person speaking) shows as a jump, marked from three shots on.
+    Extras are told apart by `speaker`; an unnamed extra gets no row (nothing says two of them are one person)."""
     names = {c["id"]: c.get("name") or c["id"] for c in s.get("cast", [])}
-    rows: dict[str, list[str]] = {}
+    rows: dict[str, list[tuple[str, float]]] = {}
     for x in s["shots"]:
         speakers = {_voice(d) for d in x.get("dialogue", [])}
         pitches = sorted(ph["pitch"] for ph in (heard.get(x["id"]) or {}).get("phrases", [])
                          if ph.get("pitch") and not ph.get("suspect"))
         if len(speakers) == 1 and None not in speakers and pitches:
-            rows.setdefault(next(iter(speakers)), []).append(f"{x['id']} {pitches[len(pitches) // 2]:.0f}Hz")
-    return [f"{names.get(who, who)}：" + " · ".join(cells) for who, cells in rows.items() if len(cells) > 1]
+            rows.setdefault(next(iter(speakers)), []).append((x["id"], pitches[len(pitches) // 2]))
+
+    def cell(cells: list[tuple[str, float]], k: int) -> str:
+        sid, hz = cells[k]
+        others = sorted(v for n, (_, v) in enumerate(cells) if n != k)
+        usual = others[len(others) // 2] if len(others) >= 2 else hz
+        mark = "（偏高）" if hz > usual * PITCH_JUMP else "（偏低）" if hz * PITCH_JUMP < usual else ""
+        return f"{sid} {hz:.0f}Hz{mark}"
+    return [f"{names.get(who, who)}：" + " · ".join(cell(cells, k) for k in range(len(cells)))
+            for who, cells in rows.items() if len(cells) > 1]
 
 
 def _report_clip(p: Project, shot: dict, qa: dict, heard: dict) -> dict:
@@ -257,34 +274,6 @@ def read_observations(text_or_file: str) -> dict:
     return value
 
 
-def align_lines(script_lines: list[str], chars: list[dict]) -> list[tuple[float, float]]:
-    """Each scripted line's (start, end) from the ASR character times, matching the texts character by character.
-    Characters heard in place of a line's own (a homophone or a particle: 了 heard as 啦) belong to that line, so a
-    line whose last word was misheard still ends where the voice does."""
-    heard, times = [], []
-    for c in chars:
-        for ch in creative.spoken(c["text"]):
-            heard.append(ch)
-            times.append((c["start"], c["end"]))
-    owner = [k for k, line in enumerate(script_lines) for _ in creative.spoken(line)]
-    script = "".join(creative.spoken(line) for line in script_lines)
-    found: dict[int, list[int]] = {}
-    matcher = difflib.SequenceMatcher(None, script, "".join(heard), autojunk=False)
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag == "equal":
-            for n in range(i2 - i1):
-                found.setdefault(owner[i1 + n], []).append(j1 + n)
-        elif tag == "replace" and len({owner[i] for i in range(i1, i2)}) == 1:
-            found.setdefault(owner[i1], []).extend(range(j1, j2))
-    spans = []
-    for k, line in enumerate(script_lines):
-        hits = found.get(k)
-        if not hits:
-            raise ValueError(f"第 {k + 1} 句「{line}」在识别结果里找不到，请用 lines 或 times 写明时间")
-        spans.append((times[min(hits)][0], times[max(hits)][1]))
-    return spans
-
-
 def note(p: Project, observations: dict) -> None:
     """Record verdicts per shot. `true` means heard and seen: the lines match the script and the picture is right;
     `false` means the lines differ. An object takes
@@ -328,6 +317,11 @@ def note(p: Project, observations: dict) -> None:
         qa = read(p.path("clips", f"{sid}.qa.json"), {})
         seen = read(look.record_path(p, sid), {})
         print(f"{sid}: {dialogue.status(qa)} · {look.status(seen)}")
+        if picture.get("picture_ok") is True and seen.get("hints"):     # said back, so none is passed over unread
+            print("  按没问题处理的自动提示：" + "；".join(h["text"].split("：")[0] for h in seen["hints"]))
+        if qa.get("matches_script") is True and "lines" not in qa and shots[sid].get("dialogue") and qa.get("audio") \
+                and not dialogue.heard_lines(shots[sid], dialogue.heard(p, sid, qa)):
+            print("  识别结果对不上脚本的每一句，字幕时间按音量估算，可能不准：用 times 写明每句的起止")
 
 
 def _sound(p: Project, shot: dict, update: dict) -> tuple[Path, dict]:

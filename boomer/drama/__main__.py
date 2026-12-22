@@ -3,12 +3,12 @@
   new NAME --direction TEXT_OR_FILE [--assets DIR ...] [--sample-video MP4] [--sample-script TEXT_OR_FILE]
       [--aspect 16:9|9:16] [--max-seconds 60] [--notes TEXT_OR_FILE]
   analyze NAME              sample sheets, audio for direct listening and asset paths
-  check NAME...             check inputs, write script.md (keeping changed script versions), draw stage/ diagrams
+  check NAME...             check inputs, compare a batch's stories, write script.md (keeping changed script versions), draw stage/ diagrams
   variant SRC NAME --aspect 9:16    copy the story and music for reframing
   groups NAME               each take: length, shot timing, counts of sheets / diagrams / drawn images / relay frames, the
                             takes it waits for, how long the waiting chain is, takes that could merge, stale references
   stills NAME [--ids ID ...] [--force] | --ok ID ...
-                            draw the reference images (Nano Banana 3): plates, staging and stage masters, keyframes,
+                            draw the reference images (Nano Banana 3): props, plates, staging and stage masters, keyframes,
                             each one image with a board and clues, once what it builds on is accepted; looked at and
                             accepted (--ok), it is what the takes of its shots get
   clips NAME... [--shots ID ...] [--force] [--solo] [--fresh] [--no-qa] [--workers N]
@@ -16,12 +16,13 @@
   qa NAME... [--shots ID ...] [--force] [--workers N]   local audio, sheets, picture hints and subtitle timing drafts
   listen NAME... [--shots ID ...] [--force]  hear the takes with local ASR (Qwen3-ASR), beside the script
   listen NAME --sample | --final [--shots ID ...] | --range START END [--source final|sample|ID]
-  look NAME... [--shots ID ...] [--force]    each take's checklist, picture hints and boards, faces across shots
+  look NAME... [--shots ID ...] [--force]    each take's checklist, picture hints and boards; faces, places and props
+                            across shots (review/people.jpg, review/places.jpg)
   note NAME JSON_OR_FILE    record what was heard and seen (clips/<shot>.qa.json, clips/<shot>.look.json)
   cover NAME...             preview the cover: a frame of the cut with the title (final/cover.jpg)
   edl NAME...               edit from dialogue timings and review/edl_overrides.json
   final NAME... [--rebuild] [--unreviewed] [--no-review]  render, then export review material
-  review NAME...            sheets, pacing, cut checks and audio from the final MP4
+  review NAME...            sheets, pacing, story table, cut checks (review/cuts.jpg) and audio from the final MP4
 
 `clips` runs every named project's takes from one queue in this process, all at once unless --workers caps the
 generations; a take that continues from shots of another take (`continue_from`) waits for them. `final` rebuilds edl.json
@@ -277,6 +278,14 @@ def _many(a) -> None:
             except Exception:
                 traceback.print_exc()
                 ok = False
+        if a.cmd == "check" and ok:
+            films = [Project(folder) for folder in projects]
+            named = {p.name for p in films}
+            films = [p for p in films if p.brief.get("variant_of") not in named]       # a variant is the same film
+            if len(films) > 1:
+                print("\n======== 这一批放在一起看 ========")
+                for line in creative.batch_notes([(p.name, p.script()) for p in films]):
+                    print(" ", line)
         if not ok:
             raise SystemExit(3)
         return
@@ -323,7 +332,7 @@ def main() -> None:
     va.add_argument("--aspect", choices=("16:9", "9:16"), required=True)
     for name in ("analyze", "groups"):
         add(name).add_argument("name")
-    st = add("stills"); st.add_argument("name"); st.add_argument("--ids", nargs="+", help="only these images (plate-L1, master-L1, master-L1@S07, key-S01)")
+    st = add("stills"); st.add_argument("name"); st.add_argument("--ids", nargs="+", help="only these images (prop-sled, plate-L1, master-L1, master-L1@S07, key-S01)")
     st.add_argument("--force", action="store_true", help="draw the image again even if it matches the script")
     st.add_argument("--ok", nargs="+", metavar="ID", help="the image was looked at and is good enough for its takes")
     for name in ("check", "cover", "edl"):
@@ -356,6 +365,8 @@ def main() -> None:
     li.add_argument("--source", default="final", help="for --range: final (timeline), sample or a shot id")
     g = add("note"); g.add_argument("name"); g.add_argument("observations", help="JSON text or a .json file")
     a = ap.parse_args()
+    if a.cmd == "clips" and a.fresh and not a.shots:
+        ap.error("clips --fresh is for a reshoot: name the --shots")
     if a.cmd == "clips" and (a.force or a.solo) and not a.shots:
         ap.error("clips --force / --solo re-shoots (and pays for) every group: name them with --shots")
     if a.cmd == "stills" and a.ok and (a.ids or a.force):
@@ -397,6 +408,9 @@ def main() -> None:
             if src.path(part).exists():
                 shutil.copy2(src.path(part), p.path(part))
         shutil.copy2(src.path("script.json"), p.path("source_script.json"))
+        props = stills.copy_props(src, p)
+        if props:
+            print(f"kept the prop pictures: {', '.join(props)}")
         print(f"project {p.dir}: {a.aspect} variant of {src.name}")
         print("re-frame script.json for the new aspect by hand (framing fields only; docs/drama-script-spec.md, "
               "横竖版), then check, stills (the reference images are drawn again for this aspect) and clips")
@@ -417,7 +431,7 @@ def main() -> None:
         for g in takes:
             total, spans = render.group_timing(g["shots"])
             images = render.reference_images(p, s, g["shots"])
-            kinds = {k: sum(i["kind"] == k for i in images) for k in ("sheet", "stage", "still", "relay")}
+            kinds = {k: sum(i["kind"] == k for i in images) for k in ("sheet", "stage", "still", "prop", "relay")}
             waits = render.waits_for(s, takes, g)
             unready = [st["id"] for st in stills.for_shots(s, g["shots"]) if not stills.status(p, s, st)[0]]
             print(f"{g['id']:8} {total:2d}s  " + "  ".join(f"{x['id']} {a:g}-{b:g}" for x, (a, b) in zip(g["shots"], spans))

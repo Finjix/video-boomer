@@ -9,7 +9,8 @@ character sheets: a lead missing, someone who should not be there, a character t
 faces than the shot has people), a shot size far from the script, and whose mouth moves while a line is spoken. The
 hints go to clips/<shot>.look.json, each with the stretch it covers (t to until), and the board to
 clips/<shot>.look.jpg. `run` prints them under the shot's checklist, compares each person's face across the shots and
-draws review/people.jpg (every person's face and costume in every shot, side by side). The verdict is recorded with
+draws review/people.jpg (every person's face and costume in every shot, side by side) and review/places.jpg (the
+same for every location and prop). The verdict is recorded with
 `note` (picture_ok / picture_issues) against this exact take, once `look` has shown it.
 """
 from __future__ import annotations
@@ -93,6 +94,10 @@ def checklist(s: dict, shot: dict) -> list[str]:
         others = [names[c["id"]] for c in s.get("cast", []) if c["id"] not in cast]
         if others:
             rows.append("不该出现：" + "、".join(others) + "，以及长得像主演的群演")
+    props = [x for x in s.get("props", []) if x["id"] in shot.get("props", [])]
+    if props:
+        rows.append("道具（样式、颜色和新旧跟道具图、前后镜头一致）：" + "、".join(
+            f"{x.get('name') or x['id']}" + (f"（{x['look_zh']}）" if x.get("look_zh") else "") for x in props))
     for field, label in (("video_prompt", "动作"), ("must_show", "必须拍清"), ("acting", "表演"),
                          ("end_state", "结束时"), ("changes", "本镜造成的持久变化"), ("background", "背景")):
         if shot.get(field):
@@ -289,7 +294,7 @@ def _size_hint(shot: dict, found: list[dict], samples: int, height: int) -> list
     """The script's shot size against the largest face: only a size far off is reported (wide shots often show no
     face big enough to measure, and over-the-shoulder shots have a head in the way)."""
     size = creative.shot_size(shot)
-    if size not in SIZE_RATIO or not samples or any(w in shot.get("shot", "") for w in ("过肩", "背影", "反打")):
+    if size not in SIZE_RATIO or len(set(creative.shot_sizes(shot))) > 1 or not samples or any(w in shot.get("shot", "") for w in ("过肩", "背影", "反打")):
         return []
     largest: dict[int, int] = {}
     for f in found:
@@ -351,15 +356,16 @@ def _previous_here(p: Project, s: dict, shot: dict) -> str | None:
     return None
 
 
-def _speaker_lines(qa: dict, shot: dict) -> list[dict]:
+def _speaker_lines(qa: dict, shot: dict, timed: list[dict] | None = None) -> list[dict]:
     """The line times the speaker check pairs with the script's lines: the listener's when they recorded one time per
-    scripted line, else the draft times placed by sound energy (one per line); none when the listener heard none."""
+    scripted line, else the times they were heard at (`dialogue.heard_lines`) or the draft placed by sound energy;
+    none when the listener heard none."""
     scripted = len(shot.get("dialogue", []))
     heard = [dict(l) for l in qa.get("lines") or [] if l.get("text")]
     if "lines" in qa and not heard:
         return []
     draft = [dict(l) for l in qa.get("draft_lines") or [] if l.get("text")]
-    return next((rows for rows in (heard, draft) if rows and len(rows) == scripted), [])
+    return next((rows for rows in (heard, timed, draft) if rows and len(rows) == scripted), [])
 
 
 def _inputs(p: Project, s: dict, shot: dict, sheets: dict, vision: bool, lines: list[dict]) -> dict:
@@ -391,7 +397,8 @@ def prepare(p: Project, shot: dict, force: bool = False) -> dict:
         sheets = _sheets(p, s)
         vision = os.environ.get("VIDEO_BOOMER_VISION", "1") != "0"     # 0: motion and plan hints only
         qa = read(clip.with_suffix(".qa.json"), {})
-        lines = _speaker_lines(qa, shot) if qa.get("source") == current else []
+        lines = _speaker_lines(qa, shot, dialogue.heard_lines(shot, dialogue.heard(p, sid, qa))) \
+            if qa.get("source") == current else []
         inputs = _inputs(p, s, shot, sheets, vision, lines)
         if old.get("source") == current and not force and (
                 old.get("inputs") == inputs
@@ -486,6 +493,38 @@ def _thumb(path: Path, height: int = 200):
         return im.resize((max(1, round(im.width * height / im.height)), height))
 
 
+def draw_rows(rows: list[tuple[str, list]], dst: Path, width: int = 1800) -> Path:
+    """A board of titled rows of labelled images, each row wrapped onto as many lines as it needs."""
+    from PIL import Image, ImageDraw, ImageFont
+    font = ImageFont.truetype(str(stage.FONT), 22)
+    layout = []                                  # (title or None, [(image, label, x)], row height)
+    for title, items in rows:
+        layout.append((title, [], 34))
+        x, cell = 10, []
+        for im, label in items:
+            room = max(im.width, int(font.getlength(label)) + 8)
+            if cell and x + room > width:
+                layout.append((None, cell, max(i.height for i, *_ in cell) + 30))
+                x, cell = 10, []
+            cell.append((im, label, x))
+            x += room + 12
+        if cell:
+            layout.append((None, cell, max(i.height for i, *_ in cell) + 30))
+    board = Image.new("RGB", (width, sum(h for *_, h in layout) + 10), "#111")
+    draw = ImageDraw.Draw(board)
+    y = 6
+    for title, cell, h in layout:
+        if title is not None:
+            draw.text((10, y + 4), title[:80], font=font, fill="#ffd84a")
+        for im, label, x in cell:
+            board.paste(im, (x, y))
+            draw.text((x + 4, y + im.height + 2), label, font=font, fill="white")
+        y += h
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    board.save(dst, quality=88)
+    return dst
+
+
 def _continuity(p: Project, s: dict, shot: dict, clip: Path) -> list:
     """The frames and stills this take was given (relay frames, the old opening, drawn reference images), the end of the
     previous shot at the location, and this shot's own first and last moments: props, costumes and lasting changes
@@ -515,8 +554,7 @@ def _board(p, s, shot, sheets, samples, found, hints, clip: Path, dst: Path) -> 
     """Character sheets beside the best face found for each of the shot's people, the faces that do not belong, the
     text found, the continuity frames, and 6 fps strips around the motion hints, so the suspect frames are seen
     large."""
-    from PIL import Image, ImageDraw, ImageFont
-    font = ImageFont.truetype(str(stage.FONT), 22)
+    from PIL import Image
     names = _names(s)
     rows: list[tuple[str, list]] = []
 
@@ -571,33 +609,7 @@ def _board(p, s, shot, sheets, samples, found, hints, clip: Path, dst: Path) -> 
             rows.append((h["text"], strip))
     if not rows:
         rows.append(("没有自动提示，按联系表和检查项看", []))
-    width, gap, line = 1800, 12, 34
-    layout = []                                  # (title or None, [(image, label, x)], row height)
-    for title, items in rows:
-        layout.append((title, [], line))
-        x, cell, row_h = 10, [], 0
-        for im, label in items:
-            room = max(im.width, int(font.getlength(label)) + 8)
-            if cell and x + room > width:
-                layout.append((None, cell, row_h + 30))
-                x, cell, row_h = 10, [], 0
-            cell.append((im, label, x))
-            row_h = max(row_h, im.height)
-            x += room + gap
-        if cell:
-            layout.append((None, cell, row_h + 30))
-    board = Image.new("RGB", (width, sum(h for _, _, h in layout) + 10), "#111")
-    draw = ImageDraw.Draw(board)
-    y = 6
-    for title, cell, h in layout:
-        if title is not None:
-            draw.text((10, y + 4), title[:80], font=font, fill="#ffd84a")
-        for im, label, x in cell:
-            board.paste(im, (x, y))
-            draw.text((x + 4, y + im.height + 2), label, font=font, fill="white")
-        y += h
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    board.save(dst, quality=88)
+    draw_rows(rows, dst)
 
 
 def _strip(clip: Path, a: float, b: float, fps: float = 6, width: int = 280):
@@ -617,10 +629,8 @@ def _strip(clip: Path, a: float, b: float, fps: float = 6, width: int = 280):
 def people_board(p: Project, s: dict, records: dict[str, dict]) -> Path | None:
     """review/people.jpg: one row per person, their character sheet and then their face and costume as found in
     each shot (the best-matching sample), so a changed face, hairstyle or costume between shots stands out."""
-    from PIL import Image, ImageDraw, ImageFont
     names = _names(s)
     sheets = _sheets(p, s)
-    font = ImageFont.truetype(str(stage.FONT), 22)
     order = [x["id"] for x in s["shots"]]
     rows = []
     for who in [c["id"] for c in s.get("cast", [])]:
@@ -644,34 +654,45 @@ def people_board(p: Project, s: dict, records: dict[str, dict]) -> Path | None:
             cells.append((piece, f"{sid} {seen['best']:.2f}"))
         if len(cells) > 1:
             rows.append((names.get(who, who), cells))
-    if not rows:
-        return None
-    width, gap = 2400, 10
-    layout = []
-    for title, cells in rows:
-        layout.append((title, None, 34))
-        x, line = 10, []
-        for im, label in cells:
-            if line and x + im.width > width:
-                layout.append((None, line, 272))
-                x, line = 10, []
-            line.append((im, label, x))
-            x += max(im.width, int(font.getlength(label)) + 8) + gap
-        layout.append((None, line, 272))
-    board = Image.new("RGB", (width, sum(h for *_, h in layout) + 10), "#111")
-    draw = ImageDraw.Draw(board)
-    y = 6
-    for title, line, h in layout:
-        if title:
-            draw.text((10, y + 4), f"{title}：每镜认出的脸和衣着（对照定妆照和前后镜头）", font=font, fill="#ffd84a")
-        for im, label, x in line or []:
-            board.paste(im, (x, y))
-            draw.text((x + 4, y + im.height + 2), label, font=font, fill="white")
-        y += h
-    dst = p.path("review", "people.jpg")
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    board.save(dst, quality=88)
-    return dst
+    return draw_rows([(f"{title}：每镜认出的脸和衣着（对照定妆照和前后镜头）", cells) for title, cells in rows],
+                     p.path("review", "people.jpg"), width=2400) if rows else None
+
+
+def places_board(p: Project, s: dict) -> Path | None:
+    """review/places.jpg: for each location its plate and masters, then the middle of every shot there; for each prop
+    of the script its image and the shots it is in. A place, a light, a door or a prop that changes between shots
+    stands out."""
+    from boomer.drama import stills
+    clips = {x["id"]: p.path("clips", f"{x['id']}.mp4") for x in s["shots"]}
+    height = 200 if p.brief["aspect"] == "16:9" else 320
+
+    def middles(shots: list[dict]) -> list:
+        out = []
+        for x in shots:
+            if not clips[x["id"]].exists():
+                continue
+            stats = media.motion_stats(clips[x["id"]])
+            im = _still(clips[x["id"]], (stats["start"] + stats["end"]) / 2, height)
+            if im:
+                out.append((im, x["id"]))
+        return out
+
+    drawn = stills.entries(s)
+    rows = []
+    for loc in s.get("locations", []):
+        frames = middles([x for x in s["shots"] if x.get("location") == loc["id"]])
+        images = [(_thumb(stills.path(p, e["id"]), height), stills.KINDS[e["kind"]]) for e in drawn
+                  if e["location"] == loc["id"] and e["kind"] in ("plate", "master", "stage")
+                  and stills.path(p, e["id"]).exists()]
+        if frames:
+            rows.append((f"{loc['id']}：场地、陈设、光线和天气前后是否同一个地方", images + frames))
+    for prop in s.get("props", []):
+        frames = middles([x for x in s["shots"] if prop["id"] in x.get("props", [])])
+        image = stills.prop_image(p, prop)
+        if frames:
+            rows.append((f"{prop.get('name') or prop['id']}：样式、颜色和新旧是否前后一样",
+                         ([(_thumb(image, height), "道具图")] if image.exists() else []) + frames))
+    return draw_rows(rows, p.path("review", "places.jpg"), width=2400) if rows else None
 
 
 def across(s: dict, records: dict[str, dict]) -> list[str]:
@@ -737,6 +758,9 @@ def run(p: Project, ids: list[str] | None = None, force: bool = False) -> list[d
     board = people_board(p, s, everyone) if len(everyone) > 1 else None
     if board:
         print(f"人物对照：{board}（每个人在各镜的脸和衣着，对照定妆照看换脸、换发型、换衣服）", flush=True)
+    board = places_board(p, s) if len(everyone) > 1 else None
+    if board:
+        print(f"场景对照：{board}（每个地点和每件道具在各镜里的样子，看陈设、光线、道具有没有变）", flush=True)
     print("逐镜打开联系表和细看图，对照检查项和自动提示判断（提示只是线索，以画面为准），用 note 记录 picture_ok / picture_issues。",
           flush=True)
     return out

@@ -6,6 +6,9 @@ os.environ.setdefault("VIDEO_BOOMER_UPSCALE", "lanczos")
 # The picture review's face and text detectors (downloaded models) run only in the test that asks for them.
 os.environ.setdefault("VIDEO_BOOMER_VISION", "0")
 
+# The delivery's slow x264 preset only makes the files smaller; the tests check frames, sound and timing.
+os.environ.setdefault("VIDEO_BOOMER_X264_PRESET", "ultrafast")
+
 # Tests patch sys.modules (a fake lumos_api); an extension module first imported inside such a patch is dropped when
 # it ends and cannot be loaded a second time, so the ones the picture review needs are loaded here once.
 import cv2  # noqa: E402,F401

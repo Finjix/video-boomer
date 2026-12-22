@@ -469,7 +469,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(events, [("start", "B"), ("end", "B")])
 
     def test_paid_reshoots_need_named_shots(self):
-        for flags in (["--force"], ["--solo"], ["--solo", "--force"]):
+        for flags in (["--force"], ["--solo"], ["--solo", "--force"], ["--fresh"]):
             with self.subTest(flags=flags):
                 result = subprocess.run([sys.executable, "-m", "boomer.drama", "clips", str(self.p.dir), *flags],
                                         capture_output=True, encoding="utf-8", errors="replace")
