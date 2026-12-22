@@ -1,15 +1,15 @@
 """Shoot the takes with Seedance 2.6, split clip groups and prepare each shot for listening and looking.
 
-No still is generated for a take by default. Every take runs in 参考图片 mode with the people's character sheets,
-the location's staging diagram (boomer.drama.stage, drawn from the script) and relay frames, i.e. frames of the shots
-already taken at that location; where the script asks for one, a take also gets a reference still
-(boomer.drama.stills: Nano Banana 3, accepted by the agent after a look), and a take whose still is not accepted is not
-shot. The first take of a location is described in words; every later take there sees how the earlier ones came out, so the place, the staging and the lasting changes
-carry over. A relay frame is taken from a moment the picture review did not flag (no burned-in text, black, flash or
-still picture, and where possible no extra person) and is picked again when that review changes; a take left with
-no image at all falls back to the end of the film's first shot, for the look. A take that needs relay frames waits for the takes they come
-from (without holding a worker slot); takes at other locations run at the same time, and a take that others wait
-for is polled more often.
+Every take runs in 参考图片 mode with the people's character sheets, the location's staging diagrams
+(boomer.drama.stage, drawn by code from the script) and the reference images Nano Banana 3 draws for it
+(boomer.drama.stills): the location's plate, the staging master or the stage master of the moment it is in, and the
+keyframes of its shots. A take is shot only once each of those images was looked at and accepted by the agent, so
+every take of a location shares one place, light, layout and props, and the takes run at the same time.
+A shot that names `continue_from` is also given the end of those shots (a relay frame), for what the people wear
+and carry, and waits for them (without holding a worker slot); a take that others wait for is polled more often. A
+relay frame is taken from a moment the picture review did not flag (no burned-in text, black, flash or still
+picture, and where possible no extra person) and is picked again when that review changes; a take left with no
+image at all falls back to the end of the film's first shot, for the look.
 
 Every Seedance 2.6 submission's generation id is written to state.json before waiting, so a rerun resumes the wait
 instead of paying for a new generation (also a rerun of a `--force` command: force only replaces a generation that
@@ -52,12 +52,8 @@ MODEL = "seedance-2.6"     # in the take fingerprint: a changed model or resolut
 MAX_IMAGES, MAX_PROMPT = 30, 9999
 QA_WORKERS = 6             # local work per landed take; only the remote generations run wide
 RELAY_PICK = "clean-2"     # how relay frames are chosen; a frame chosen another way is chosen again
-RELAY_TRIES = 10           # candidate moments checked for drawn text (a middle still: the best RELAY_FIRST, then spread)
-RELAY_FIRST = 4
+RELAY_TRIES = 10           # candidate moments checked for drawn text, next to the moment asked for
 AVOID_ZH = {"subtitle": "字幕", "text": "字", "black": "黑场", "flash": "闪烁", "still": "静帧"}
-# the widest earlier shot of a location shows the most of it: its frame is the relay frame of the place
-SIZE_RANK = {"大远景": 0, "远景": 1, "全景": 2, "中全景": 3, "中景": 4, "?": 4, "中近景": 5, "近景": 6, "特写": 7,
-             "大特写": 8}
 
 
 def _log(msg: str) -> None:
@@ -227,29 +223,16 @@ def _ids(value) -> list[str]:
 
 
 def relay_sources(s: dict, shots: list[dict]) -> list[tuple[str, str, str]]:
-    """(shot id, "mid" | "end", role) of the earlier shots whose frames a take is given: the widest shot of the
-    location since its latest lasting change, most people first ("place"), and the location's previous shot ("last"),
-    plus the end of the shots named in `continue_from` ("continue"). A take with nothing else to show the model gets
-    the end of the film's first shot for its look ("look"; the first shot, so takes never queue up one behind the
-    other across locations)."""
+    """(shot id, "end", role) of the earlier shots whose frames a take is given: the end of the shots named in
+    `continue_from` ("continue"). A take with nothing else to show the model gets the end of the film's first shot
+    for its look ("look"; the first shot, so takes never queue up one behind the other)."""
     order = s.get("shots", [])
-    first = shots[0]
-    i = next(k for k, x in enumerate(order) if x["id"] == first["id"])
+    i = next(k for k, x in enumerate(order) if x["id"] == shots[0]["id"])
     taken = {x["id"] for x in shots}
-    location = first.get("location")
-    earlier = [x for x in order[:i] if location and x.get("location") == location]
     out = []
-    if earlier:
-        changed = [k for k, x in enumerate(earlier) if x.get("changes")]
-        pool = earlier[changed[-1]:] if changed else earlier
-        wide = min(reversed(pool), key=lambda x: (SIZE_RANK[creative.shot_size(x)], -len(set(x.get("cast", [])))))
-        last = earlier[-1]
-        if wide is not last:
-            out.append((wide["id"], "end" if changed and wide is pool[0] else "mid", "place"))
-        out.append((last["id"], "end", "last"))
     for x in shots:
         for sid in _ids(x.get("continue_from")):
-            if sid not in taken and all((sid, "end") != o[:2] for o in out):
+            if sid not in taken and all(sid != o[0] for o in out):
                 out.append((sid, "end", "continue"))
     if not out and i and not own_images(s, shots):
         out.append((order[0]["id"], "end", "look"))
@@ -257,7 +240,8 @@ def relay_sources(s: dict, shots: list[dict]) -> list[tuple[str, str, str]]:
 
 
 def own_images(s: dict, shots: list[dict]) -> bool:
-    """Whether a take has images of its own: a character sheet of someone in it, its location's stage or a still."""
+    """Whether a take has images of its own: a character sheet of someone in it, its location's stage or a drawn
+    reference image (a plate, master or keyframe)."""
     sheets = {c["id"] for c in s.get("cast", []) if c.get("asset")}
     return (any(w in sheets for x in shots for w in x.get("cast", [])) or stage.has_stage(s, shots[0].get("location"))
             or bool(stills.for_shots(s, shots)))
@@ -265,9 +249,10 @@ def own_images(s: dict, shots: list[dict]) -> bool:
 
 def reference_images(p: Project, s: dict, shots: list[dict], solo: bool = False) -> list[dict]:
     """A take's images in upload order, each {"path", "text" (what the prompt calls it), "kind", "shot"}: the
-    character sheets of its people, the staging diagrams of its location, the reference stills the script gives its
-    shots, the relay frames, and for a solo reshoot (`solo`) the opening of the shot's current clip. Relay frames and
-    openings are extracted only when the take is shot; one with no usable moment is left out then."""
+    character sheets of its people, the staging diagrams of its location, the drawn reference images of its shots
+    (the plate, the staging and stage masters, the keyframes), the relay frames, and for a solo reshoot of a shot with
+    no keyframe (`solo`) the opening of its current clip. Relay frames and openings are extracted only when the take
+    is shot; one with no usable moment is left out then."""
     sheets = {c["id"]: c for c in s.get("cast", []) if c.get("asset")}
     names = _who(s)
     images = []
@@ -286,15 +271,34 @@ def reference_images(p: Project, s: dict, shots: list[dict], solo: bool = False)
             if x.get("stage"):
                 images.append({"path": stage.path(p, location, x["id"]), "kind": "stage", "shot": None,
                                "text": f"镜头{k}之后的站位示意图（{x.get('changes', '')}），镜头{k + 1}起照这张"})
-    for st in stills.for_shots(s, shots):
-        mine = [k for k, x in enumerate(shots, 1) if x["id"] in st["shots"]]
-        images.append({"path": stills.path(p, st["id"]), "kind": "still", "shot": None, "still": st["id"],
-                       "text": "参考照" + (f"（镜头{'、'.join(map(str, mine))}用）" if len(mine) < len(shots) else "")
-                               + f"：{st['use'].strip().rstrip('。')}照这张图"
-                               + ("，人物的长相和衣着仍以定妆照为准" if st.get("cast") else "")})
+    drawn = stills.for_shots(s, shots)
+    staged = any(stage.changes_before(s, x) or x.get("changes") for x in shots)
+    for e in drawn:
+        mine = [k for k, x in enumerate(shots, 1) if x["id"] in e["shots"]]
+        since = f"，镜头{mine[0]}起照这张" if len(shots) > 1 and mine[0] > 1 else ""
+        if e["kind"] == "plate":
+            text = ("这个地点的空景：场地布局、陈设、光线和色调都照这张"
+                    + ("" if not staged else "（只是开场的布局，后面的变化以状态母版为准）"
+                       if any(d["kind"] == "stage" for d in drawn) else "（只是开场的布局，持久变化照镜头里写的画）"))
+        elif e["kind"] == "master":
+            text = (("这个地点开场时的站位母版" if staged else "这个地点的站位母版") + since
+                    + "：每个人站在哪、朝哪边、谁高谁矮，门窗和主要道具在哪，光线和色调都照这张；这是从主机位看的大全景，"
+                    "各镜头的景别和机位按镜头里写的来，只出现镜头里写到的人")
+        elif e["kind"] == "stage":
+            change = next(x["changes"] for x in s["shots"] if x["id"] == e["shot"])
+            order = [x["id"] for x in shots]
+            when = (f"镜头{order.index(e['shot']) + 1}之后" if e["shot"] in order
+                    else "这段之前" if len(shots) > 1 else "这个镜头之前")
+            text = (f"{when}的场景状态母版（{change.strip().rstrip('。')}）{since}：墙、家具、道具和人物的位置都以这张为准，"
+                    "这个变化一直保持，不复原；这是从主机位看的大全景，各镜头的景别和机位按镜头里写的来，只出现镜头里写到的人")
+        else:
+            text = ((f"镜头{mine[0]}开头的画面" if len(shots) > 1 else "这个镜头开头的画面")
+                    + "：构图、景别、机位、人物的位置和神情都照这张")
+        images.append({"path": stills.path(p, e["id"]), "kind": "still", "shot": None, "still": e["id"],
+                       "drawn": e["kind"], "text": text})
     for sid, which, role in relay_sources(s, shots):
         images.append(_relay_image(p, s, sid, which, role, location))
-    if solo:
+    if solo and not any(e["kind"] == "key" for e in drawn):
         sid = shots[0]["id"]
         if p.path("clips", f"{sid}.mp4").exists():
             images.append({"path": p.path("clips", f"{sid}.first.png"), "kind": "opening", "shot": sid,
@@ -306,10 +310,7 @@ def _relay_image(p: Project, s: dict, sid: str, which: str, role: str, location:
     """A relay frame of a take at `location` and what the prompt calls it."""
     x = next(x for x in s.get("shots", []) if x["id"] == sid)
     here = x.get("location") == location
-    text = {"place": "前面已经拍好的同一地点的画面：场地、陈设、光线、色调和人物站位都照这张接上"
-                     + (f"（场景已经{x['changes']}，保持这样，不复原）" if which == "end" and x.get("changes") else ""),
-            "last": "同一地点上一个镜头结束时的画面：人物位置、手里的东西、衣着和场景状态从这里接着往下",
-            "continue": "前面一个镜头结束时的画面：人物的衣着、手里的东西和状态照这张接上" if here else
+    text = {"continue": "前面一个镜头结束时的画面：人物的衣着、手里的东西和状态照这张接上" if here else
                         "前面另一个地点的镜头结束时的画面：只接人物的衣着、手里和身边带着的东西（颜色、样式、新旧都照这张），"
                         "背景、陈设和光线按这个地点来，不照搬",
             "look": "前一个镜头的画面：只参考画风、色调和质感，" + ("" if here and location else "不是这个地点，")
@@ -335,7 +336,8 @@ def reference_legend(images: list[dict]) -> str:
     if "sheet" in kinds:
         tail.append("人物的脸、发型、体型和服装全程照定妆照，不换衣服")
     if "still" in kinds:
-        tail.append("参考照只照它说明的内容，画面质感按真实电影实拍，不照搬参考照的调色、锐度和光感")
+        tail.append("画出来的参考图（空景、母版、开头画面）是同一部片的设定，场地、光线、色调和道具都照它们保持一致，"
+                    "画面质感按真实电影实拍，不照搬参考图的锐度")
     if kinds & {"relay", "opening"}:
         tail.append("这些画面来自同一部片，画风和光线保持一致")
     return "；".join(f"[图片{n}]是{i['text']}" for n, i in enumerate(images, 1)) + "。" + "，".join(tail) + (
@@ -353,7 +355,7 @@ def _record(p: Project, sid: str) -> dict:
 
 def _moments(p: Project, sid: str, which: str, clip: Path, rec: dict | None = None) -> list[float]:
     """Times for a still of the clip, best first. A relay frame comes from the longest stretch between any cuts the
-    model made inside the shot (its middle, or its last moving moment), then from the other stretches; an opening
+    model made inside the shot (its last moving moment), then from the other stretches; an opening
     from the start. Moments the picture review (`rec`) flagged as not to be copied (drawn text, black, a flash, a
     still picture) are left out; doubtful ones (an extra or unknown face, a freeze, text on someone) come last. No
     time is past a stretch's last frame (a cut starts the next composition, and at the clip's end there is none)."""
@@ -373,9 +375,7 @@ def _moments(p: Project, sid: str, which: str, clip: Path, rec: dict | None = No
         hi = min(hi, last)
         n = max(1, int((hi - lo) / (2 * step)))
         grid = [lo + k * (hi - lo) / n for k in range(n + 1)]
-        if which == "mid":
-            grid.sort(key=lambda t: abs(t - (lo + hi) / 2))
-        elif which == "end":
+        if which == "end":
             grid = [t for t in reversed(grid) if t <= hi - 0.15] or [hi]
         else:
             grid = [t for t in grid if t >= lo + 0.08] or [lo]
@@ -409,18 +409,10 @@ def _drawn_text(path: Path) -> bool:
                for f in glyphs.detect(image))
 
 
-def _tries(times: list[float], spread: bool) -> list[float]:
-    """The candidates `_pick` checks: the best RELAY_TRIES in order or, with `spread` (a middle still, which may come
-    from anywhere in the shot), the best few and then ones spread evenly over the rest. An end or opening still stays
-    next to the moment asked for: one from seconds earlier could show the place before the shot's change."""
-    if len(times) <= RELAY_TRIES or not spread:
-        return list(times[:RELAY_TRIES])
-    rest, k = times[RELAY_FIRST:], RELAY_TRIES - RELAY_FIRST
-    return times[:RELAY_FIRST] + [rest[round(j * (len(rest) - 1) / (k - 1))] for j in range(k)]
-
-
-def _pick(clip: Path, times: list[float], dst: Path, spread: bool = False) -> dict:
-    """Extract to dst the first of the candidates (`_tries`) that FFmpeg can grab and that has no drawn text in it.
+def _pick(clip: Path, times: list[float], dst: Path) -> dict:
+    """Extract to dst the first of the best RELAY_TRIES candidates that FFmpeg can grab and that has no drawn text in
+    it (an end or opening still stays next to the moment asked for: one from seconds earlier could show the place
+    before the shot's change).
     {"t": its time, or None when there is none, "check": the drawn-text check ("on", "off" with
     VIDEO_BOOMER_VISION=0, or "failed: <error>", when it could not run and the frame is taken unchecked), and for
     None "why"}. dst is left untouched when the frame is the same, and as it was when there is none."""
@@ -428,7 +420,7 @@ def _pick(clip: Path, times: list[float], dst: Path, spread: bool = False) -> di
     still = dst.with_name(f"{dst.stem}.{os.getpid()}.{threading.get_ident()}.tmp.png")
     tried = texted = 0
     try:
-        for t in _tries(times, spread):
+        for t in times[:RELAY_TRIES]:
             tried += 1
             try:
                 _grab(clip, t, still)
@@ -464,7 +456,7 @@ def _flagged(rec: dict) -> str:
 
 
 def relay_frame(p: Project, sid: str, which: str) -> tuple[Path | None, str]:
-    """(a still of the shot's clip, the clip's content hash): its middle ("mid") or its last moving moment ("end"),
+    """(a still of the shot's clip, the clip's content hash): its last moving moment ("end"),
     from a moment fit to be copied (`_moments`); None when the shot has no such moment. Kept while the clip and the
     basis of the pick are unchanged (the picture review's state of detection and the stretches it flagged) and the
     drawn-text check ran (or failed again in this run, its models already failing), or while a pick made with
@@ -490,7 +482,7 @@ def relay_frame(p: Project, sid: str, which: str) -> tuple[Path | None, str]:
                      or (informed and basis["vision"] is not True)):
             return (dst if old.get("t") is not None else None), source
         times = _moments(p, sid, which, clip, rec)
-        picked = _pick(clip, times, dst, spread=which == "mid")
+        picked = _pick(clip, times, dst)
         if picked["t"] is None:
             dst.unlink(missing_ok=True)
             if not times:
@@ -677,10 +669,8 @@ def clip_groups(s: dict) -> list[dict]:
     """[{"id", "shots": [shot dicts]}] in script order. The script may list them itself
     ("clip_groups": [["S01", "S02"], {"shots": ["S03", "S04"]}, ...]; unlisted shots go alone);
     otherwise consecutive shots in the same location join up to GROUP_MAX_SECONDS. A shot with
-    "solo": true or timed lines (one_take) is generated alone, and a shot that gets a still drawn over a frame of an
-    earlier shot never joins that shot's take (the still needs that shot's clip first)."""
+    "solo": true or timed lines (one_take) is generated alone."""
     shots = s.get("shots", [])
-    after = drawn_over(s)
     by_id = {x["id"]: x for x in shots}
     groups = []
     if s.get("clip_groups"):
@@ -701,8 +691,7 @@ def clip_groups(s: dict) -> list[dict]:
             alone = bool(x.get("solo")) or one_take(x)
             g = groups[-1] if groups else None
             if (g and not alone and not g["alone"] and x.get("location") == g["shots"][0].get("location")
-                    and sum(map(shot_window, g["shots"])) + shot_window(x) <= GROUP_MAX_SECONDS
-                    and not any(x["id"] in after.get(y["id"], ()) for y in g["shots"])):
+                    and sum(map(shot_window, g["shots"])) + shot_window(x) <= GROUP_MAX_SECONDS):
                 g["shots"].append(x)
             else:
                 groups.append({"shots": [x], "alone": alone})
@@ -711,17 +700,6 @@ def clip_groups(s: dict) -> list[dict]:
         ids = [x["id"] for x in g["shots"]]
         g["id"] = ids[0] if len(ids) == 1 else f"{ids[0]}-{ids[-1]}"
     return groups
-
-
-def drawn_over(s: dict) -> dict[str, set]:
-    """{shot id: the shots given a still drawn over a frame of it} (stills with `from`, and stills built on one)."""
-    out: dict[str, set] = {}
-    waits = stills.drawn_from(s)
-    for st in stills.entries(s):
-        if isinstance(st.get("shots"), list):
-            for source in waits.get(st.get("id"), {}):
-                out.setdefault(source, set()).update(st["shots"])
-    return out
 
 
 def group_timing(shots: list[dict]) -> tuple[int, list[tuple[float, float]]]:
@@ -762,10 +740,6 @@ def group_problems(s: dict) -> list[str]:
         k = [order.index(i) for i in ids]
         if k != list(range(k[0], k[0] + len(k))):
             problems.append(f"clip group {ids}: shots must be consecutive and in script order")
-        for source, given in drawn_over(s).items():
-            if source in ids and (late := [i for i in ids if i in given]):
-                problems.append(f"clip group {ids}: {'、'.join(late)} get a still drawn over a frame of {source}, which "
-                                f"must be shot first -- end the group after {source}")
     for g in clip_groups(s) if not problems else []:
         total, _ = group_timing(g["shots"])
         if len({x.get("location") for x in g["shots"]}) > 1:
@@ -784,7 +758,8 @@ def take_problems(p: Project, s: dict) -> list[str]:
             out.append(f"{g['id']}: {len(images)} reference images, Seedance 2.6 takes at most {MAX_IMAGES} -- split it")
         if not images:
             out.append(f"{g['id']}: no reference image (the first take of the film with nobody's character sheet, no "
-                       f"stage and no still): give its location a stage, cast someone with a sheet or give it a still")
+                       f"stage and no place to draw a plate from): give its location a place or a stage, or cast someone "
+                       f"with a sheet")
         length = len(take_prompt(p, s, g["shots"], images))
         if length > MAX_PROMPT:
             out.append(f"{g['id']}: the prompt has {length} characters, Seedance 2.6 takes {MAX_PROMPT} -- split the take")
@@ -815,10 +790,7 @@ def plan_notes(s: dict, takes: list[dict]) -> list[str]:
     for a, b in zip(takes, takes[1:]):
         shots = a["shots"] + b["shots"]
         alone = [x for x in shots if x.get("solo") or one_take(x)]
-        crossing = any(x["id"] in drawn_over(s).get(y["id"], ()) for y in a["shots"] for x in b["shots"])
-        # One take gets every still of its shots: a still kept to some of them stays out of the other take.
-        spread = {st["id"] for st in stills.for_shots(s, a["shots"])} != {st["id"] for st in stills.for_shots(s, b["shots"])}
-        if (not alone and not crossing and not spread and len({x.get("location") for x in shots}) == 1
+        if (not alone and len({x.get("location") for x in shots}) == 1
                 and group_timing(shots)[0] <= GEN_MAX_SECONDS and b["id"] in depth and a["id"] in waits_for(s, takes, b)):
             out.append(f"{a['id']} 和 {b['id']} 同一地点，合起来 {group_timing(shots)[0]}s，能并成一条（少等一轮）")
     return out
@@ -856,13 +828,13 @@ def stale(p: Project, s: dict) -> list[str]:
                 continue
             ready, why = status(sid)
             if not ready:
-                out.append(f"{take}: 用的参考照 {sid} 现在不能用（{why}），重新生成、认可后看这一条是否还合适，不行就重拍")
+                out.append(f"{take}: 用的参考图 {sid} 现在不能用（{why}），重新生成、认可后看这一条是否还合适，不行就重拍")
             elif _content(stills.path(p, sid)) != digest:
-                out.append(f"{take}: 用的是参考照 {sid} 的旧版（已重新生成），看是否还合适，不行就重拍")
+                out.append(f"{take}: 用的是参考图 {sid} 的旧版（已重新生成），看是否还合适，不行就重拍")
         for st in stills.for_shots(s, shots):       # asked for after the take was shot
             if st["id"] not in used and status(st["id"])[0]:
                 given_to = [x["id"] for x in shots if x["id"] in st["shots"]]
-                out.append(f"{take}: 拍的时候还没有参考照 {st['id']}（脚本给 {'、'.join(given_to)}），看是否要重拍")
+                out.append(f"{take}: 拍的时候还没有参考图 {st['id']}（给 {'、'.join(given_to)}），看是否要重拍")
     return out
 
 
@@ -1039,10 +1011,10 @@ def _shoot(p: Project, s: dict, g: dict, force: bool, poll: float = LUMOS_POLL, 
     # A forced take that replaces existing clips is a quality reshoot of each of those shots.
     reworked = [x["id"] for x in shots if force and p.path("clips", f"{x['id']}.mp4").exists()]
     planned = reference_images(p, s, shots, solo and opening)
-    waiting = [f"{st['id']}（{why}）" for st in stills.for_shots(s, shots)
-               for ready, why in [stills.status(p, s, st)] if not ready]
+    waiting = [f"{e['id']}（{why}）" for e in stills.for_shots(s, shots)
+               for ready, why in [stills.status(p, s, e)] if not ready]
     if waiting:
-        raise ValueError(f"{g['id']}: 参考照还不能用，未提交：{'；'.join(waiting)}。先 stills {p.name} 生成，看过对照图和原图，"
+        raise ValueError(f"{g['id']}: 参考图还不能用，未提交：{'；'.join(waiting)}。先 stills {p.name} 生成，看过对照图和原图，"
                          f"能用就 stills {p.name} --ok <id>")
     folder = p.path("clips") if solo else p.path("clips", "groups")
     picked = {}
@@ -1062,7 +1034,7 @@ def _shoot(p: Project, s: dict, g: dict, force: bool, poll: float = LUMOS_POLL, 
                 f"{i['shot']} 上一版的开头（没有能用的干净画面）" for i in planned if i["kind"] in ("relay", "opening")]
         raise ValueError(f"{g['id']}: no reference image -- " + (
             f"要接的画面都不能用：{'；'.join(lost)}。重拍这些镜头，或给这个地点画站位图、给出镜的人定妆照" if lost else
-            "give its location a stage, cast someone with a sheet or give it a still"))
+            "give its location a place or a stage, or cast someone with a sheet"))
     if len(images) > MAX_IMAGES:
         raise ValueError(f"{g['id']}: {len(images)} reference images, Seedance 2.6 takes at most {MAX_IMAGES} -- split it")
     refs = [i["path"] for i in images]

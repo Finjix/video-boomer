@@ -1,47 +1,174 @@
-"""Reference stills: pictures Nano Banana 3 (on Lumos) draws only where a script asks for one -- a place, how big
-something is next to the people, the state after a change, a special prop -- because the video model gets it wrong
-from words alone, or would hardly get right (fine detail). The agent asks for one in the script, and judges each
-generated image (one at a time) on its board, with clues from the faces against the character sheets and drawn text:
-accepted, or drawn again. Only an accepted still that still matches the script goes to the takes of its shots, as one
-more reference image beside the sheets, stage diagrams and relay frames.
+"""Reference images drawn by Nano Banana 3 (on Lumos) for every take, worked out from the script:
 
-  script.json "stills": [{"id", "prompt", "use", "shots", "cast"?, "stills"?, "from"?}]
-  stills/<id>.png         the image the takes get stills/<id>.board.jpg   the image beside its references, with clues
-  stills/<id>.json        the record              stills/<id>.prompt.txt  the prompt it was drawn from
-  stills/<id>.from.png    the clip frame a "from" still is drawn over
+  plate-<loc>          the location's empty plate, from its `place` (no people)
+  master-<loc>         the staging master: a wide frame from the main camera with the location's people in their places
+                       (their character sheets, the plate and the code-drawn staging diagram as references), for a
+                       location with two or more shots with people
+  master-<loc>@<shot>  the stage master after that shot's lasting `changes`, drawn over the master before it, so a
+                       cut back to the wide shot shows the changed place instead of the opening layout
+  key-<shot>           the shot's keyframe, from its `keyframe_prompt` (the sheets of its people, the plate and the
+                       master of the moment it is in); the first shot of every take needs one
+
+Each image is drawn once (one image per generation), then judged by the agent on its board (the image under its
+references, with clues from the faces against the character sheets and drawn text) and accepted (`stills NAME --ok
+ID`) or drawn again. An image that builds on another (a master on its plate, a keyframe on its master) waits until
+that one is accepted, and a take is shot only once every image it gets is accepted and still matches the script.
+The staging diagrams (boomer.drama.stage) and the cover (a frame of the cut) are not generated.
+
+  stills/<id>.png         the image the takes get        stills/<id>.board.jpg   the image beside its references
+  stills/<id>.json        the record                     stills/<id>.prompt.txt  the prompt it was drawn from
+  review/stills.jpg       every image side by side, to compare the look, light and props between them
 """
 from __future__ import annotations
 
 import concurrent.futures as cf
 import os
-import re
-import shutil
 from pathlib import Path
 
-from boomer.drama import render
+from boomer.drama import media, render, stage
 from boomer.drama.project import Project, read, write
 
 MODEL = "nano-banana-3"            # in the fingerprint: another model never reuses an old image
 RESOLUTION = "2K"                  # about 2700x1500 at 16:9 (2720x1530 and 2752x1536 seen); the takes get a JPEG copy
-MAX_DRAWS = 5                      # generations of one still from the same prompt and references: then change them
-MAX_CAST = 4                       # character sheets per still: Nano Banana keeps at most 4 people consistent
-MAX_REFS = 14                      # reference images per still
-FIELDS = {"id", "prompt", "use", "shots", "cast", "stills", "from"}
-ID = re.compile(r"^[A-Za-z0-9_-]+$")
-FROM = re.compile(r"^(?P<shot>[^@\s]+)(?:@(?P<t>\d+(?:\.\d+)?))?$")
+MAX_DRAWS = 5                      # generations of one image from the same prompt and references: then change them
+MAX_CAST = 4                       # character sheets per image: Nano Banana keeps at most 4 people consistent
 PHOTO = ("真实摄影的电影剧照，像用电影摄影机实拍的一帧：自然的皮肤质感和真实的材质细节，干净、不油腻，不过度锐化、不磨皮，"
          "没有塑料感、CG 感、噪点和脏污的色块。")
+DIAGRAM = ("程序画的站位示意图（左半是俯视平面，右半是从主机位看过去的简图）：只说明每个人站在哪、朝哪边、门窗和主要道具在哪，"
+           "左右以主机位为准；画面里不出现这张图的线条、色块、名字和文字")
+KINDS = {"plate": "空镜", "master": "站位母版", "stage": "状态母版", "key": "关键帧"}
+
+
+# ---------------------------------------------------------------- what is drawn, worked out from the script
+
+def _shots_at(s: dict, location: str | None) -> list[dict]:
+    return [x for x in s.get("shots", []) if location and x.get("location") == location]
+
+
+def _place(s: dict, location: str | None) -> str:
+    place = stage.location_of(s, location).get("place")
+    return place.strip() if isinstance(place, str) else ""
+
+
+def wants_master(s: dict, location: str | None) -> bool:
+    """A location gets a staging master when it has a place and two or more shots with people (one has nothing to
+    match)."""
+    return bool(_place(s, location)) and sum(1 for x in _shots_at(s, location) if x.get("cast")) >= 2
+
+
+def wants_stage(s: dict, shot: dict) -> bool:
+    """A lasting change gets a stage master when its location has a staging master and a shot comes after it there."""
+    if not shot.get("changes") or not wants_master(s, shot.get("location")):
+        return False
+    here = [x["id"] for x in _shots_at(s, shot["location"])]
+    return here.index(shot["id"]) < len(here) - 1
+
+
+def _masters(s: dict, location: str | None) -> list[dict]:
+    """The location's masters in order, each {"id", "change" (the shot whose change it shows, None for the staging
+    master), "shots" (staged from it: from the change on to the next one, that one included, since it starts in this
+    state), "people" (who is there in this state), "after" (the stage-mark state it is in: the shot id after which
+    those marks hold, "" for the opening)}. The opening master is left out when nobody is there at the opening: its
+    shots get the plate, and the first stage master is drawn over the plate."""
+    if not wants_master(s, location):
+        return []
+    known = {c["id"] for c in s.get("cast", [])}
+    here = _shots_at(s, location)
+    states = [{"id": f"master-{location}", "change": None, "shots": [], "after": ""}]
+    for x in here:
+        states[-1]["shots"].append(x)
+        if wants_stage(s, x):
+            after = next((y["id"] for y in reversed(here[:here.index(x) + 1]) if y.get("stage")), states[-1]["after"])
+            states.append({"id": f"master-{location}@{x['id']}", "change": x, "shots": [], "after": after})
+    out, before = [], []
+    for k, st in enumerate(states):
+        ending = st["shots"][-1] if k < len(states) - 1 else None    # its change ends this state
+        seen = {w for x in here[:here.index(ending)] for w in x.get("cast", [])} if ending else set()
+        marks = (stage._after(s, st["after"]) if st["after"] else stage.marks_at(s, None, location)) \
+            if stage.has_stage(s, location) else []
+        # The shot whose change ends this state still starts in it, but whoever comes in with that change is not
+        # there yet: of its people only those seen here before count.
+        people = list(dict.fromkeys([m["who"] for m in marks if m.get("who") in known]
+                                    + [w for x in st["shots"] if x is not ending for w in x.get("cast", [])]
+                                    + [w for w in (ending or {}).get("cast", []) if w in seen]))
+        if not people and st["change"]:
+            people = before                  # nobody seen in this state: whoever was there stays
+        before = people
+        if people or st["change"]:
+            out.append({**st, "people": people})
+    return out
+
+
+def master_of(s: dict, shot: dict) -> str | None:
+    """The master a shot is staged from: the stage master of the last change before it at its location, else the
+    location's staging master (None for a location with no master, or before its first change when nobody is there
+    at the opening)."""
+    for m in _masters(s, shot.get("location")):
+        if any(x["id"] == shot["id"] for x in m["shots"]):
+            return m["id"]
+    return None
+
+
+def keyframe_needed(s: dict) -> list[str]:
+    """Shots that must have a keyframe_prompt: the first shot of every take (it pins where the take starts)."""
+    return [g["shots"][0]["id"] for g in render.clip_groups(s)]
 
 
 def entries(s: dict) -> list[dict]:
-    value = s.get("stills")
-    return [x for x in value if isinstance(x, dict)] if isinstance(value, list) else []
+    """Every image to draw, each after the ones it builds on: {"id", "kind", "location", "shot" (the change or the
+    keyframe's shot), "shots" (whose takes get it), "cast" (sheets drawn from, at most MAX_CAST), "named" (people in
+    it with no sheet given: described in words), "deps", "diagram" (the stage state drawn as a reference: the shot
+    id after which it holds, "" for the opening, or False)}. A plate is drawn only for a location some shot is at."""
+    sheets = {c["id"] for c in s.get("cast", []) if c.get("asset")}
+
+    def split(everyone: list[str]) -> tuple[list[str], list[str]]:
+        """Sheets (at most MAX_CAST) and the rest, described in words."""
+        drawn = [w for w in everyone if w in sheets][:MAX_CAST]
+        return drawn, [w for w in everyone if w not in drawn]
+
+    out, staged_from = [], {}
+    for loc in s.get("locations", []):
+        lid = loc.get("id") if isinstance(loc, dict) else None
+        here = _shots_at(s, lid)
+        if not _place(s, lid) or not here:
+            continue
+        out.append({"id": f"plate-{lid}", "kind": "plate", "location": lid, "shot": None,
+                    "shots": [x["id"] for x in here], "cast": [], "named": [], "deps": [], "diagram": False})
+        before = f"plate-{lid}"              # the image each master builds on
+        for m in _masters(s, lid):
+            drawn, named = split(m["people"])
+            out.append({"id": m["id"], "kind": "stage" if m["change"] else "master", "location": lid,
+                        "shot": m["change"]["id"] if m["change"] else None, "shots": [x["id"] for x in m["shots"]],
+                        "cast": drawn, "named": named, "deps": [before],
+                        "diagram": stage.has_stage(s, lid) and m["after"]})
+            staged_from.update({x["id"]: m["id"] for x in m["shots"]})
+            before = m["id"]
+    known = {e["id"] for e in out}
+    for x in s.get("shots", []):
+        if not isinstance(x.get("keyframe_prompt"), str) or not x["keyframe_prompt"].strip():
+            continue
+        drawn, named = split(list(dict.fromkeys(x.get("cast", []))))
+        deps = [d for d in (f"plate-{x.get('location')}", staged_from.get(x["id"])) if d in known]
+        out.append({"id": f"key-{x['id']}", "kind": "key", "location": x.get("location"), "shot": x["id"],
+                    "shots": [x["id"]], "cast": drawn, "named": named, "deps": deps, "diagram": False})
+    return out
 
 
 def for_shots(s: dict, shots: list[dict]) -> list[dict]:
-    """The stills a take of `shots` is given, in script order."""
+    """The images a take of `shots` is given, in the order of entries."""
     ids = {x["id"] for x in shots}
-    return [st for st in entries(s) if ids.intersection(st.get("shots") or [])]
+    return [e for e in entries(s) if ids.intersection(e["shots"])]
+
+
+def problems(s: dict) -> list[str]:
+    """Input errors: the first shot of a take with no keyframe_prompt (creative.check says one that is not text)."""
+    errors = []
+    by_id = {x["id"]: x for x in s.get("shots", [])}
+    for sid in keyframe_needed(s):          # creative.check calls it once the clip groups are sound
+        if not str(by_id[sid].get("keyframe_prompt") or "").strip():
+            errors.append(f"{sid}: the first shot of a take needs a keyframe_prompt (its opening frame in words: "
+                              "size and angle, who is where doing what, the expression, what is behind them)")
+    return errors
 
 
 def path(p: Project, sid: str) -> Path:
@@ -52,170 +179,128 @@ def _record_path(p: Project, sid: str) -> Path:
     return p.path("stills", f"{sid}.json")
 
 
-def parse_from(value: str) -> tuple[str, float | None]:
-    m = FROM.match(value)
-    return m["shot"], (float(m["t"]) if m["t"] is not None else None)
-
-
-def drawn_from(s: dict) -> dict[str, dict[str, str]]:
-    """{still id: {shot: the still (itself or one it builds on, at any depth) drawn over a frame of that shot}}: the
-    clips a still waits for. Only well-formed entries; `problems` reports the rest."""
-    out: dict[str, dict[str, str]] = {}
-    for st in entries(s):
-        if not isinstance(st.get("id"), str):
-            continue
-        mine: dict[str, str] = {}
-        deps = st.get("stills")
-        for dep in deps if isinstance(deps, list) else []:
-            if isinstance(dep, str):
-                mine.update(out.get(dep, {}))
-        source = st.get("from")
-        if isinstance(source, str) and FROM.match(source):
-            mine[parse_from(source)[0]] = st["id"]
-        out.setdefault(st["id"], mine)
-    return out
-
-
-def problems(s: dict) -> list[str]:
-    """Input errors in the script's stills."""
-    value = s.get("stills")
-    if value is None:
-        return []
-    if not isinstance(value, list) or not all(isinstance(x, dict) for x in value):
-        return ["stills must be a list of objects"]
-    order = [x["id"] for x in s.get("shots", [])]
-    cast = {c["id"]: c for c in s.get("cast", [])}
-    errors, seen = [], []
-    waits = drawn_from(s)
-    for st in value:
-        sid = st.get("id")
-        if not isinstance(sid, str) or not ID.match(sid):
-            errors.append(f"still {sid!r}: id must be letters, digits, - or _ (it names the files)")
-            continue
-        where = f"still {sid}"
-        if sid in seen:
-            errors.append(f"{where}: duplicate id")
-        errors += [f"{where}: unknown field {key!r}" for key in sorted(set(st) - FIELDS)]
-        for key in ("prompt", "use"):
-            if not isinstance(st.get(key), str) or not st[key].strip():
-                errors.append(f"{where}: {key} must say in words " + (
-                    "what the picture shows" if key == "prompt" else
-                    "what the takes copy from it (the size of a prop, where people stand, the state after a change)"))
-        shots = st.get("shots")
-        if not (isinstance(shots, list) and shots and all(isinstance(x, str) for x in shots)):
-            errors.append(f"{where}: shots must list the shots whose takes get it")
-            shots = []
-        errors += [f"{where}: unknown shot {x}" for x in shots if x not in order]
-        people = st.get("cast", [])
-        if not (isinstance(people, list) and all(isinstance(x, str) for x in people)):
-            errors.append(f"{where}: cast must be a list of cast ids")
-            people = []
-        for who in people:
-            if who not in cast:
-                errors.append(f"{where}: unknown cast {who}")
-            elif not cast[who].get("asset"):
-                errors.append(f"{where}: {who} has no character sheet (asset) to draw from")
-        if len(people) > MAX_CAST:
-            errors.append(f"{where}: {len(people)} people; Nano Banana keeps at most {MAX_CAST} consistent -- "
-                          "leave the others out of the still")
-        deps = st.get("stills", [])
-        if not (isinstance(deps, list) and all(isinstance(x, str) for x in deps)):
-            errors.append(f"{where}: stills must be a list of earlier still ids")
-            deps = []
-        errors += [f"{where}: stills {x!r} must be a still listed before it" for x in deps if x not in seen]
-        source = st.get("from")
-        if source is not None:
-            if not isinstance(source, str) or not FROM.match(source):
-                errors.append(f"{where}: from must be a shot id, or shot@seconds into its clip (S06@2.5)")
-            else:
-                shot, _ = parse_from(source)
-                if shot not in order:
-                    errors.append(f"{where}: from: unknown shot {shot}")
-        for shot, via in waits.get(sid, {}).items():        # its own from, and those of the stills it builds on
-            if shot in order and any(
-                    x in order and order.index(x) <= order.index(shot) for x in shots):
-                errors.append(f"{where}: from {shot} must come before every shot that gets the still" if via == sid else
-                              f"{where}: builds on {via}, drawn over a frame of {shot}, so {shot} must come before "
-                              "every shot that gets it")
-        if len(people) + len(deps) + (source is not None) > MAX_REFS:
-            errors.append(f"{where}: more than {MAX_REFS} reference images")
-        seen.append(sid)
-    return errors
-
-
-# ---------------------------------------------------------------- what a still is drawn from
+# ---------------------------------------------------------------- what an image is drawn from
 
 class NotReady(ValueError):
-    """A still cannot be drawn yet: a still it builds on is not accepted, or the clip it edits is not shot."""
+    """An image cannot be drawn yet: one it builds on is not accepted."""
 
 
-def _sources(p: Project, s: dict, st: dict) -> list[dict]:
-    """The still's reference images: {"path", "text", "part" (what the fingerprint holds), "kind"}. The frame of a
-    "from" still is named but not extracted here (`part` is the clip's content and the moment)."""
+def _sources(p: Project, s: dict, e: dict) -> list[dict]:
+    """The image's references in order: {"path", "kind", "part" (what the fingerprint holds), "label", "text"}."""
     names = render._who(s)
     cast = {c["id"]: c for c in s.get("cast", [])}
+    by_id = {x["id"]: x for x in entries(s)}
     out = []
-    for who in st.get("cast", []):
+    for dep in e["deps"]:
+        ready, why = status(p, s, by_id[dep])
+        if not ready:
+            why = "it waits for an image it builds on" if why.startswith("waits for") else why
+            raise NotReady(f"waits for {dep} to be accepted ({dep}: {why})")
+        what = {"plate": "这个地点的空镜：场地、陈设、光线和色调都照这张",
+                "master": "这个地点的站位母版：场地、光线、色调，每个人站在哪、朝哪边、谁高谁矮，门窗和主要道具在哪都照这张",
+                "stage": "这个地点现在的状态母版（之前的持久变化都已经发生）：场地、光线、色调，人物和道具的位置都照这张"}
+        text = what[by_id[dep]["kind"]]
+        if e["kind"] == "key":          # a wide view from the main camera: the keyframe frames its own shot
+            text += "；它是从主机位看的大全景，这一镜按下面写的景别和机位重新取景，不照搬它的构图"
+        if e["kind"] == "stage" and by_id[dep]["kind"] != "plate":
+            text = ("这个地点在这次变化之前的样子：机位、构图、场地、光线、色调、人物和道具都照这张，只改下面写的变化")
+        out.append({"path": path(p, dep), "kind": by_id[dep]["kind"], "part": render._content(path(p, dep)),
+                    "label": f"{KINDS[by_id[dep]['kind']]} {dep}", "text": text})
+    for who in e["cast"]:
         c = cast[who]
         sheet = p.asset_path(c["asset"])
         out.append({"path": sheet, "kind": "sheet", "part": render._content(sheet), "label": f"{c.get('name') or who}定妆照",
                     "text": f"{names[who]}（{c.get('name') or who}）的定妆照：脸、发型、体型和衣着照这张；定妆照里的排版、"
                             "文字说明、表情小图和手上拿的东西不要画进来"})
-    stills = {x["id"]: x for x in entries(s)}
-    for dep in st.get("stills", []):
-        ready, why = status(p, s, stills[dep])
-        if not ready:
-            raise NotReady(f"still {st['id']} builds on {dep}, which is not ready ({why}): make {dep} usable first")
-        out.append({"path": path(p, dep), "kind": "still", "part": render._content(path(p, dep)), "label": f"参考照 {dep}",
-                    "text": f"参考照 {dep}：{stills[dep]['use']}照这张"})
-    if st.get("from"):
-        shot, t = parse_from(st["from"])
-        clip = p.path("clips", f"{shot}.mp4")
-        if not clip.exists():
-            raise NotReady(f"still {st['id']} is drawn over a frame of {shot}, which has no clip yet: shoot {shot} first")
-        out.append({"path": p.path("stills", f"{st['id']}.from.png"), "kind": "from", "shot": shot, "t": t,
-                    "label": f"{shot} 的一帧（在上面改）",
-                    "part": f"{render._content(clip)}@{'end' if t is None else t}",
-                    "text": f"片中镜头 {shot} 的一帧：在这张画面上改，下面没写到要改的人、陈设、光线、机位和构图都保持原样"})
+    if e["diagram"] is not False:
+        diagram = stage.draw(p, s, e["location"], e["diagram"] or None)
+        out.append({"path": diagram, "kind": "diagram", "part": render._content(diagram), "label": "站位示意图",
+                    "text": DIAGRAM})
     return out
 
 
-def image_prompt(p: Project, s: dict, st: dict, refs: list[dict]) -> str:
+def _staging(s: dict, shot: dict) -> list[str]:
+    """What a keyframe keeps from the shots before it: the fixed or opening staging, the lasting changes so far and
+    how the previous shot there ended."""
+    loc = stage.location_of(s, shot.get("location"))
+    changed = stage.changes_before(s, shot)
+    out = []
+    if loc.get("blocking") and shot.get("cast"):
+        out.append(f"{'开场站位' if changed else '固定站位'}（左右以主机位为准，反打只换机位不换人的位置）：{loc['blocking']}")
+    if changed:
+        out.append("这里已经发生、一直保持的变化：" + "".join(f"{sid}之后{text.rstrip('。')}。" for sid, text in changed))
+    here = _shots_at(s, shot.get("location"))
+    k = next((k for k, x in enumerate(here) if x["id"] == shot["id"]), 0)
+    if k and here[k - 1].get("end_state"):
+        out.append(f"上一个镜头结束时：{here[k - 1]['end_state']}（手里的东西、衣着和发生过的事接着保持）")
+    behind = shot.get("background") or loc.get("background_motion")
+    if behind:
+        out.append(f"背景（一直是这个地点，不换地方）：{behind}")
+    return out
+
+
+def image_prompt(p: Project, s: dict, e: dict, refs: list[dict]) -> str:
     aspect = p.brief["aspect"]
+    names = render._who(s)
+    loc = stage.location_of(s, e["location"])
+    shot = next((x for x in s.get("shots", []) if x["id"] == e["shot"]), None)
     lines = [PHOTO]
     if refs:
         lines.append("；".join(f"[图片{n}]是{r['text']}" for n, r in enumerate(refs, 1)) + "。")
-    if not st.get("from"):
-        places = {x.get("location") for x in s.get("shots", []) if x["id"] in st["shots"]}
-        if len(places) == 1 and (place := render.stage.location_of(s, places.pop()).get("place")):
-            lines.append(f"地点：{place}")
+    everyone = "、".join(names.get(w, w) for w in e["cast"] + e["named"])
+    if e["kind"] == "plate":
+        lines.append("这个地点的定场空镜：从主机位看过去的大全景，看得到整个场地，画面里没有人。")
+    elif e["kind"] == "master":
+        lines.append(f"这个地点的站位母版：从主机位拍的大全景，看得到整个场地和这里的每个人（{everyone}），各自在固定的位置上，"
+                     "姿势清楚，被道具挡住也看得出在做什么。后面这里的每个镜头都照这张的人物位置、朝向、高矮和门窗道具位置，"
+                     "所以只画这些人，不多画别人。人手里只拿这里写到的东西，定妆照里的工具和道具不带。")
+    elif e["kind"] == "stage":
+        lines.append(f"这个地点的状态母版：和[图片1]同一个大全景，画出镜头{e['shot']}造成的持久变化，变化已经完成：{shot['changes']}")
+        empty = e["deps"][0].startswith("plate-")          # nobody at the opening: drawn over the plate
+        lines.append("变化没写到的都和[图片1]一样：墙、家具和道具在原处" + ("。" if empty else "，每个人的位置、朝向和姿势不变。")
+                     + "后面这里的镜头都照这张的状态，所以变化要看得清楚。"
+                     f"画面里的人：{everyone or '没有人'}，不多画别人；人手里只拿这里写到的东西，定妆照里的工具和道具不带。")
+    if e["kind"] != "key" and _place(s, e["location"]):
+        lines.append(f"地点：{_place(s, e['location'])}")
+    if (e["kind"] == "master" or e["kind"] == "stage" and e["deps"][0].startswith("plate-") and everyone) \
+            and loc.get("blocking"):
+        lines.append(f"站位（左右以这个主机位为准）：{loc['blocking']}")
+    if e["kind"] == "key":
+        if _place(s, e["location"]):
+            lines.append(f"地点：{_place(s, e['location'])}")
+        lines += _staging(s, shot)
+        lines.append(f"镜头（{shot.get('shot', '')}）：{shot['keyframe_prompt'].strip()}")
+        lines.append("这是一个真人电影镜头的第一帧" + ("，每个人已经在表演：眉眼、嘴和手都带着情绪，不是摆拍的平静脸。"
+                                                     if shot.get("cast") else "。") + render.in_frame(s, shot))
+    for who in e["named"]:
+        c = next((c for c in s.get("cast", []) if c["id"] == who), {})
+        lines.append(f"{names.get(who, who)}没有给定妆照，照文字画：{c.get('look_zh') or c.get('name') or who}。")
     if s.get("style"):
         lines.append(f"画面风格：{s['style']}")
-    lines.append(st["prompt"].strip())
     lines.append(f"{'横' if aspect == '16:9' else '竖'}构图（{aspect}）。{render.SCALE}{render.NO_TEXT}"
-                 + (render.VERTICAL_SAFE if aspect == "9:16" else ""))     # the takes copy the still's composition
+                 + (render.VERTICAL_SAFE if aspect == "9:16" else ""))     # the takes copy the image's composition
     return "\n".join(lines)
 
 
-def fingerprint(p: Project, s: dict, st: dict, refs: list[dict] | None = None) -> str:
-    refs = _sources(p, s, st) if refs is None else refs
-    return render._fingerprint(MODEL, RESOLUTION, p.brief["aspect"], image_prompt(p, s, st, refs),
+def fingerprint(p: Project, s: dict, e: dict, refs: list[dict] | None = None) -> str:
+    refs = _sources(p, s, e) if refs is None else refs
+    return render._fingerprint(MODEL, RESOLUTION, p.brief["aspect"], image_prompt(p, s, e, refs),
                                *(r["part"] for r in refs))
 
 
-def status(p: Project, s: dict, st: dict) -> tuple[bool, str]:
-    """(ready, why not): a still is ready once the image of the current script and references was looked at and
+def status(p: Project, s: dict, e: dict) -> tuple[bool, str]:
+    """(ready, why not): an image is ready once the image of the current script and references was looked at and
     accepted (`stills NAME --ok ID`), and stills/<id>.png is still that image."""
-    rec = read(_record_path(p, st["id"]), {})
+    rec = read(_record_path(p, e["id"]), {})
     try:
-        current = fingerprint(p, s, st)
+        current = fingerprint(p, s, e)
     except NotReady as error:
         return False, str(error)
     if not rec.get("content"):
         return False, "not generated yet"
     if rec.get("fingerprint") != current:
         return False, "the script or a reference image changed since it was generated: generate it again"
-    if not path(p, st["id"]).exists() or render._content(path(p, st["id"])) != rec["content"]:
+    if not path(p, e["id"]).exists() or render._content(path(p, e["id"])) != rec["content"]:
         return False, "the image changed after it was generated: generate it again"
     if not rec.get("ok"):
         return False, "generated, not checked yet"
@@ -224,26 +309,13 @@ def status(p: Project, s: dict, st: dict) -> tuple[bool, str]:
 
 # ---------------------------------------------------------------- generating, checking, accepting
 
-def snapshot(still: Path, dst: Path) -> Path:
-    """A take's own JPEG copy of the still it is given (what it was shot from, after later redraws too)."""
+def snapshot(image: Path, dst: Path) -> Path:
+    """A take's own JPEG copy of an image it is given (what it was shot from, after later redraws too)."""
     from PIL import Image
     dst.parent.mkdir(parents=True, exist_ok=True)
-    with Image.open(still) as im:
+    with Image.open(image) as im:
         im.convert("RGB").save(dst, "JPEG", quality=92)
     return dst
-
-
-def _frame(p: Project, ref: dict) -> None:
-    """Extract the clip frame a "from" still is drawn over: the given moment, else the clip's clean end."""
-    dst = ref["path"]
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if ref["t"] is not None:
-        render._grab(p.path("clips", f"{ref['shot']}.mp4"), ref["t"], dst)
-        return
-    frame, _ = render.relay_frame(p, ref["shot"], "end")
-    if frame is None:
-        raise NotReady(f"{ref['shot']} has no clean end frame to draw over: give from a moment (shot@seconds)")
-    shutil.copyfile(frame, dst)
 
 
 def _scaled(image):
@@ -254,10 +326,10 @@ def _scaled(image):
     return image if abs(k - 1) < 0.01 else cv2.resize(image, (round(w * k), round(h * k)), interpolation=cv2.INTER_AREA)
 
 
-def hints(p: Project, s: dict, st: dict, image: Path) -> tuple[list[str], list[list[int]]]:
-    """Clues on a generated still, and boxes to draw on the board (720p coordinates): a cast member whose face is not
-    found, faces like nobody on the sheets, text in the picture and text on or behind people (costume prints from
-    the sheets included). Only clues: the image itself is what is judged."""
+def hints(p: Project, s: dict, e: dict, image: Path) -> tuple[list[str], list[list[int]]]:
+    """Clues on a generated image, and boxes to draw on the board (720p coordinates): a person drawn from a sheet
+    whose face is not found, faces like nobody on the sheets (a plate should have none), text in the picture and text
+    on or behind people (costume prints from the sheets included). Only clues: the image itself is what is judged."""
     if os.environ.get("VIDEO_BOOMER_VISION", "1") == "0":
         return ["人脸和文字检测已关（VIDEO_BOOMER_VISION=0）：认人和找字全靠眼睛看"], []
     from boomer.drama import faces, glyphs
@@ -266,18 +338,18 @@ def hints(p: Project, s: dict, st: dict, image: Path) -> tuple[list[str], list[l
     out, boxes = [], []
     try:
         image = _scaled(faces.read_image(image))
-        sheets = {who: p.asset_path(cast[who]["asset"]) for who in st.get("cast", [])}
+        sheets = {who: p.asset_path(cast[who]["asset"]) for who in e["cast"]}
         own, prints = faces.gallery(sheets)
         found = faces.scan([(0.0, image)], own, prints)
-        for who in st.get("cast", []):
+        for who in e["cast"]:
             best = max((f["sim"] for f in found if f["near"] == who), default=None)
             if not any(f["who"] == who for f in found):
                 out.append(f"没认出{names[who]}的脸" + (f"（最像 {best:.2f}）" if best is not None else "（没找到像的脸）")
-                           + "：对照定妆照看是不是本人")
+                           + "：对照定妆照看是不是本人（背对或被挡住的不算）")
         strangers = [f for f in found if f["who"] is None and not f["print"] and f["sim"] < faces.STRANGER]
         if strangers:
-            out.append(f"{len(strangers)} 张脸不像任何定妆照：看是不是多出来的人" if st.get("cast") else
-                       f"画面里有 {len(strangers)} 张脸：没给定妆照，看是不是需要的人")
+            out.append(f"{len(strangers)} 张脸不像任何定妆照：看是不是多出来的人" if e["cast"] or e["named"] else
+                       f"画面里有 {len(strangers)} 张脸：这张不该有人")
             boxes += [f["box"] for f in strangers]
         people = [f["box"] for f in found]
         height, width = image.shape[:2]
@@ -297,11 +369,11 @@ def hints(p: Project, s: dict, st: dict, image: Path) -> tuple[list[str], list[l
     return out, boxes
 
 
-def _board(p: Project, st: dict, refs: list[dict], image: Path, clues: list[str], boxes: list, out: Path) -> Path:
+def _board(p: Project, e: dict, refs: list[dict], image: Path, clues: list[str], boxes: list, out: Path) -> Path:
     """Every reference (wrapped onto as many rows as they need) over the image, with its clues and boxes. For layout,
     size, people and text; texture is judged on the full-size image."""
     from PIL import Image, ImageDraw, ImageFont
-    font = ImageFont.truetype(str(render.stage.FONT), 26)
+    font = ImageFont.truetype(str(stage.FONT), 26)
     width, pad = 1440, 12
     thumbs = []
     for r in refs:
@@ -315,17 +387,17 @@ def _board(p: Project, st: dict, refs: list[dict], image: Path, clues: list[str]
             x = 0
         shelf[-1].append((im, x))
         x += im.width + pad
-    head = f"{st['id']} 的参考：" + "、".join(label for _, label in thumbs)
+    head = f"{e['id']}（{KINDS[e['kind']]}）的参考：" + "、".join(label for _, label in thumbs)
     head = [head[i:i + 52] for i in range(0, len(head), 52)]
     with Image.open(image) as im:
         im = im.convert("RGB")
-    k = min(width / im.width, 1100 / im.height)                  # a vertical still stays on one screen
+    k = min(width / im.width, 1100 / im.height)                  # a vertical image stays on one screen
     big = im.resize((round(im.width * k), round(im.height * k)))
     draw = ImageDraw.Draw(big)
     scale = big.width / (720 * im.width / min(im.width, im.height))
     for x, y, w, h in boxes:
         draw.rectangle([x * scale, y * scale, (x + w) * scale, (y + h) * scale], outline="#ff3030", width=4)
-    label = "参考照：" + ("；".join(clues) or "没有自动提示")
+    label = f"{KINDS[e['kind']]}：" + ("；".join(clues) or "没有自动提示")
     label = [label[i:i + 52] for i in range(0, len(label), 52)]
     height = ((34 * len(head) + 10 + (240 + pad) * len(shelf)) if thumbs else 0) + big.height + 34 * len(label) + 10
     board = Image.new("RGB", (width, height), "#202020")
@@ -348,98 +420,148 @@ def _board(p: Project, st: dict, refs: list[dict], image: Path, clues: list[str]
     return out
 
 
-def generate_one(p: Project, s: dict, st: dict, force: bool = False) -> dict:
-    """Generate (or reuse) one still, check it and draw its board. Returns the record."""
+def _replace(src: Path, dst: Path) -> Path:
+    """src.replace(dst), retried while Windows briefly refuses it (another process reading dst), as project.write."""
+    import time
+    for attempt in range(20):
+        try:
+            return src.replace(dst)
+        except PermissionError:
+            if attempt == 19:
+                raise
+            time.sleep(0.25)
+
+
+def generate_one(p: Project, s: dict, e: dict, force: bool = False) -> dict:
+    """Generate (or reuse) one image, check it and draw its board. Returns the record."""
     from lumos_api import lumos
-    refs = _sources(p, s, st)
-    fp = fingerprint(p, s, st, refs)
-    rec_path = _record_path(p, st["id"])
+    refs = _sources(p, s, e)
+    fp = fingerprint(p, s, e, refs)
+    rec_path = _record_path(p, e["id"])
     rec = read(rec_path, {})
     folder = p.path("stills")
     folder.mkdir(parents=True, exist_ok=True)
-    if not force and rec.get("fingerprint") == fp and rec.get("content") and path(p, st["id"]).exists() \
-            and render._content(path(p, st["id"])) == rec["content"]:
-        render._log(f"{p.name} still {st['id']}: reusing the image")
+    if not force and rec.get("fingerprint") == fp and rec.get("content") and path(p, e["id"]).exists() \
+            and render._content(path(p, e["id"])) == rec["content"]:
+        render._log(f"{p.name} {e['id']}: reusing the image")
         return rec
-    for r in refs:
-        if r["kind"] == "from":
-            _frame(p, r)
-    prompt = image_prompt(p, s, st, refs)
-    write(folder / f"{st['id']}.prompt.txt", prompt)
-    key = f"still-draws:{st['id']}"
+    prompt = image_prompt(p, s, e, refs)
+    write(folder / f"{e['id']}.prompt.txt", prompt)
+    key = f"still-draws:{e['id']}"
+
+    def drawn() -> dict:
+        state = p.state().get(key) or {}
+        return state if state.get("fingerprint") == fp else {"fingerprint": fp, "n": 0, "jobs": []}
 
     def submit():
-        drawn = p.state().get(key) or {}
-        n = drawn.get("n", 0) if drawn.get("fingerprint") == fp else 0
-        if n >= MAX_DRAWS:
-            raise ValueError(f"still {st['id']}: 同样的提示词和参考图已生成 {MAX_DRAWS} 次，未提交。别再重抽，换个做法：改 prompt"
-                             "（换说法、写明不要什么）、先单独出一张道具图、少放几个人，或者不用参考照、改由动作表现。")
+        if drawn()["n"] >= MAX_DRAWS:
+            raise ValueError(f"{e['id']}: 同样的提示词和参考图已画出 {MAX_DRAWS} 张，未提交。别再重抽，换个做法：改脚本里它来自的"
+                             "文字（place、blocking、changes 或 keyframe_prompt：换说法、写明不要什么）、少放几个人，"
+                             "或者把难画的东西改由动作表现。")
         uploaded = [render._upload(r["path"], "image-to-image") for r in refs]
-        submitted = lumos.submit_nano_banana(prompt, uploaded, aspect_ratio=p.brief["aspect"], resolution=RESOLUTION,
-                                             sample_count=1)
-        p.remember(key, {"fingerprint": fp, "n": n + 1})          # paid generations, not resumed downloads
-        return submitted
+        return lumos.submit_nano_banana(prompt, uploaded, aspect_ratio=p.brief["aspect"], resolution=RESOLUTION,
+                                        sample_count=1)
 
     # The new image and its board are made under staging names: until they are swapped in, the old record, board and
     # image (and whether it was accepted) stay as they were.
-    staged = render._wait_download(p, f"still:{st['id']}", submit, folder / f"{st['id']}.new.png", fingerprint=fp,
+    staged = render._wait_download(p, f"still:{e['id']}", submit, folder / f"{e['id']}.new.png", fingerprint=fp,
                                    reroll=force)
-    clues, boxes = hints(p, s, st, staged)
-    board = _board(p, st, refs, staged, clues, boxes, folder / f"{st['id']}.board.new.jpg")
+    job = (p.state().get(f"still:{e['id']}") or {}).get("generation_id")
+    count = drawn()                          # images that came back, not submissions the server failed
+    if job not in count["jobs"]:
+        p.remember(key, {"fingerprint": fp, "n": count["n"] + 1, "jobs": (count["jobs"] + [job])[-MAX_DRAWS:]})
+    clues, boxes = hints(p, s, e, staged)
+    board = _board(p, e, refs, staged, clues, boxes, folder / f"{e['id']}.board.new.jpg")
     write(rec_path, {})                             # stopped part way through the swap, nothing reads as current
-    image = staged.replace(path(p, st["id"]))
-    board = board.replace(folder / f"{st['id']}.board.jpg")
-    rec = {"fingerprint": fp, "prompt": str(folder / f"{st['id']}.prompt.txt"), "refs": [str(r["path"]) for r in refs],
+    image = _replace(staged, path(p, e["id"]))
+    board = _replace(board, folder / f"{e['id']}.board.jpg")
+    rec = {"fingerprint": fp, "prompt": str(folder / f"{e['id']}.prompt.txt"), "refs": [str(r["path"]) for r in refs],
            "content": render._content(image), "hints": clues, "board": str(board), "ok": False}
     write(rec_path, rec)
     return rec
 
 
 def generate(p: Project, only: list[str] | None = None, force: bool = False) -> dict:
-    """Generate the selected stills at once. {still id: record or Exception}."""
+    """Generate every selected image that can be drawn now (what it builds on is accepted), all at once; then the
+    side-by-side sheet. {image id: record or Exception (NotReady for one still waiting)}."""
     s = p.script()
     chosen, results = [], {}
-    redrawn: set[str] = set()       # forced: the stills drawn again in this run and all built on them, at any depth
-    for st in entries(s):
-        again = [dep for dep in st.get("stills", []) if dep in redrawn]
+    redrawn: set[str] = set()       # forced: the images drawn again in this run and all built on them, at any depth
+    for e in entries(s):
+        again = [dep for dep in e["deps"] if dep in redrawn]
         if again:
-            redrawn.add(st["id"])
-        if only and st["id"] not in only:
+            redrawn.add(e["id"])
+        if only and e["id"] not in only:
             continue
         try:
-            _sources(p, s, st)
+            _sources(p, s, e)
             if again:                           # it would be drawn over an image this run replaces
-                raise NotReady(f"still {st['id']} builds on {', '.join(again)}, drawn again in this run (or built on "
-                               f"one that is): check and accept the new ones first, then generate {st['id']}")
-            chosen.append(st)
+                raise NotReady(f"waits for {', '.join(again)}, drawn again in this run (or built on one that is): "
+                               f"check and accept the new ones first, then generate {e['id']}")
+            chosen.append(e)
             if force:
-                redrawn.add(st["id"])
-        except NotReady as error:               # a still it builds on is not accepted, or its clip is not shot
-            results[st["id"]] = error
-            render._log(f"{p.name} still {st['id']}: not generated: {error}")
+                redrawn.add(e["id"])
+        except NotReady as error:               # an image it builds on is not accepted yet
+            results[e["id"]] = error
     with cf.ThreadPoolExecutor(max_workers=max(1, len(chosen))) as pool:
-        results.update(render._gather({pool.submit(generate_one, p, s, st, force): st["id"] for st in chosen}))
+        results.update(render._gather({pool.submit(generate_one, p, s, e, force): e["id"] for e in chosen}))
+    try:
+        contact_sheet(p, s)
+    except OSError as error:                # what was drawn is still reported
+        render._log(f"{p.name}: review/stills.jpg not updated ({error})")
     return results
 
 
+def contact_sheet(p: Project, s: dict | None = None) -> Path | None:
+    """Every image there is side by side with its id and state (review/stills.jpg): plates, masters and keyframes
+    of one film should share one look, light and props."""
+    s = p.script() if s is None else s
+    have = [(e, path(p, e["id"])) for e in entries(s) if path(p, e["id"]).exists()]
+    if not have:
+        return None
+    labels = [f"{e['id']}{'' if status(p, s, e)[0] else ' (not accepted)'}" for e, _ in have]
+    return media.image_grid([f for _, f in have], p.path("review", "stills.jpg"), columns=4, width=480, labels=labels)
+
+
+def _shot_without(p: Project, sid: str, shot: str) -> bool:
+    """Whether shot `shot` has a clip whose take was not given the current stills/<sid>.png."""
+    if not p.path("clips", f"{shot}.mp4").exists():
+        return False
+    src = read(p.path("clips", f"{shot}.src.json"), {})
+    refs = p.path("clips", "groups", f"{src['group']}.refs.json") if src.get("group") else \
+        p.path("clips", f"{shot}.refs.json")
+    return read(refs, {}).get("stills", {}).get(sid) != render._content(path(p, sid))
+
+
 def accept(p: Project, ids: list[str]) -> list[str]:
-    """Record that each still's image was looked at and is good enough for its takes. Returns what to report."""
+    """Record that each image was looked at and is good enough for its takes (all or none of them). Returns what to
+    report."""
     s = p.script()
-    stills = {st["id"]: st for st in entries(s)}
-    unknown = [sid for sid in ids if sid not in stills]
+    known = {e["id"]: e for e in entries(s)}
+    unknown = [sid for sid in ids if sid not in known]
     if unknown:
-        raise ValueError(f"unknown stills {', '.join(unknown)} (script stills: {', '.join(stills) or 'none'})")
+        raise ValueError(f"unknown images {', '.join(unknown)} (this script's: {', '.join(known) or 'none'})")
+    bad = []
+    for sid in dict.fromkeys(ids):
+        ready, why = status(p, s, known[sid])
+        if not read(_record_path(p, sid), {}).get("content") and not why.startswith("waits for"):
+            bad.append(f"{sid}: nothing generated yet -- run stills {p.name} --ids {sid}")
+        elif not ready and why != "generated, not checked yet":
+            bad.append(f"{sid}: {why}" + ("" if why.startswith("waits for") else f" (stills {p.name} --ids {sid})"))
+    if bad:
+        raise ValueError("nothing accepted: " + "; ".join(bad))
     out = []
-    for sid in ids:
-        rec = read(_record_path(p, sid), {})
-        if not rec.get("content"):
-            raise ValueError(f"still {sid}: nothing generated yet -- run stills {p.name} --ids {sid}")
-        ready, why = status(p, s, stills[sid])
-        if not ready and why != "generated, not checked yet":
-            raise ValueError(f"still {sid}: {why} (stills {p.name} --ids {sid})")
-        write(_record_path(p, sid), {**rec, "ok": True})
-        shot = [x for x in stills[sid]["shots"] if p.path("clips", f"{x}.mp4").exists()]
-        out.append(f"still {sid}: accepted; the takes of {', '.join(stills[sid]['shots'])} get it"
-                   + (f" (already shot: {', '.join(shot)} -- reshoot them with clips --shots ... --force to use it)"
-                      if shot else ""))
+    for sid in dict.fromkeys(ids):
+        write(_record_path(p, sid), {**read(_record_path(p, sid), {}), "ok": True})
+        shot = [x for x in known[sid]["shots"] if _shot_without(p, sid, x)]
+        later = [e["id"] for e in known.values() if sid in e["deps"]]
+        out.append(f"{sid}: accepted" + (f"; the takes of {', '.join(known[sid]['shots'])} get it"
+                                         if known[sid]["shots"] else "")
+                   + (f"; {', '.join(later)} build on it" if later else "")
+                   + (f" (already shot without it: {', '.join(shot)} -- reshoot them with clips --shots ... --force "
+                      "to use it)" if shot else ""))
+    try:
+        contact_sheet(p, s)
+    except OSError as error:                # the acceptances stand; only the side-by-side sheet is stale
+        out.append(f"review/stills.jpg not updated ({error})")
     return out

@@ -487,7 +487,7 @@ def _thumb(path: Path, height: int = 200):
 
 
 def _continuity(p: Project, s: dict, shot: dict, clip: Path) -> list:
-    """The frames and stills this take was given (relay frames, the old opening, reference stills), the end of the
+    """The frames and stills this take was given (relay frames, the old opening, drawn reference images), the end of the
     previous shot at the location, and this shot's own first and last moments: props, costumes and lasting changes
     side by side."""
     items = []
@@ -495,8 +495,8 @@ def _continuity(p: Project, s: dict, shot: dict, clip: Path) -> list:
         path = Path(path)
         if path.exists() and ("relay" in path.parts or path.name.endswith(".first.png")):
             items.append((_thumb(path), f"给的参考 {path.stem}"))
-        elif path.exists() and ".still-" in path.name:      # the copy of the still this take was given
-            items.append((_thumb(path), f"给的参考照 {path.stem.split('.still-', 1)[1].split('.')[0]}"))
+        elif path.exists() and ".still-" in path.name:      # the copy of a drawn reference image this take was given
+            items.append((_thumb(path), f"给的参考图 {path.stem.split('.still-', 1)[1].split('.')[0]}"))
     prev = _previous_here(p, s, shot)
     if prev:
         other = p.path("clips", f"{prev}.mp4")

@@ -38,25 +38,25 @@ def prepare_analysis(p: Project) -> dict:
 # Script fields the pipeline reads; anything else is a typo.
 FIELDS = {
     "script": {"title", "style", "cast", "locations", "shots", "clip_groups", "cover", "story", "logline", "must_know",
-               "terms", "review_notes", "stills"},
+               "terms", "review_notes"},
     "cast": {"id", "asset", "name", "look_zh", "voice"},
     "location": {"id", "place", "blocking", "stage", "background_motion"},
     "shot": {"id", "seconds", "location", "cast", "shot", "camera", "video_prompt", "dialogue", "must_show", "acting",
              "end_state", "changes", "stage", "background", "music", "window", "gen_seconds", "solo", "continue_from",
-             "beat", "logic"},
+             "beat", "logic", "keyframe_prompt"},
     "dialogue": {"who", "speaker", "line", "emotion", "at"},
     "cover": {"title", "subtitle", "shot", "at"},
 }
-# Fields of the old workflow that drew a still for every place and take: an old script says to delete them (a
-# reference still is asked for only where needed, in the script's `stills`).
-RETIRED = {"look_en", "plate_prompt", "keyframe_prompt", "prompt", "mode"}
+# Fields of older workflows: an old script says to delete them (the drawn reference images are worked out from the
+# locations' place, blocking and stage, the shots' changes and keyframe_prompt).
+RETIRED = {"look_en", "plate_prompt", "prompt", "mode", "stills"}
 
 
 def _fields(kind: str, where: str, value) -> list[str]:
     if not isinstance(value, dict):
         return [f"{where}: must be an object"]
-    return [f"{where}: unknown field {key!r}" + (" (no longer used: stills are not drawn for every place and take any "
-                                                 "more; ask for one where needed in the script's stills, then delete it)"
+    return [f"{where}: unknown field {key!r}" + (" (no longer used, delete it: the plates, masters and keyframes are "
+                                                 "drawn from place, blocking, stage, changes and keyframe_prompt)"
                                                  if key in RETIRED else "")
             for key in sorted(set(value) - FIELDS[kind])]
 
@@ -69,7 +69,7 @@ def _label(kind: str, value) -> str:
 TEXT = {"script": ("title", "style", "logline", "review_notes"), "cast": ("asset", "name", "look_zh", "voice"),
         "location": ("place", "blocking", "background_motion"),
         "shot": ("location", "shot", "camera", "video_prompt", "must_show", "acting", "end_state", "changes",
-                 "background", "logic", "music"),
+                 "background", "logic", "music", "keyframe_prompt"),
         "dialogue": ("speaker", "emotion"), "cover": ("title", "subtitle")}
 
 
@@ -210,9 +210,10 @@ def check(p: Project) -> list[str]:
         if "at" in cover and not cover.get("shot"):
             errors.append("cover: at needs shot (it counts seconds into that shot's clip)")
     errors += stage.problems(s)
-    errors += stills.problems(s)
     if not errors:
         errors += render.group_problems(s)
+    if not errors:
+        errors += stills.problems(s)
     if not errors:
         errors += render.take_problems(p, s)
         errors += variant_problems(p)
@@ -261,7 +262,7 @@ def notes(p: Project) -> list[str]:
         if (moved and x.get("location") and x["location"] not in seen and prev.get("location") != x["location"]
                 and not x.get("continue_from")):
             out.append(f"{x['id']}: {'、'.join(names.get(w, w) for w in moved)}从 {prev['id']} 来到新地点 {x['location']}，"
-                       f"衣着和随身带的东西只有文字和定妆照 -- 要接住就写 continue_from: "
+                       f"衣着和随身带的东西不接前面片段的画面（只照文字、定妆照和这里画的参考图）-- 要接住就写 continue_from: "
                        f"\"{prev['id']}\"（这次生成会等它拍完）")
         seen.add(x.get("location"))
         for d in x.get("dialogue", []):
@@ -279,16 +280,17 @@ def notes(p: Project) -> list[str]:
                         w in raw[max(0, m.start() - 8):m.start()] for w in SCREEN_WORDS):
                     out.append(f"{x['id']}: check {field} quote “{m[1]}” against dialogue")
     from boomer.drama import stills
-    for st in stills.entries(s):
-        ready, why = stills.status(p, s, st)
+    for e in stills.entries(s):
+        ready, why = stills.status(p, s, e)
         if not ready:
-            shot = [x for x in st["shots"] if p.path("clips", f"{x}.mp4").exists()]
-            wait = [x for x in st["shots"] if x not in shot]
-            out.append(f"still {st['id']}: {why} -- " + "; ".join(
+            shot = [x for x in e["shots"] if p.path("clips", f"{x}.mp4").exists()]
+            wait = [x for x in e["shots"] if x not in shot]
+            out.append(f"{e['id']}: {why} -- " + "; ".join(
                 ([f"{', '.join(wait)} are not shot until it is accepted"] if wait else [])
-                + ([f"{', '.join(shot)} were shot without it (reshoot them once it is accepted)"] if shot else []))
-                + f" (stills {p.name}, look at stills/{st['id']}.board.jpg and stills/{st['id']}.png, then "
-                f"--ok {st['id']} or draw it again)")
+                + ([f"{', '.join(shot)} were shot without it (reshoot them once it is accepted)"] if shot else [])
+                + ([] if e["shots"] else ["the images built on it wait for it"]))
+                + f" (stills {p.name}, look at stills/{e['id']}.board.jpg and stills/{e['id']}.png, then "
+                f"--ok {e['id']} or draw it again)")
     return out
 
 

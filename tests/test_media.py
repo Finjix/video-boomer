@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 
 from boomer.drama import creative, dialogue, edit, faces, listen, look, media, render, review, upscale
 from boomer.drama.project import Project, read, write
+from tests import accept_all_images
 
 
 def ffmpeg(*args):
@@ -37,6 +38,7 @@ class MediaTest(unittest.TestCase):
         self.second = self.p.path("clips", "S02.mp4")
         write(self.p.path("brief.json"), {"aspect": "16:9", "max_seconds": 60, "sample_video": str(self.first)})
         self.shots = [{"id": "S01", "seconds": 1.5, "music": "silence", "location": "L",
+                       "keyframe_prompt": "测试间的全景，桌子在正中",
                        "dialogue": [{"who": "extra", "line": "无尽冬日"}]},
                       {"id": "S02", "seconds": 1.5, "music": "silence", "location": "L", "dialogue": []}]
         self.locations = [{"id": "L", "place": "测试间", "stage": {"marks": [{"item": "桌", "x": 0.5, "z": 0.5}]}}]
@@ -202,6 +204,7 @@ class MediaTest(unittest.TestCase):
         sample, *_ = [json.loads(v) for v in re.findall(r"```json\s+([\s\S]*?)\s+```", spec)]
         write(self.p.path("script.json"), sample)
         self.assertEqual(creative.check(self.p), [])
+        self.assertEqual(accept_all_images(self.p), ["plate-L1", "master-L1", "key-S01"])
         group = render.clip_groups(sample)[0]
         seconds, spans = render.group_timing(group["shots"])
         cut = spans[0][1]
@@ -225,9 +228,15 @@ class MediaTest(unittest.TestCase):
             prompt, uploaded = api.submit_seedance_reference.call_args.args
             self.assertIn("守夜人压低声音说", prompt)
             self.assertEqual(prompt.count(sample["shots"][0]["dialogue"][0]["line"]), 1)
-            # The first take is shown only the code-drawn staging diagram, named in the prompt.
-            self.assertEqual(uploaded, [{"id": "L1.png"}])
+            # The first take is shown the code-drawn staging diagram and its own copies of the accepted plate,
+            # staging master and opening keyframe, each named in the prompt.
+            names = lambda uploaded: [re.sub(r"\.[0-9a-f]{8}\.jpg$", ".jpg", u["id"]) for u in uploaded]
+            self.assertEqual(names(uploaded), ["L1.png", "S01-S02.still-plate-L1.jpg", "S01-S02.still-master-L1.jpg",
+                                               "S01-S02.still-key-S01.jpg"])
             self.assertIn("[图片1]是这个地点的站位示意图", prompt)
+            self.assertIn("[图片2]是这个地点的空景", prompt)
+            self.assertIn("[图片3]是这个地点的站位母版", prompt)
+            self.assertIn("[图片4]是镜头1开头的画面", prompt)
             self.assertIn("地点：木板搭的小避寒棚", prompt)
             self.assertEqual(api.submit_seedance_reference.call_args.kwargs["duration"], seconds)
             self.assertEqual(api.submit_seedance_reference.call_args.kwargs["resolution"], "720p")
@@ -241,12 +250,13 @@ class MediaTest(unittest.TestCase):
             self.assertIsNone(take["qa:S02"]["matches_script"])
             self.assertEqual(api.submit_seedance_reference.call_count, 2)
             prompt, uploaded = api.submit_seedance_reference.call_args.args
-            # The reshoot sees the staging, the end of the shot before it and its own last opening.
-            self.assertEqual(uploaded, [{"id": "L1.png"}, {"id": "S01-end.png"}, {"id": "S02.first.png"}])
-            self.assertIn("[图片2]是同一地点上一个镜头结束时的画面", prompt)
-            self.assertIn("[图片3]是这个镜头上一版的开头画面", prompt)
-            self.assertEqual(read(self.p.path("clips", "S02.refs.json"))["relay"],
-                             {"S01": render._content(self.p.path("clips", "S01.mp4"))})
+            # The reshoot (S02 has no keyframe) sees the staging, the plate and master its shot is given and its own
+            # last opening; no frame of the shot before it at the same location.
+            self.assertEqual(names(uploaded), ["L1.png", "S02.still-plate-L1.jpg", "S02.still-master-L1.jpg",
+                                               "S02.first.png"])
+            self.assertIn("[图片4]是这个镜头上一版的开头画面", prompt)
+            self.assertNotIn("上一个镜头结束时的画面", prompt)
+            self.assertEqual(read(self.p.path("clips", "S02.refs.json"))["relay"], {})
             self.assertEqual(render.stale(self.p, sample), [])
 
     def test_relay_frames_come_from_clean_moments_or_are_left_out(self):

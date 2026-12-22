@@ -47,11 +47,14 @@ class RelayTest(unittest.TestCase):
         write(self.p.path("brief.json"), {"aspect": "16:9", "max_seconds": 60})
         self.cast = [{"id": "a", "name": "甲", "look_zh": "穿棕大衣的男人"},
                      {"id": "b", "name": "乙", "look_zh": "穿白羽绒服的年轻人"}]
+        # L has no place (so no drawn plate) and nobody has a sheet: S01 and S02 have no images of their own, and
+        # S02 carries on from the end of S01.
         self.locations = [{"id": "M", "place": "营地", "stage": {"marks": [{"item": "树", "x": 0.5, "z": 0.5}]}},
-                          {"id": "L", "place": "湖边"}]
+                          {"id": "L"}]
         self.shots = [{"id": "S00", "seconds": 4, "location": "M", "shot": "全景", "cast": ["a"]},
                       {"id": "S01", "seconds": 4, "location": "L", "shot": "远景", "cast": []},
-                      {"id": "S02", "seconds": 3, "location": "L", "shot": "中景", "cast": ["a"], "solo": True}]
+                      {"id": "S02", "seconds": 3, "location": "L", "shot": "中景", "cast": ["a"], "solo": True,
+                       "continue_from": "S01"}]
         self.script()
 
     def script(self):
@@ -94,16 +97,6 @@ class RelayTest(unittest.TestCase):
 
     # ------------------------------------------------------------ docs-1: no frame when every candidate has text
 
-    def test_tries_spread_over_the_whole_list_only_for_a_middle_still(self):
-        tries = render._tries(list(range(45)), spread=True)
-        self.assertEqual(len(tries), render.RELAY_TRIES)
-        self.assertEqual(tries[:render.RELAY_FIRST], list(range(render.RELAY_FIRST)))
-        self.assertEqual(tries[-1], 44)
-        self.assertEqual(tries, sorted(set(tries)))
-        self.assertEqual(render._tries([3, 1, 2], spread=True), [3, 1, 2])
-        # an end or opening still stays next to the moment asked for: never seconds away, before the shot's change
-        self.assertEqual(render._tries(list(range(45)), spread=False), list(range(render.RELAY_TRIES)))
-
     def test_a_relay_frame_with_text_in_every_candidate_is_left_out(self):
         self.clip("S00", self.moving)
         with patch.dict(os.environ, {"VIDEO_BOOMER_VISION": "1"}), \
@@ -113,7 +106,7 @@ class RelayTest(unittest.TestCase):
             self.assertEqual(drawn.call_count, render.RELAY_TRIES)
             self.assertFalse(render.relay_path(self.p, "S00", "end").exists())
             self.assertIn("底部都有字幕", self.note("S00", "end")["why"])
-            images = [render._relay_image(self.p, self.script(), "S00", "end", "last", "M")]
+            images = [render._relay_image(self.p, self.script(), "S00", "end", "continue", "M")]
             with redirect_stdout(io.StringIO()) as out:
                 self.assertEqual(render.materialize(self.p, images), [])
             self.assertIn(f"S00: 整镜没有能接的干净画面（试抽的 {render.RELAY_TRIES} 帧底部都有字幕）", out.getvalue())
@@ -146,51 +139,52 @@ class RelayTest(unittest.TestCase):
             self.assertEqual(drawn.call_count, 1)
         self.assertEqual(self.note("S00", "end")["basis"]["vision"], True)
 
-    def test_a_clean_candidate_far_down_the_list_is_found(self):
+    def test_the_last_candidate_tried_is_still_found_and_none_further_away(self):
         clip = self.clip("S00", self.moving)
         rec = record(True)
-        times = render._moments(self.p, "S00", "mid", clip, rec)
+        times = render._moments(self.p, "S00", "end", clip, rec)
         self.assertGreater(len(times), render.RELAY_TRIES)
         with patch.dict(os.environ, {"VIDEO_BOOMER_VISION": "1"}), patch.object(render, "_record", return_value=rec), \
                 patch.object(render, "_drawn_text", side_effect=[True] * (render.RELAY_TRIES - 1) + [False]):
-            path, _ = render.relay_frame(self.p, "S00", "mid")
+            path, _ = render.relay_frame(self.p, "S00", "end")
         self.assertTrue(path.is_file())
-        self.assertEqual(self.note("S00", "mid")["t"], times[-1])
+        # an end still stays next to the moment asked for: never seconds away, before the shot's change
+        self.assertEqual(self.note("S00", "end")["t"], times[render.RELAY_TRIES - 1])
 
     # ------------------------------------------------------------ render-2: the basis of a pick
 
     def test_a_pick_is_made_again_when_the_picture_review_changes_or_the_check_failed(self):
         self.clip("S00", self.moving)
         with patch.object(render, "_record", return_value=record(False)):
-            render.relay_frame(self.p, "S00", "mid")
-        first = self.note("S00", "mid")
+            render.relay_frame(self.p, "S00", "end")
+        first = self.note("S00", "end")
         self.assertEqual((first["basis"], first["check"]), ({"vision": False, "spans": []}, "off"))
         t = first["t"]
         # detection works now and flags a subtitle over the frame that was picked blind
         seen = record(True, ("subtitle", t - 1, t + 1))
         with patch.dict(os.environ, {"VIDEO_BOOMER_VISION": "1"}), patch.object(render, "_record", return_value=seen), \
                 patch.object(render, "_drawn_text", return_value=False):
-            path, _ = render.relay_frame(self.p, "S00", "mid")
-            again = self.note("S00", "mid")
+            path, _ = render.relay_frame(self.p, "S00", "end")
+            again = self.note("S00", "end")
             self.assertTrue(path.is_file())
             self.assertFalse(t - 1.15 <= again["t"] <= t + 1.15)
             self.assertEqual((again["basis"]["vision"], again["basis"]["spans"], again["check"]),
                              (True, [[t - 1, t + 1]], "on"))
             with patch.object(render, "_pick") as pick:
-                render.relay_frame(self.p, "S00", "mid")       # same clip, same basis: kept
+                render.relay_frame(self.p, "S00", "end")       # same clip, same basis: kept
             pick.assert_not_called()
         # a text check that could not run takes the frame unchecked and is tried again next time
         doubt = record(True, ("extra", 0.0, 1.0))
         with patch.dict(os.environ, {"VIDEO_BOOMER_VISION": "1"}), patch.object(render, "_record", return_value=doubt):
             with patch.object(render, "_drawn_text", side_effect=OSError("model missing")), \
                     redirect_stdout(io.StringIO()) as out:
-                self.assertIsNotNone(render.relay_frame(self.p, "S00", "mid")[0])
-            self.assertTrue(self.note("S00", "mid")["check"].startswith("failed: OSError"))
+                self.assertIsNotNone(render.relay_frame(self.p, "S00", "end")[0])
+            self.assertTrue(self.note("S00", "end")["check"].startswith("failed: OSError"))
             self.assertIn("S00: 接力帧的字幕检查没运行（OSError: model missing）", out.getvalue())
             with patch.object(render, "_drawn_text", return_value=False) as drawn:
-                render.relay_frame(self.p, "S00", "mid")
+                render.relay_frame(self.p, "S00", "end")
             drawn.assert_called()
-            self.assertEqual(self.note("S00", "mid")["check"], "on")
+            self.assertEqual(self.note("S00", "end")["check"], "on")
 
     def test_the_note_records_the_real_picture_review(self):
         self.clip("S00", self.moving)

@@ -1,4 +1,5 @@
-"""Reference stills: asked for in the script, drawn one image at a time, accepted by the agent, then given to takes."""
+"""Drawn reference images: plates, staging and stage masters and keyframes worked out from the script, drawn one
+image at a time once what they build on is accepted, accepted by the agent, then given to takes."""
 import io
 import itertools
 import subprocess
@@ -28,11 +29,9 @@ class StillsTest(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.p = Project(Path(folder.name) / "测试")
-        sheet = picture(self.p.path("assets", "a.png"), (1536, 1024), "white")
-        write(self.p.path("brief.json"), {"aspect": "16:9", "max_seconds": 60,
-                                          "assets": [{"id": "a", "path": str(sheet)}]})
-        self.still = {"id": "tent", "prompt": "一顶小帐篷只到大人的腰，胖小伙站在旁边", "use": "帐篷的大小，人和帐篷的位置关系",
-                      "shots": ["B", "C"], "cast": ["a"]}
+        assets = [{"id": n, "path": str(picture(self.p.path("assets", f"{n}.png"), (1536, 1024), c))}
+                  for n, c in (("a", "white"), ("b", "gray"))]
+        write(self.p.path("brief.json"), {"aspect": "16:9", "max_seconds": 60, "assets": assets})
         self.write_script()
         self.api = Mock()
 
@@ -57,12 +56,24 @@ class StillsTest(unittest.TestCase):
         patch.object(render.time, "sleep").start()
         self.addCleanup(patch.stopall)
 
-    def write_script(self, **still):
-        def shot(sid):
-            return {"id": sid, "seconds": 2, "location": "L", "cast": ["a"], "video_prompt": "胖小伙走过来"}
-        script = {"title": "示例", "cast": [{"id": "a", "asset": "a", "look_zh": "胖小伙", "name": "宅男"}],
-                  "locations": [{"id": "L", "place": "雪地空地", "stage": {"marks": [{"who": "a", "x": 0.5, "z": 0.5}]}}],
-                  "shots": [shot("A"), shot("B"), shot("C")], "stills": [dict(self.still, **still)]}
+    def write_script(self, change=None, **loc):
+        """L: A (a), B (a; the tent falls in), C (a and b); M: D (a). Takes A-C and D."""
+        def shot(sid, location="L", cast=("a",), **more):
+            return {"id": sid, "seconds": 2, "location": location, "cast": list(cast), "video_prompt": "胖小伙走过来",
+                    **more}
+        script = {"title": "示例",
+                  "cast": [{"id": "a", "asset": "a", "look_zh": "胖小伙", "name": "宅男"},
+                           {"id": "b", "asset": "b", "look_zh": "瘦高个", "name": "史密斯"}],
+                  "locations": [dict({"id": "L", "place": "雪地空地，中间一顶小帐篷", "blocking": "胖小伙站在帐篷左边",
+                                      "stage": {"marks": [{"who": "a", "x": 0.4, "z": 0.5},
+                                                          {"item": "帐篷", "x": 0.6, "z": 0.5}]}}, **loc),
+                                {"id": "M", "place": "雪地摩托的车座上"}],
+                  "shots": [shot("A", keyframe_prompt="胖小伙站在帐篷边的中景，皱着眉看帐篷", shot="中景"),
+                            shot("B", changes="帐篷被压塌了", stage={"marks": [{"item": "帐篷", "h": 0.2}]}),
+                            shot("C", cast=("a", "b")),
+                            shot("D", location="M", keyframe_prompt="胖小伙坐在车座上的近景", shot="近景")]}
+        if change:
+            change(script)
         write(self.p.path("script.json"), script)
         return script
 
@@ -70,181 +81,245 @@ class StillsTest(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             return stills.generate(self.p, **kwargs)
 
-    def test_script_errors_name_the_still_and_the_field(self):
-        s = self.write_script()
-        self.assertEqual(stills.problems(s), [])
-        cases = [({"id": "a b"}, "id must be letters"), ({"use": " "}, "use must say in words"),
-                 ({"shots": []}, "shots must list"), ({"shots": ["Z"]}, "unknown shot Z"),
-                 ({"cast": ["b"]}, "unknown cast b"), ({"stills": ["later"]}, "must be a still listed before it"),
-                 ({"from": "B"}, "from B must come before every shot"), ({"from": "A@x"}, "from must be a shot id"),
-                 ({"keyframe": "x"}, "unknown field 'keyframe'"), ({"stills": 1}, "stills must be a list")]
-        for change, message in cases:
-            with self.subTest(change=change):
-                self.assertTrue(any(message in e for e in stills.problems(self.write_script(**change))),
-                                stills.problems(self.write_script(**change)))
-        s = self.write_script()
-        s["cast"][0].pop("asset")
-        self.assertTrue(any("has no character sheet" in e for e in stills.problems(s)))
-        s = self.write_script(cast=["a"] * 5)
-        self.assertTrue(any("at most 4" in e for e in stills.problems(s)))
-
     def accept(self, *ids):
         with redirect_stdout(io.StringIO()):
             return stills.accept(self.p, list(ids))
 
-    def test_a_take_is_shot_only_with_an_accepted_still_of_the_current_script(self):
+    def entry(self, sid, s=None):
+        return next(e for e in stills.entries(s or self.p.script()) if e["id"] == sid)
+
+    def draw_everything(self):
+        """Generate and accept layer by layer until every image is accepted."""
+        while True:
+            drawn = [k for k, v in self.generate().items() if not isinstance(v, Exception)
+                     and not stills.status(self.p, self.p.script(), self.entry(k))[0]]
+            if not drawn:
+                return
+            self.accept(*drawn)
+
+    def test_the_images_are_worked_out_from_the_script(self):
+        s = self.p.script()
+        got = {e["id"]: (e["kind"], e["shots"], e["cast"], e["deps"], e["diagram"]) for e in stills.entries(s)}
+        self.assertEqual(list(got), ["plate-L", "master-L", "master-L@B", "plate-M", "key-A", "key-D"])
+        self.assertEqual(got["plate-L"], ("plate", ["A", "B", "C"], [], [], False))
+        # The opening master has only the people of the shots staged from it (b comes in later), the stage master
+        # after B's change everyone of the shots after it; each is drawn over the one before.
+        self.assertEqual(got["master-L"], ("master", ["A", "B"], ["a"], ["plate-L"], ""))
+        self.assertEqual(got["master-L@B"], ("stage", ["C"], ["a", "b"], ["master-L"], "B"))
+        self.assertEqual(got["plate-M"], ("plate", ["D"], [], [], False))         # one shot: no master
+        self.assertEqual(got["key-A"], ("key", ["A"], ["a"], ["plate-L", "master-L"], False))
+        self.assertEqual(got["key-D"], ("key", ["D"], ["a"], ["plate-M"], False))
+        self.assertEqual(creative.check(self.p), [])
+        s = self.write_script(lambda s: s["shots"][1].update(cast=["a", "b"]))    # b comes in with B's change
+        self.assertEqual(self.entry("master-L", s)["cast"], ["a"])
+        self.assertEqual(self.entry("master-L@B", s)["cast"], ["a", "b"])
+        s = self.write_script(lambda s: s["shots"][3].pop("keyframe_prompt"))
+        self.assertEqual(stills.problems(s), ["D: the first shot of a take needs a keyframe_prompt (its opening frame "
+                                              "in words: size and angle, who is where doing what, the expression, what "
+                                              "is behind them)"])
+        s = self.write_script(lambda s: s.update(stills=[]))
+        self.assertIn("unknown field 'stills' (no longer used, delete it", " ".join(creative.check(self.p)))
+        s = self.write_script(place="")                       # no place: nothing to draw a plate or master from
+        self.assertEqual([e["id"] for e in stills.entries(s)], ["plate-M", "key-A", "key-D"])
+        self.assertEqual(self.entry("key-A", s)["deps"], [])
+
+    def test_who_is_in_each_state_across_changes_and_shots_with_nobody(self):
+        def shots(*rows, marks=True):
+            def change(s):
+                if not marks:
+                    s["locations"][0].pop("stage")
+                s["cast"].append({"id": "c", "look_zh": "矮个子", "name": "老王"})
+                s["shots"] = [{"id": sid, "seconds": 2, "location": "L", "cast": list(cast), "video_prompt": "走过来",
+                               **more} for sid, cast, more in rows] + [s["shots"][3]]
+            return self.write_script(change)
+
+        def got(s):
+            return {e["id"]: (e["shots"], e["cast"] + e["named"], e["deps"]) for e in stills.entries(s)
+                    if e["location"] == "L"}
+        # Changes in a row: each arrival is left out of the state before it.
+        s = shots(("A", "a", {"keyframe_prompt": "中景"}), ("B", "ab", {"changes": "史密斯进来了"}),
+                  ("C", "abc", {"changes": "老王进来了"}), ("E", "abc", {}))
+        g = got(s)
+        self.assertEqual(g["master-L"][:2], (["A", "B"], ["a"]))
+        self.assertEqual(g["master-L@B"][:2], (["C"], ["a", "b"]))
+        self.assertEqual(g["master-L@C"][:2], (["E"], ["a", "b", "c"]))
+        # A change in a shot with nobody: nobody is there at the opening, so no opening master; the first stage
+        # master is drawn over the plate with the people and their blocking.
+        s = shots(("A", "", {"changes": "墙塌了", "keyframe_prompt": "墙"}), ("B", "a", {}), ("C", "a", {}), marks=False)
+        g = got(s)
+        self.assertEqual(list(g), ["plate-L", "master-L@A", "key-A"])
+        self.assertEqual(g["master-L@A"], (["B", "C"], ["a"], ["plate-L"]))
+        self.assertEqual(g["key-A"][2], ["plate-L"])
+        prompt = stills.image_prompt(self.p, s, self.entry("master-L@A", s), [])
+        self.assertIn("站位（左右以这个主机位为准）：胖小伙站在帐篷左边", prompt)
+        self.assertNotIn("每个人的位置、朝向和姿势不变", prompt)
+        # A state seen only in a shot with nobody keeps whoever was there; that shot, and its keyframe, get the
+        # stage master of the change before it.
+        s = shots(("A", "a", {"keyframe_prompt": "中景"}), ("B", "a", {"changes": "墙塌了"}),
+                  ("C", "", {"changes": "地裂了", "keyframe_prompt": "塌了的墙"}), ("E", "a", {}))
+        g = got(s)
+        self.assertEqual(g["master-L@B"][:2], (["C"], ["a"]))
+        self.assertEqual(g["master-L@C"], (["E"], ["a"], ["master-L@B"]))
+        self.assertEqual(g["key-C"][2], ["plate-L", "master-L@B"])
+        self.assertEqual([e["id"] for e in stills.for_shots(s, [s["shots"][2]])],
+                         ["plate-L", "master-L@B", "key-C"])
+        # A location no shot is at gets no plate.
+        s = self.write_script(lambda s: s["locations"].append({"id": "X", "place": "仓库"}))
+        self.assertNotIn("plate-X", [e["id"] for e in stills.entries(s)])
+
+    def test_the_plate_is_not_said_to_give_way_to_a_stage_master_the_take_does_not_get(self):
+        s = self.write_script(lambda s: s["shots"][0].update(changes="帐篷歪了"))   # A-C, the master of A's
+        e = next(i for i in render.reference_images(self.p, s, s["shots"][:3]) if i.get("still") == "plate-L")
+        self.assertIn("以状态母版为准", e["text"])                             # change is in the take
+        s = self.write_script(lambda s: (s["shots"][2].update(cast=[]), s["shots"][1].update(cast=[]),
+                                         s["shots"][0].update(changes="帐篷歪了")))
+        e = next(i for i in render.reference_images(self.p, s, s["shots"][:3]) if i.get("still") == "plate-L")
+        self.assertIn("持久变化照镜头里写的画", e["text"])                     # one shot with people: no masters
+
+    def test_accepting_is_all_or_none_and_moved_marks_undo_a_master(self):
+        self.generate()                                       # the plates
+        with self.assertRaisesRegex(ValueError, "nothing accepted: master-L: waits for plate-L"):
+            self.accept("plate-L", "master-L")
+        self.assertFalse(stills.status(self.p, self.p.script(), self.entry("plate-L"))[0])
+        self.accept("plate-L")
+        self.generate(only=["master-L"])
+        self.accept("master-L")
+        self.write_script(lambda s: s["locations"][0]["stage"]["marks"][0].update(x=0.2))
+        self.assertEqual(stills.status(self.p, self.p.script(), self.entry("master-L"))[1],
+                         "the script or a reference image changed since it was generated: generate it again")
+
+    def test_more_than_four_people_keep_four_sheets_and_the_rest_in_words(self):
+        def crowd(s):
+            s["cast"] += [{"id": n, "look_zh": f"路人{n}"} for n in "cdef"]
+            s["shots"][2]["cast"] = list("abcdef")
+        s = self.write_script(crowd)
+        e = self.entry("master-L@B", s)
+        self.assertEqual((e["cast"], e["named"]), (["a", "b"], list("cdef")))
+        prompt = stills.image_prompt(self.p, s, e, [])
+        self.assertIn("路人c没有给定妆照，照文字画：路人c。", prompt)
+
+    def test_each_layer_waits_for_the_one_it_builds_on_to_be_accepted(self):
+        results = self.generate()
+        self.assertEqual(sorted(k for k, v in results.items() if not isinstance(v, Exception)), ["plate-L", "plate-M"])
+        self.assertIn("waits for plate-L to be accepted (plate-L: not generated yet)",
+                      str(results["master-L"]))
+        plate = next(c for c in self.api.submit_nano_banana.call_args_list if "雪地空地" in c.args[0])
+        self.assertEqual(plate.args[1], [])                                    # text to image
+        self.assertIn("这个地点的定场空镜：从主机位看过去的大全景，看得到整个场地，画面里没有人。", plate.args[0])
+        self.assertIn("地点：雪地空地，中间一顶小帐篷", plate.args[0])
+        self.assertEqual(plate.kwargs, {"aspect_ratio": "16:9", "resolution": "2K", "sample_count": 1})
+        self.assertTrue(self.p.path("review", "stills.jpg").exists())
+
+        self.accept("plate-L", "plate-M")
+        results = self.generate()
+        self.assertEqual(sorted(k for k, v in results.items() if not isinstance(v, Exception)),
+                         ["key-D", "master-L", "plate-L", "plate-M"])       # the plates are reused, not drawn again
+        self.assertEqual(self.api.submit_nano_banana.call_count, 4)
+        master = next(c.args[0] for c in self.api.submit_nano_banana.call_args_list if "站位母版：" in c.args[0])
+        self.assertIn("[图片1]是这个地点的空镜：场地、陈设、光线和色调都照这张；[图片2]是胖小伙（宅男）的定妆照", master)
+        self.assertIn("[图片3]是程序画的站位示意图", master)
+        self.assertIn("这里的每个人（胖小伙）", master)
+        self.assertIn("站位（左右以这个主机位为准）：胖小伙站在帐篷左边", master)
+
+        self.accept("master-L", "key-D")
+        self.generate()
+        self.assertEqual(self.api.submit_nano_banana.call_count, 6)          # master-L@B and key-A
+        prompts = [c.args[0] for c in self.api.submit_nano_banana.call_args_list]
+        after = next(x for x in prompts if "状态母版：" in x)
+        self.assertIn("[图片1]是这个地点在这次变化之前的样子", after)
+        self.assertIn("画出镜头B造成的持久变化，变化已经完成：帐篷被压塌了", after)
+        self.assertIn("画面里的人：胖小伙、瘦高个", after)
+        self.assertEqual(read(stills._record_path(self.p, "master-L@B"))["refs"][-1],
+                         str(stage.path(self.p, "L", "B")))                  # the diagram after the change
+        key = next(x for x in prompts if "皱着眉看帐篷" in x)
+        self.assertIn("[图片1]是这个地点的空镜", key)
+        self.assertIn("[图片2]是这个地点的站位母版", key)
+        self.assertIn("固定站位（左右以主机位为准，反打只换机位不换人的位置）：胖小伙站在帐篷左边", key)
+        self.assertIn("镜头（中景）：胖小伙站在帐篷边的中景，皱着眉看帐篷", key)
+        self.assertIn("这是一个真人电影镜头的第一帧，每个人已经在表演", key)
+
+        self.write_script(place="雪地空地，中间一顶很小的帐篷")    # a changed plate: everything built on it waits
+        s = self.p.script()
+        self.assertIn("changed since it was generated", stills.status(self.p, s, self.entry("plate-L"))[1])
+        self.assertEqual(stills.status(self.p, s, self.entry("master-L@B"))[1], "waits for master-L to be accepted (master-L: it waits for an image it builds on)")
+
+    def test_a_take_is_shot_only_when_all_its_images_are_accepted(self):
         s = self.p.script()
         stage.draw_all(self.p, s)
         take = render.clip_groups(s)[0]
-        self.assertEqual(stills.status(self.p, s, s["stills"][0]), (False, "not generated yet"))
-        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "参考照还不能用，未提交：tent"):
+        self.assertEqual(take["id"], "A-C")
+        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "参考图还不能用，未提交：plate-L"):
             render._shoot(self.p, s, take, False)
-        self.api.submit_seedance_reference.assert_not_called()
-
-        rec = self.generate()["tent"]
-        prompt = self.api.submit_nano_banana.call_args.args[0]
-        self.assertIn("[图片1]是胖小伙（宅男）的定妆照", prompt)
-        self.assertIn("地点：雪地空地", prompt)
-        self.assertIn("一顶小帐篷只到大人的腰", prompt)
-        self.assertIn("横构图（16:9）", prompt)
-        self.assertEqual(self.api.submit_nano_banana.call_args.kwargs,
-                         {"aspect_ratio": "16:9", "resolution": "2K", "sample_count": 1})
-        self.assertEqual([c.args[1] for c in self.api.upload.call_args_list], ["image-to-image"])
-        self.assertEqual(rec["content"], render._content(stills.path(self.p, "tent")))
-        self.assertTrue(Path(rec["board"]).exists())
-        self.assertIn("人脸和文字检测已关", rec["hints"][0])
-        self.assertEqual(stills.status(self.p, s, s["stills"][0]), (False, "generated, not checked yet"))
-
-        self.assertIn("the takes of B, C get it", self.accept("tent")[0])
-        self.assertEqual(stills.status(self.p, s, s["stills"][0]), (True, "checked and accepted"))
-        self.generate()                                     # the same script and references: no new generation
-        self.assertEqual(self.api.submit_nano_banana.call_count, 1)
-
+        self.draw_everything()
+        self.assertEqual(self.api.submit_nano_banana.call_count, 6)
         images = render.reference_images(self.p, s, take["shots"])
-        self.assertEqual([i["kind"] for i in images], ["sheet", "stage", "still"])
-        self.assertEqual(images[2]["text"], "参考照（镜头2、3用）：帐篷的大小，人和帐篷的位置关系照这张图，人物的长相和衣着仍以定妆照为准")
+        self.assertEqual([(i["kind"], i.get("still")) for i in images],
+                         [("sheet", None), ("sheet", None), ("stage", None), ("stage", None), ("still", "plate-L"),
+                          ("still", "master-L"), ("still", "master-L@B"), ("still", "key-A")])
+        texts = [i["text"] for i in images]
+        self.assertEqual(texts[4], "这个地点的空景：场地布局、陈设、光线和色调都照这张（只是开场的布局，后面的变化以状态母版为准）")
+        self.assertTrue(texts[5].startswith("这个地点开场时的站位母版："))
+        self.assertTrue(texts[6].startswith("镜头2之后的场景状态母版（帐篷被压塌了），镜头3起照这张："))
+        self.assertEqual(texts[7], "镜头1开头的画面：构图、景别、机位、人物的位置和神情都照这张")
         prompt = render.take_prompt(self.p, s, take["shots"], images)
-        self.assertIn("[图片3]是参考照（镜头2、3用）", prompt)
-        self.assertIn("参考照只照它说明的内容，画面质感按真实电影实拍", prompt)
+        self.assertIn("画出来的参考图（空景、母版、开头画面）是同一部片的设定", prompt)
         with redirect_stdout(io.StringIO()), patch.object(render, "split_group", return_value={}):
             render._shoot(self.p, s, take, False)
         self.api.submit_seedance_reference.assert_called_once()
-        self.assertEqual(read(self.p.path("clips", "groups", f"{take['id']}.refs.json"))["stills"],
-                         {"tent": render._content(stills.path(self.p, "tent"))})
+        used = read(self.p.path("clips", "groups", "A-C.refs.json"))["stills"]
+        self.assertEqual(sorted(used), ["key-A", "master-L", "master-L@B", "plate-L"])
+        # The other location's take runs without waiting: no relay frames from A-C.
+        self.assertEqual(render.relay_sources(s, render.clip_groups(s)[1]["shots"]), [])
+        self.assertEqual([i.get("still") for i in render.reference_images(self.p, s, render.clip_groups(s)[1]["shots"])],
+                         [None, "plate-M", "key-D"])
 
-        s = self.write_script(prompt="帐篷只到膝盖")      # a changed still: the old acceptance no longer counts
-        self.assertIn("changed since it was generated", stills.status(self.p, s, s["stills"][0])[1])
-        with self.assertRaisesRegex(ValueError, "generate it again"):
-            stills.accept(self.p, ["tent"])
-        picture(stills.path(self.p, "tent"), colour="white")       # the image is not the one generated
-        self.write_script()
-        with self.assertRaisesRegex(ValueError, "the image changed after it was generated"):
-            stills.accept(self.p, ["tent"])
-
-    def test_a_still_over_a_clip_frame_waits_for_the_clip_and_one_over_a_still_for_its_acceptance(self):
-        self.still = {"id": "prop", "prompt": "一顶橙色小帐篷", "use": "帐篷的样子", "shots": ["C"]}
-        s = self.write_script()
-        s["stills"].append({"id": "after", "prompt": "帐篷塌了", "use": "塌了以后的样子", "shots": ["C"],
-                            "stills": ["prop"], "from": "A@1"})
-        write(self.p.path("script.json"), s)
-        self.assertEqual(stills.problems(s), [])
-        results = self.generate()
-        self.assertIn("make prop usable first", str(results["after"]))
-        self.assertEqual(self.api.submit_nano_banana.call_count, 1)         # only prop
-        self.accept("prop")
-        self.assertIn("which has no clip yet", str(self.generate(only=["after"])["after"]))
-        write(self.p.path("clips", "A.mp4"), "clip of A")
-        with patch.object(render, "_grab", side_effect=lambda clip, t, dst: picture(dst, colour="black")) as grab:
-            self.generate(only=["after"])
-        self.assertEqual(grab.call_args.args[1], 1.0)
-        prompt, uploaded = self.api.submit_nano_banana.call_args.args
-        self.assertEqual(len(uploaded), 2)
-        self.assertIn("[图片1]是参考照 prop：帐篷的样子照这张", prompt)
-        self.assertIn("[图片2]是片中镜头 A 的一帧：在这张画面上改", prompt)
-        self.assertNotIn("地点：", prompt)
-        self.accept("after")
-        after = s["stills"][1]
-        self.assertTrue(stills.status(self.p, s, after)[0])
-        write(self.p.path("clips", "A.mp4"), "A shot again")                 # the frame it was drawn over is gone
-        self.assertIn("changed since", stills.status(self.p, s, after)[1])
-        write(self.p.path("clips", "A.mp4"), "clip of A")
-        self.generate(only=["prop"], force=True)                              # a redrawn still it builds on
-        self.accept("prop")
-        self.assertIn("changed since", stills.status(self.p, s, after)[1])
+    def test_a_solo_reshoot_uses_its_keyframe_and_the_old_opening_only_without_one(self):
+        s = self.p.script()
+        write(self.p.path("clips", "D.mp4"), "D")
+        write(self.p.path("clips", "C.mp4"), "C")
+        solo = render.reference_images(self.p, s, [s["shots"][3]], solo=True)
+        self.assertNotIn("opening", [i["kind"] for i in solo])
+        solo = render.reference_images(self.p, s, [s["shots"][2]], solo=True)
+        self.assertEqual(solo[-1]["kind"], "opening")
 
     def test_check_notes_and_stale_takes(self):
-        self.assertEqual(creative.check(self.p), [])
-        self.assertIn("still tent: not generated yet -- B, C are not shot until it is accepted",
+        self.assertIn("plate-L: not generated yet -- A, B, C are not shot until it is accepted",
                       " ".join(creative.notes(self.p)))
+        self.draw_everything()
         s = self.p.script()
-        self.generate()
-        self.accept("tent")
+        self.assertEqual(creative.notes(self.p), [n for n in creative.notes(self.p) if "plate-" not in n])
         for sid in "ABC":
             write(self.p.path("clips", f"{sid}.mp4"), sid)
             write(self.p.path("clips", f"{sid}.src.json"), {"group": "A-C"})
-        write(self.p.path("clips", "groups", "A-C.refs.json"),
-              {"images": [], "relay": {}, "stills": {"tent": render._content(stills.path(self.p, "tent"))}})
+        given = {e["id"]: render._content(stills.path(self.p, e["id"])) for e in stills.for_shots(s, s["shots"][:3])}
+        write(self.p.path("clips", "groups", "A-C.refs.json"), {"images": [], "relay": {}, "stills": given})
         self.assertEqual(render.stale(self.p, s), [])
-        self.generate(only=["tent"], force=True)
-        self.assertIn("A-C: 用的参考照 tent 现在不能用（generated, not checked yet）", render.stale(self.p, s)[0])
-        self.assertIn("already shot: B, C", self.accept("tent")[0])
-        self.assertEqual(render.stale(self.p, s), ["A-C: 用的是参考照 tent 的旧版（已重新生成），看是否还合适，不行就重拍"])
-        s = self.write_script(prompt="帐篷只到膝盖")      # the still the takes were shot from no longer counts
-        self.assertEqual(len(render.stale(self.p, s)), 1)
-        self.assertIn("A-C: 用的参考照 tent 现在不能用（the script or a reference image changed", render.stale(self.p, s)[0])
-        self.assertIn("B, C were shot without it", " ".join(creative.notes(self.p)))
-        self.assertNotIn("are not shot until", " ".join(creative.notes(self.p)))
-        write(self.p.path("clips", "groups", "A-C.refs.json"), {"images": [], "relay": {}, "stills": {}})
-        self.generate()
-        self.accept("tent")
-        self.assertEqual(render.stale(self.p, s), ["A-C: 拍的时候还没有参考照 tent（脚本给 B、C），看是否要重拍"])
+        self.generate(only=["key-A"], force=True)
+        self.assertIn("A-C: 用的参考图 key-A 现在不能用（generated, not checked yet）", render.stale(self.p, s)[0])
+        self.assertIn("already shot without it: A", self.accept("key-A")[0])
+        self.assertEqual(render.stale(self.p, s), ["A-C: 用的是参考图 key-A 的旧版（已重新生成），看是否还合适，不行就重拍"])
+        given.pop("master-L@B")
+        write(self.p.path("clips", "groups", "A-C.refs.json"),
+              {"images": [], "relay": {}, "stills": dict(given, **{"key-A": render._content(stills.path(self.p, "key-A"))})})
+        self.assertEqual(render.stale(self.p, s), ["A-C: 拍的时候还没有参考图 master-L@B（给 C），看是否要重拍"])
 
-    def test_a_shot_given_a_still_drawn_over_an_earlier_shot_is_never_in_that_shots_take(self):
-        self.still = {"id": "after", "prompt": "帐篷塌了", "use": "塌了以后的样子", "shots": ["C"], "from": "A@1"}
-        s = self.write_script()
-        self.assertEqual([g["id"] for g in render.clip_groups(s)], ["A-B", "C"])
-        self.assertFalse(any("能并成一条" in n for n in render.plan_notes(s, render.clip_groups(s))))  # no merging back
-        s["clip_groups"] = [["A", "B", "C"]]
-        self.assertEqual(render.group_problems(s), ["clip group ['A', 'B', 'C']: C get a still drawn over a frame of A, "
-                                                    "which must be shot first -- end the group after A"])
-        # A still built on that one waits for the same clip: B, given it, leaves A's take too.
-        s = self.write_script()
-        s["stills"].append({"id": "close", "prompt": "塌帐篷近景", "use": "塌了的样子", "shots": ["B"], "stills": ["after"]})
-        self.assertEqual(stills.problems(s), [])
-        self.assertEqual([g["id"] for g in render.clip_groups(s)], ["A", "B-C"])
-        s["clip_groups"] = [["A", "B"]]
-        self.assertIn("B get a still drawn over a frame of A", " ".join(render.group_problems(s)))
-        s.pop("clip_groups")
-        s["stills"][0]["from"] = "B"                     # B would need its own clip to be shot: never possible
-        self.assertEqual(stills.problems(s), ["still close: builds on after, drawn over a frame of B, so B must come "
-                                              "before every shot that gets it"])
-
-    def test_takes_are_not_suggested_to_merge_when_that_hands_a_still_to_other_shots(self):
-        s = self.write_script(shots=["B"])
-        s["clip_groups"] = [["A", "B"], ["C"]]
-        relay = patch.object(render, "waits_for", side_effect=lambda s, takes, g: ["A-B"] if g["id"] == "C" else [])
-        with relay:                                  # C waits for A-B, but merging would hand C the still kept to B
-            self.assertFalse(any("能并成一条" in n for n in render.plan_notes(s, render.clip_groups(s))))
-            s["stills"][0]["shots"] = ["B", "C"]          # both takes get it already
-            self.assertTrue(any("能并成一条" in n for n in render.plan_notes(s, render.clip_groups(s))))
-            s["stills"] = []
-            self.assertTrue(any("能并成一条" in n for n in render.plan_notes(s, render.clip_groups(s))))
-
-    def test_the_board_shows_every_reference_and_vertical_stills_keep_the_safe_area(self):
+    def test_the_board_shows_every_reference_and_vertical_images_keep_the_safe_area(self):
         names = ["a", "b", "c", "d"]
         colours = {"a": "red", "b": "lime", "c": "blue", "d": "yellow"}
         assets = [{"id": n, "path": str(picture(self.p.path("assets", f"{n}.png"), (1450, 816), colours[n]))}
                   for n in names]
         write(self.p.path("brief.json"), dict(self.p.brief, assets=assets, aspect="9:16"))
-        s = self.write_script(cast=names)
-        s["cast"] = [{"id": n, "asset": n, "name": n} for n in names]
-        for x in s["shots"]:
-            x["cast"] = names
-        write(self.p.path("script.json"), s)
-        self.assertEqual(stills.problems(s), [])
-        rec = self.generate()["tent"]
+
+        def four(s):
+            s["cast"] = [{"id": n, "asset": n, "name": n} for n in names]
+            s["shots"][3]["cast"] = names
+        self.write_script(four)
+        self.generate(only=["plate-M"])
+        self.accept("plate-M")
+        rec = self.generate(only=["key-D"])["key-D"]
         self.assertIn(render.VERTICAL_SAFE, self.api.submit_nano_banana.call_args.args[0])
         self.assertEqual(self.api.submit_nano_banana.call_args.kwargs["aspect_ratio"], "9:16")
+        self.assertEqual(len(self.api.submit_nano_banana.call_args.args[1]), 5)       # the plate and four sheets
         from PIL import Image
         with Image.open(rec["board"]) as board:
             seen = {board.getpixel((x, y)) for x in range(0, 1440, 16) for y in range(0, 700, 8)}
@@ -263,124 +338,139 @@ class StillsTest(unittest.TestCase):
                 patch.object(faces, "read_image", return_value=np.zeros((720, 1280, 3), np.uint8)), \
                 patch.object(faces, "gallery", return_value=({"a": []}, [])), \
                 patch.object(faces, "scan", return_value=[face]), patch.object(glyphs, "detect", return_value=boxes):
-            clues, drawn = stills.hints(self.p, self.p.script(), self.p.script()["stills"][0], Path("x.png"))
+            clues, drawn = stills.hints(self.p, self.p.script(), self.entry("key-A"), Path("x.png"))
         self.assertEqual(clues, ["可能有字 1 处（对照图上框出）：脚本没写明的字要重新生成",
                                  "人身上或身后可能有字 1 处（框出）：定妆照上就有的印花不算，看是不是乱码"])
         self.assertEqual(drawn, [[100, 400, 300, 40], [580, 250, 120, 30]])
+        stranger = dict(face, who=None, near=None, sim=0.1)
+        with patch.dict("os.environ", {"VIDEO_BOOMER_VISION": "1"}), \
+                patch.object(faces, "read_image", return_value=np.zeros((720, 1280, 3), np.uint8)), \
+                patch.object(faces, "gallery", return_value=({}, [])), \
+                patch.object(faces, "scan", return_value=[stranger]), patch.object(glyphs, "detect", return_value=[]):
+            clues, _ = stills.hints(self.p, self.p.script(), self.entry("plate-L"), Path("x.png"))
+        self.assertEqual(clues, ["画面里有 1 张脸：这张不该有人"])
 
-    def test_forced_regeneration_needs_ids_and_waits_for_the_still_it_builds_on(self):
+    def test_forced_regeneration_needs_ids_and_waits_for_the_image_it_builds_on(self):
         run = subprocess.run([sys.executable, "-m", "boomer.drama", "stills", str(self.p.dir), "--force"],
                              capture_output=True, text=True, encoding="utf-8", cwd=Path(__file__).resolve().parents[1])
         self.assertEqual(run.returncode, 2)
         self.assertIn("name them with --ids", run.stderr)
-        s = self.write_script()
-        s["stills"].append({"id": "scene", "prompt": "帐篷在雪地里", "use": "场景", "shots": ["C"], "stills": ["tent"]})
-        write(self.p.path("script.json"), s)
-        self.generate(only=["tent"])
-        self.accept("tent")
-        results = self.generate(force=True)
-        self.assertIn("drawn again in this run", str(results["scene"]))
-        self.assertEqual(self.api.submit_nano_banana.call_count, 2)     # tent twice, scene never
-        # Two levels down, and with the still in between left out of --ids: still not drawn over the old images.
-        s["stills"].append({"id": "close", "prompt": "帐篷近景", "use": "近景", "shots": ["C"], "stills": ["scene"]})
-        write(self.p.path("script.json"), s)
-        for ids in (["tent", "scene", "close"], ["tent", "close"]):
-            with self.subTest(ids=ids):
-                self.accept("tent")
-                self.generate(only=["scene"])
-                self.accept("scene")
-                calls = self.api.submit_nano_banana.call_count
-                results = self.generate(only=ids, force=True)
-                self.assertIn("drawn again in this run", str(results["close"]))
-                self.assertEqual(self.api.submit_nano_banana.call_count, calls + 1)      # tent only
+        self.draw_everything()
+        calls = self.api.submit_nano_banana.call_count
+        results = self.generate(only=["plate-L", "master-L"], force=True)
+        self.assertIn("drawn again in this run", str(results["master-L"]))
+        self.assertEqual(self.api.submit_nano_banana.call_count, calls + 1)      # plate-L only
+        # Two levels down, with the image in between left out of --ids: not drawn over the old images either.
+        self.draw_everything()
+        calls = self.api.submit_nano_banana.call_count
+        results = self.generate(only=["plate-L", "master-L@B"], force=True)
+        self.assertIn("drawn again in this run", str(results["master-L@B"]))
+        self.assertEqual(self.api.submit_nano_banana.call_count, calls + 1)
 
     def test_one_prompt_is_drawn_at_most_five_times_and_free_redownloads_do_not_count(self):
-        self.generate()
+        jobs = itertools.count(1)
+        self.api.submit_nano_banana.side_effect = lambda *a, **k: {"generation_id": f"img{next(jobs)}"}
+        self.generate(only=["plate-M"])
         for _ in range(3):                          # stopped mid-swap: the finished job is downloaded again, not paid
-            write(self.p.path("stills", "tent.json"), {})
-            self.generate()
-        picture(stills.path(self.p, "tent"), colour="white")       # an image changed by hand is drawn again too
-        self.generate()
+            write(self.p.path("stills", "plate-M.json"), {})
+            self.generate(only=["plate-M"])
+        picture(stills.path(self.p, "plate-M"), colour="white")       # an image changed by hand is drawn again too
+        self.generate(only=["plate-M"])
         self.assertEqual(self.api.submit_nano_banana.call_count, 1)
         for _ in range(stills.MAX_DRAWS - 1):
-            self.assertNotIsInstance(self.generate(only=["tent"], force=True)["tent"], Exception)
-        self.assertRegex(str(self.generate(only=["tent"], force=True)["tent"]), "已生成 5 次，未提交。别再重抽，换个做法")
+            self.assertNotIsInstance(self.generate(only=["plate-M"], force=True)["plate-M"], Exception)
+        self.assertRegex(str(self.generate(only=["plate-M"], force=True)["plate-M"]), "已画出 5 张，未提交。别再重抽，换个做法")
         self.assertEqual(self.api.submit_nano_banana.call_count, stills.MAX_DRAWS)
-        self.write_script(prompt="帐篷只到膝盖，帐篷里没有灯")      # another way of asking starts again
-        self.assertNotIsInstance(self.generate()["tent"], Exception)
+
+        def other(s):
+            s["locations"][1]["place"] = "雪地摩托的黑色车座上"          # another way of asking starts again
+        self.write_script(other)
+        self.assertNotIsInstance(self.generate(only=["plate-M"])["plate-M"], Exception)
         self.assertEqual(self.api.submit_nano_banana.call_count, stills.MAX_DRAWS + 1)
 
+    def test_generations_the_server_failed_do_not_use_up_the_draws(self):
+        jobs = itertools.count(1)
+        self.api.submit_nano_banana.side_effect = lambda *a, **k: {"generation_id": f"img{next(jobs)}"}
+        self.api.wait.side_effect = lambda gid, **k: (_ for _ in ()).throw(self.api.GenerationFailed({"generation_id": gid}))
+        self.assertIsInstance(self.generate(only=["plate-M"])["plate-M"], RuntimeError)
+        self.assertEqual(self.api.submit_nano_banana.call_count, render.LUMOS_RETRIES + 1)
+        self.assertIsNone(self.p.state().get("still-draws:plate-M"))
+        self.api.wait.side_effect = None                 # Lumos is back: the image is drawn
+        self.assertNotIsInstance(self.generate(only=["plate-M"])["plate-M"], Exception)
+        self.assertEqual(self.p.state()["still-draws:plate-M"]["n"], 1)
+
     def test_a_redraw_whose_submission_fails_once_is_still_a_new_image(self):
-        self.generate()
-        self.accept("tent")
-        old = stills.path(self.p, "tent").read_bytes()
+        self.generate(only=["plate-M"])
+        self.accept("plate-M")
+        old = stills.path(self.p, "plate-M").read_bytes()
         self.api.submit_nano_banana.side_effect = [ConnectionError("reset"), {"generation_id": "img2"}]
-        self.generate(only=["tent"], force=True)
+        self.generate(only=["plate-M"], force=True)
         self.assertEqual(self.api.submit_nano_banana.call_count, 3)
-        self.assertNotEqual(stills.path(self.p, "tent").read_bytes(), old)
+        self.assertNotEqual(stills.path(self.p, "plate-M").read_bytes(), old)
 
     def test_an_interrupted_redraw_keeps_the_old_image_and_its_acceptance(self):
-        self.generate()
-        self.accept("tent")
-        old = stills.path(self.p, "tent").read_bytes()
+        self.generate(only=["plate-M"])
+        self.accept("plate-M")
+        old = stills.path(self.p, "plate-M").read_bytes()
         self.api.wait.side_effect = RuntimeError("network error")       # every retry fails: the run gives up
-        self.assertIsInstance(self.generate(only=["tent"], force=True)["tent"], RuntimeError)
-        s = self.p.script()
-        self.assertEqual(stills.status(self.p, s, s["stills"][0]), (True, "checked and accepted"))
-        self.assertEqual(stills.path(self.p, "tent").read_bytes(), old)
+        self.assertIsInstance(self.generate(only=["plate-M"], force=True)["plate-M"], RuntimeError)
+        self.assertEqual(stills.status(self.p, self.p.script(), self.entry("plate-M")), (True, "checked and accepted"))
+        self.assertEqual(stills.path(self.p, "plate-M").read_bytes(), old)
 
     def test_a_stop_before_the_new_image_is_swapped_in_leaves_the_old_one_current(self):
-        self.generate()
-        self.accept("tent")
-        old = stills.path(self.p, "tent").read_bytes()
+        self.generate(only=["plate-M"])
+        self.accept("plate-M")
+        old = stills.path(self.p, "plate-M").read_bytes()
         with patch.object(stills, "_board", side_effect=PermissionError("board.jpg is open")):
-            self.assertIsInstance(self.generate(only=["tent"], force=True)["tent"], PermissionError)
+            self.assertIsInstance(self.generate(only=["plate-M"], force=True)["plate-M"], PermissionError)
         s = self.p.script()
-        self.assertEqual(stills.status(self.p, s, s["stills"][0]), (True, "checked and accepted"))
-        self.assertEqual(stills.path(self.p, "tent").read_bytes(), old)           # what the board shows
-        self.generate(only=["tent"], force=True)
-        self.assertNotEqual(stills.path(self.p, "tent").read_bytes(), old)
-        self.assertEqual(stills.status(self.p, s, s["stills"][0]), (False, "generated, not checked yet"))
-        self.assertEqual(sorted(x.name for x in self.p.path("stills").glob("tent.*")),
-                         ["tent.board.jpg", "tent.json", "tent.png", "tent.prompt.txt"])
+        self.assertEqual(stills.status(self.p, s, self.entry("plate-M")), (True, "checked and accepted"))
+        self.assertEqual(stills.path(self.p, "plate-M").read_bytes(), old)           # what the board shows
+        self.generate(only=["plate-M"], force=True)
+        self.assertNotEqual(stills.path(self.p, "plate-M").read_bytes(), old)
+        self.assertEqual(stills.status(self.p, s, self.entry("plate-M")), (False, "generated, not checked yet"))
+        self.assertEqual(sorted(x.name for x in self.p.path("stills").glob("plate-M.*")),
+                         ["plate-M.board.jpg", "plate-M.json", "plate-M.png", "plate-M.prompt.txt"])
 
-    def test_a_take_keeps_its_copy_of_the_still_until_a_reshoot_lands(self):
+    def test_a_take_keeps_its_copy_of_an_image_until_a_reshoot_lands(self):
         s = self.p.script()
         stage.draw_all(self.p, s)
-        take = render.clip_groups(s)[0]
-        self.generate()
-        self.accept("tent")
-        refs = self.p.path("clips", "groups", f"{take['id']}.refs.json")
-        with redirect_stdout(io.StringIO()), patch.object(render, "split_group", return_value={}):
+        take = render.clip_groups(s)[1]                              # D: plate-M and key-D
+        self.draw_everything()
+        refs = self.p.path("clips", f"{take['id']}.refs.json")
+
+        def key_copy():
+            return Path(next(i for i in read(refs)["images"] if ".still-key-D." in i))
+        with redirect_stdout(io.StringIO()):
             render._shoot(self.p, s, take, False)
-        first = Path(next(i for i in read(refs)["images"] if ".still-" in i))
+        first = key_copy()
         shot_from = first.read_bytes()
-        self.generate(only=["tent"], force=True)
-        self.accept("tent")
+        self.generate(only=["key-D"], force=True)
+        self.accept("key-D")
         self.api.submit_seedance_reference.side_effect = ValueError("reshoot cap reached")
         with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "reshoot cap"):
             render._shoot(self.p, s, take, True)
-        self.assertEqual(Path(next(i for i in read(refs)["images"] if ".still-" in i)), first)
+        self.assertEqual(key_copy(), first)
         self.assertEqual(first.read_bytes(), shot_from)          # the copy the existing take was shot from
         self.api.submit_seedance_reference.side_effect = None
-        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(PermissionError, "open in a player"), \
-                patch.object(render, "split_group", side_effect=PermissionError("B.mp4 is open in a player")):
-            render._shoot(self.p, s, take, True)              # the take came back but its shots were not replaced
-        self.assertEqual(Path(next(i for i in read(refs)["images"] if ".still-" in i)), first)
-        self.assertEqual(first.read_bytes(), shot_from)
-        with redirect_stdout(io.StringIO()), patch.object(render, "split_group", return_value={}):
+        with redirect_stdout(io.StringIO()):
             render._shoot(self.p, s, take, True)
-        now = Path(next(i for i in read(refs)["images"] if ".still-" in i))
+        now = key_copy()
         self.assertNotEqual(now, first)
-        self.assertEqual(sorted(x.name for x in now.parent.glob(f"{take['id']}.still-*")), [now.name])
+        self.assertEqual(sorted(x.name for x in now.parent.glob("D.still-key-D.*")), [now.name])
 
-    def test_ok_needs_a_generated_still(self):
+    def test_ok_needs_a_generated_image(self):
         with self.assertRaisesRegex(SystemExit, "nothing generated yet"):
-            cli._stills(Namespace(ok=["tent"], ids=None, force=False), self.p)
-        with self.assertRaisesRegex(SystemExit, "unknown stills nope"):
+            cli._stills(Namespace(ok=["plate-L"], ids=None, force=False), self.p)
+        with self.assertRaisesRegex(SystemExit, "unknown images nope"):
             cli._stills(Namespace(ok=["nope"], ids=None, force=False), self.p)
-        with self.assertRaisesRegex(SystemExit, "unknown stills: nope"):
+        with self.assertRaisesRegex(SystemExit, "unknown images: nope"):
             cli._stills(Namespace(ok=None, ids=["nope"], force=False), self.p)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            cli._stills(Namespace(ok=None, ids=None, force=False), self.p)
+        self.assertIn("master-L: 还不能生成：waits for plate-L to be accepted", out.getvalue())
+        self.assertIn("plate-L: board", out.getvalue())
 
 
 if __name__ == "__main__":

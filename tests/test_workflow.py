@@ -14,13 +14,19 @@ from unittest.mock import Mock, patch
 
 from boomer.common import DATA_ENV
 from boomer.drama import __main__ as cli
-from boomer.drama import creative, edit, faces, listen, look, media, render, stage
+from boomer.drama import creative, edit, faces, listen, look, media, render, stage, stills
 from boomer.drama.project import Project, read, version, write
+from tests import accept_all_images
 
 
 def shot(sid, line="", **fields):
     dialogue = [{"who": "extra", "line": line}] if line else []
     return dict(id=sid, seconds=2, dialogue=dialogue, **fields)
+
+
+def key(text="中景，人物站在画面中间"):
+    """A keyframe_prompt: the first shot of every take needs one."""
+    return {"keyframe_prompt": text}
 
 
 def room(*marks, **fields):
@@ -44,7 +50,8 @@ class WorkflowTest(unittest.TestCase):
 
     def test_no_creative_quota_or_review_file_required(self):
         s = {"locations": [room({"item": "桌", "x": 0.5, "z": 0.5})],
-             "shots": [shot("S01", "第一站到哪儿？", location="L"), shot("S02", location="L"), shot("S03"), shot("S04")]}
+             "shots": [shot("S01", "第一站到哪儿？", location="L", **key()), shot("S02", location="L"),
+                       shot("S03", **key()), shot("S04")]}
         write(self.script, s)
         self.assertEqual(creative.check(self.p), [])
         self.assertTrue(creative.notes(self.p))  # no brand mention, informational only
@@ -62,7 +69,8 @@ class WorkflowTest(unittest.TestCase):
             ([shot("S", location="missing")], "unknown location"),
             ([shot("S", window=0)], "window"), ([shot("S", gen_seconds=2.1)], "gen_seconds"),
             ([shot("S", cast=["nobody"])], "unknown cast"),
-            ([shot("S", keyframe_prompt="old")], "unknown field 'keyframe_prompt'"),
+            ([shot("S", keyframe_prompt=["old"])], "S: keyframe_prompt must be text"),
+            ([shot("S", prompt="old")], "unknown field 'prompt' (no longer used, delete it"),
             ([shot("S", mode="frames")], "unknown field 'mode'"),
             ([shot("S", camra="推")], "unknown field 'camra'"),
             ([shot("A", continue_from="B"), shot("B")], "continue_from 'B' must be an earlier shot"),
@@ -76,6 +84,7 @@ class WorkflowTest(unittest.TestCase):
             ({"locations": [{"id": "L", "plate_prompt": "igloo"}]}, "unknown field 'plate_prompt'"),
             ({"locations": [{"id": "L", "blocking": "门在左"}]}, "place must describe"),
             ({"cast": [{"id": "a", "look_en": "a man"}]}, "unknown field 'look_en'"),
+            ({"stills": [{"id": "tent"}]}, "script: unknown field 'stills' (no longer used, delete it"),
             ({"cover": {"title": "t", "prompt": "draw"}}, "unknown field 'prompt'"),
             ({"cover": {"subtitle": "t"}}, "title is required"),
             ({"cover": {"title": "t", "shot": "S9"}}, "unknown shot S9"),
@@ -89,7 +98,7 @@ class WorkflowTest(unittest.TestCase):
     def test_variant_keeps_story_and_music(self):
         write(self.p.path("brief.json"), dict(self.p.brief, variant_of="original"))
         s = {"locations": [room({"item": "门", "x": 0, "z": 0.5})],
-             "shots": [shot("S01", "走吧", music="epic", camera="推", location="L")]}
+             "shots": [shot("S01", "走吧", music="epic", camera="推", location="L", **key())]}
         write(self.p.path("source_script.json"), s)
         s["shots"][0].update(camera="横移", video_prompt="来到门口")
         write(self.script, s)
@@ -110,7 +119,7 @@ class WorkflowTest(unittest.TestCase):
             self.assertIn("红衣人笑着说", result)
 
     def test_one_take_lines_carry_their_time(self):
-        take = dict(shot("S01", "让一让！", camera="从左慢慢横移到右", location="L"), seconds=12)
+        take = dict(shot("S01", "让一让！", camera="从左慢慢横移到右", location="L", **key()), seconds=12)
         take["dialogue"].append({"who": "extra", "speaker": "胖婶", "line": "挤什么挤！", "at": [4, 6.5]})
         take["dialogue"][0]["at"] = [0.5, 2]
         s = {"locations": [room({"item": "门", "x": 0, "z": 0.5})], "shots": [take]}
@@ -134,18 +143,18 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(render.group_timing(groups[-1]["shots"]), (5, [(0, 5)]))
         self.assertEqual(render.group_problems(s), [])
 
-    def test_takes_get_sheets_stage_and_frames_of_earlier_takes(self):
+    def test_takes_get_sheets_stage_and_drawn_images_but_no_frames_of_earlier_takes(self):
         self.sheets("a", "b")
         s = {"cast": [{"id": "a", "asset": "a", "name": "小胖", "look_zh": "穿蓝棉袄的胖小伙"},
                       {"id": "b", "asset": "b", "name": "金少"}, {"id": "c", "name": "路人"}],
              "locations": [room({"who": "a", "x": 0.3, "z": 0.5, "facing": "b"},
                                 {"who": "b", "x": 0.7, "z": 0.5, "facing": "a"}, {"item": "门", "x": 0, "z": 0.5}),
                            {"id": "M", "place": "屋外雪地"}],
-             "shots": [shot("A", location="L", cast=["a"], shot="中景"),
+             "shots": [shot("A", location="L", cast=["a"], shot="中景", **key()),
                        shot("B", location="L", cast=["a", "b", "c"], shot="全景"),
                        shot("C", location="L", cast=["b"], shot="近景"),
-                       shot("D", location="L", cast=["a"], solo=True, shot="特写"),
-                       shot("E", location="M", shot="全景")]}
+                       shot("D", location="L", cast=["a"], solo=True, shot="特写", **key("特写，小胖的脸")),
+                       shot("E", location="M", shot="全景", **key("屋外雪地的全景，没有人"))]}
         write(self.script, s)
         self.assertEqual(creative.check(self.p), [])
         takes = render.clip_groups(s)
@@ -155,33 +164,43 @@ class WorkflowTest(unittest.TestCase):
         def listed(images):
             return [(i["kind"], i["path"].relative_to(self.p.dir).as_posix()) for i in images]
 
-        # The first take at a place: its people's sheets and the staging diagram, nothing generated.
+        # Every take at a place: its people's sheets, the staging diagram and the drawn plate, staging master and
+        # the keyframe of its first shot.
         self.assertEqual(listed(render.reference_images(self.p, s, first["shots"])),
-                         [("sheet", "assets/a.png"), ("sheet", "assets/b.png"), ("stage", "stage/L.png")])
-        # A later take there also sees the widest shot so far (most people) and the location's last shot.
+                         [("sheet", "assets/a.png"), ("sheet", "assets/b.png"), ("stage", "stage/L.png"),
+                          ("still", "stills/plate-L.png"), ("still", "stills/master-L.png"),
+                          ("still", "stills/key-A.png")])
+        # A later take there gets the same plate and master, not frames of the takes before it, so it waits for none.
         self.assertEqual(listed(render.reference_images(self.p, s, solo["shots"])),
-                         [("sheet", "assets/a.png"), ("stage", "stage/L.png"),
-                          ("relay", "clips/relay/B-mid.png"), ("relay", "clips/relay/C-end.png")])
-        # A take with nothing of its own gets the film's first shot, for the look only.
-        self.assertEqual(listed(render.reference_images(self.p, s, outside["shots"])), [("relay", "clips/relay/A-end.png")])
-        self.assertEqual([render.waits_for(s, takes, g) for g in takes], [[], ["A-C"], ["A-C"]])
+                         [("sheet", "assets/a.png"), ("stage", "stage/L.png"), ("still", "stills/plate-L.png"),
+                          ("still", "stills/master-L.png"), ("still", "stills/key-D.png")])
+        # A take with nobody in it has the plate and keyframe of its own place: no frame of the first shot for the look.
+        self.assertEqual(listed(render.reference_images(self.p, s, outside["shots"])),
+                         [("still", "stills/plate-M.png"), ("still", "stills/key-E.png")])
+        self.assertEqual([render.waits_for(s, takes, g) for g in takes], [[], [], []])
 
         prompt = render.take_prompt(self.p, s, solo["shots"])
         self.assertIn("[图片1]是穿蓝棉袄的胖小伙（小胖）的定妆照（三视图和脸部特写）", prompt)
         self.assertIn("[图片2]是这个地点的站位示意图", prompt)
         self.assertIn("画面里不出现这张图的线条", prompt)
-        self.assertIn("[图片3]是前面已经拍好的同一地点的画面", prompt)
-        self.assertIn("[图片4]是同一地点上一个镜头结束时的画面", prompt)
+        self.assertIn("[图片3]是这个地点的空景", prompt)
+        self.assertIn("[图片4]是这个地点的站位母版", prompt)
+        self.assertIn("[图片5]是这个镜头开头的画面", prompt)
+        self.assertNotIn("已经拍好的同一地点的画面", prompt)
+        self.assertNotIn("上一个镜头结束时的画面", prompt)
         self.assertIn("地点：冰屋里", prompt)
-        self.assertNotIn("关键帧", render.take_prompt(self.p, s, first["shots"]))
+        self.assertIn("[图片6]是镜头1开头的画面", render.take_prompt(self.p, s, first["shots"]))
         # someone standing at the place but not in the shot is kept out of the frame
         self.assertIn("本镜画面里只有穿蓝棉袄的胖小伙，金少在画外，不入画。", prompt)
         self.assertEqual(render.in_frame(s, s["shots"][1]), "")              # everyone there is in it
         self.assertEqual(render.in_frame(s, s["shots"][4]), "")              # no stage, nobody to keep out
-        self.assertIn("只参考画风", render.take_prompt(self.p, s, outside["shots"]))
-        # A take that names a shot to continue from gets its end frame too.
+        self.assertNotIn("只参考画风", render.take_prompt(self.p, s, outside["shots"]))
+        # A take that names a shot to continue from gets its end frame too, and waits for it.
         s["shots"][4]["continue_from"] = "B"
-        self.assertEqual(listed(render.reference_images(self.p, s, outside["shots"])), [("relay", "clips/relay/B-end.png")])
+        self.assertEqual(listed(render.reference_images(self.p, s, outside["shots"])),
+                         [("still", "stills/plate-M.png"), ("still", "stills/key-E.png"),
+                          ("relay", "clips/relay/B-end.png")])
+        self.assertEqual([render.waits_for(s, takes, g) for g in takes], [[], [], ["A-C"]])
 
     def test_lasting_changes_follow_through_diagrams_frames_and_prompts(self):
         self.sheets("a")
@@ -190,12 +209,12 @@ class WorkflowTest(unittest.TestCase):
                                 {"item": "墙", "x": 0.4, "z": 0.5, "w": 0.02, "d": 1},
                                 blocking="两道墙分三间")],
              "shots": [shot("A", location="L", cast=["a"], changes="两道墙右移，右屋只剩一半",
-                            stage={"marks": [{"item": "墙", "x": 0.7}]}),
+                            stage={"marks": [{"item": "墙", "x": 0.7}]}, **key()),
                        shot("B", location="L", cast=["a"]),
                        shot("C", location="L", cast=["a"], changes="第二道墙推到隧道口"),
-                       shot("D", location="L", cast=["a"], solo=True),
+                       shot("D", location="L", cast=["a"], solo=True, **key()),
                        shot("E", location="L", cast=["a"], changes="小胖钻进隧道",
-                            stage={"marks": [{"who": "a", "gone": True}]})]}
+                            stage={"marks": [{"who": "a", "gone": True}]}, **key())]}
         write(self.script, s)
         self.assertEqual(creative.check(self.p), [])
         a, b, c, d, e = s["shots"]
@@ -212,17 +231,23 @@ class WorkflowTest(unittest.TestCase):
         g = render.clip_groups(s)[0]
         self.assertEqual(g["id"], "A-C")
         images = render.reference_images(self.p, s, g["shots"])
-        self.assertEqual([i["path"].name for i in images], ["a.png", "L.png", "L@A.png"])
+        self.assertEqual([i["path"].name for i in images],
+                         ["a.png", "L.png", "L@A.png", "plate-L.png", "master-L.png", "master-L@A.png", "key-A.png"])
         prompt = render.take_prompt(self.p, s, g["shots"], images)
         self.assertIn("[图片3]是镜头1之后的站位示意图（两道墙右移，右屋只剩一半），镜头2起照这张", prompt)
         self.assertIn("开场站位（左右以主机位为准", prompt)
         self.assertIn("两道墙分三间", prompt)
         self.assertIn("镜头1结束时两道墙右移，右屋只剩一半，镜头2起保持。", prompt)
         self.assertIn("镜头3结束时第二道墙推到隧道口。", prompt)
-        # A later take starts from the latest state and sees the frame after the latest change.
+        self.assertIn("[图片6]是镜头1之后的场景状态母版（两道墙右移，右屋只剩一半），镜头2起照这张", prompt)
+        # A later take starts from the latest state: the latest diagram and the stage master after the latest change
+        # (C's, drawn although C moved no mark), not a frame of the take before it.
         solo = render.reference_images(self.p, s, [d])
         self.assertEqual([(i["kind"], i["path"].name) for i in solo],
-                         [("sheet", "a.png"), ("stage", "L@A.png"), ("relay", "C-end.png")])
+                         [("sheet", "a.png"), ("stage", "L@A.png"), ("still", "plate-L.png"),
+                          ("still", "master-L@C.png"), ("still", "key-D.png")])
+        self.assertIn("这个镜头之前的场景状态母版（第二道墙推到隧道口）", solo[3]["text"])
+        self.assertIn("只是开场的布局，后面的变化以状态母版为准", solo[2]["text"])
         prompt = render.take_prompt(self.p, s, [d], solo)
         self.assertIn("这段开始前已经两道墙右移，右屋只剩一半。这段开始前已经第二道墙推到隧道口。", prompt)
         self.assertIn("这里已经发生、不能复原：两道墙右移，右屋只剩一半；第二道墙推到隧道口",
@@ -241,7 +266,7 @@ class WorkflowTest(unittest.TestCase):
              "locations": [room({"who": "a", "x": 0.3, "z": 0.5}, {"who": "b", "x": 0.7, "z": 0.5},
                                 {"item": "墙", "x": 0.4, "z": 0.5})],
              "shots": [shot("A", location="L", cast=["a", "b"], changes="墙右移",
-                            stage={"marks": [{"item": "墙", "x": 0.8}]}),
+                            stage={"marks": [{"item": "墙", "x": 0.8}]}, **key()),
                        shot("B", location="L", cast=["b"], changes="小胖出门", stage={"marks": [{"who": "a", "gone": True}]}),
                        shot("C", location="L", cast=["b"])]}
         write(self.script, s)
@@ -295,9 +320,10 @@ class WorkflowTest(unittest.TestCase):
         write(self.script, s)
         self.assertFalse([n for n in creative.notes(self.p) if "新地点" in n])
         images = render.reference_images(self.p, s, [s["shots"][1]])
-        self.assertEqual([(i["kind"], i["shot"]) for i in images], [("sheet", None), ("relay", "A")])
-        self.assertIn("前面另一个地点的镜头结束时的画面：只接人物的衣着", images[1]["text"])
-        self.assertIn("背景、陈设和光线按这个地点来，不照搬", images[1]["text"])
+        self.assertEqual([(i["kind"], i.get("drawn"), i["shot"]) for i in images],
+                         [("sheet", None, None), ("still", "plate", None), ("relay", None, "A")])
+        self.assertIn("前面另一个地点的镜头结束时的画面：只接人物的衣着", images[2]["text"])
+        self.assertIn("背景、陈设和光线按这个地点来，不照搬", images[2]["text"])
         same = render.reference_images(self.p, dict(s, shots=[s["shots"][0], dict(s["shots"][2], continue_from="A")]),
                                        [dict(s["shots"][2], continue_from="A")])
         self.assertNotIn("另一个地点", " ".join(i["text"] for i in same))
@@ -313,21 +339,26 @@ class WorkflowTest(unittest.TestCase):
     def test_empty_shot_is_flagged_as_a_note_only(self):
         self.sheets("a")
         write(self.script, {"cast": [{"id": "a", "asset": "a"}], "locations": [{"id": "L", "place": "屋里"}],
-                            "shots": [shot("A", "无尽冬日", location="L", cast=["a"]), shot("B", location="L")]})
+                            "shots": [shot("A", "无尽冬日", location="L", cast=["a"], **key()), shot("B", location="L")]})
         notes = creative.notes(self.p)
         self.assertTrue(any(n.startswith("B: no cast in frame") for n in notes))
         self.assertFalse(any(n.startswith("A: no cast") for n in notes))
         self.assertEqual(creative.check(self.p), [])
 
     def test_takes_seedance_would_refuse_are_caught_by_check(self):
+        # A take with no image of its own: its first shot needs a keyframe, which is then the image it gets.
         write(self.script, {"shots": [shot("A")]})
-        self.assertIn("no reference image", " ".join(creative.check(self.p)))
-        names = [f"p{i}" for i in range(31)]
+        self.assertIn("A: the first shot of a take needs a keyframe_prompt", " ".join(creative.check(self.p)))
+        write(self.script, {"shots": [shot("A", **key())]})
+        self.assertEqual(creative.check(self.p), [])
+        s = self.p.script()
+        self.assertEqual([i.get("still") for i in render.reference_images(self.p, s, s["shots"])], ["key-A"])
+        names = [f"p{i}" for i in range(30)]                      # 30 sheets and the keyframe
         self.sheets(*names)
-        crowd = {"cast": [{"id": n, "asset": n} for n in names], "shots": [shot("A", cast=names)]}
+        crowd = {"cast": [{"id": n, "asset": n} for n in names], "shots": [shot("A", cast=names, **key())]}
         write(self.script, crowd)
         self.assertIn("31 reference images", " ".join(creative.check(self.p)))
-        crowd = dict(crowd, shots=[shot("A", cast=names[:2], video_prompt="走" * 10000)])
+        crowd = dict(crowd, shots=[shot("A", cast=names[:2], video_prompt="走" * 10000, **key())])
         write(self.script, crowd)
         self.assertIn("Seedance 2.6 takes 9999", " ".join(creative.check(self.p)))
 
@@ -373,9 +404,15 @@ class WorkflowTest(unittest.TestCase):
 
     def test_takes_given_earlier_frames_wait_for_them_and_others_do_not(self):
         s = {"locations": [room({"item": "门", "x": 0, "z": 0.5}), room({"item": "树", "x": 0.5, "z": 0.5}, id="M")],
-             "shots": [shot("A", location="L", solo=True), shot("B", location="L", solo=True),
+             "shots": [shot("A", location="L", solo=True), shot("B", location="L", solo=True, continue_from="A"),
                        shot("C", location="M")]}
         write(self.script, s)
+        # takes at one place no longer hand frames on: only B, which continues from A, waits for it
+        self.assertEqual([render.waits_for(s, render.clip_groups(s), g) for g in render.clip_groups(s)],
+                         [[], ["A"], []])
+        alone = dict(s, shots=[dict(x, continue_from=None) if x["id"] == "B" else x for x in s["shots"]])
+        self.assertEqual([render.waits_for(alone, render.clip_groups(alone), g) for g in render.clip_groups(alone)],
+                         [[], [], []])
         events, lock, calls = [], threading.Lock(), {}
 
         def take(p, s, g, force, **kw):
@@ -447,7 +484,7 @@ class WorkflowTest(unittest.TestCase):
 
     def test_every_take_stops_at_30_seconds(self):
         s = {"locations": [room({"item": "门", "x": 0, "z": 0.5})],
-             "shots": [shot("A", window=15, location="L"), shot("B", window=15, location="L")]}
+             "shots": [shot("A", window=15, location="L", **key()), shot("B", window=15, location="L")]}
         s["clip_groups"] = [["A", "B"]]
         write(self.script, s)
         self.assertEqual(creative.check(self.p), [])
@@ -455,9 +492,9 @@ class WorkflowTest(unittest.TestCase):
         write(self.script, s)
         self.assertIn("31s exceeds the 30s", " ".join(creative.check(self.p)))
         self.assertEqual(render.gen_seconds({"seconds": 30}), 30)
-        write(self.script, dict(s, clip_groups=None, shots=[shot("A", gen_seconds=30, location="L")]))
+        write(self.script, dict(s, clip_groups=None, shots=[shot("A", gen_seconds=30, location="L", **key())]))
         self.assertEqual(creative.check(self.p), [])
-        write(self.script, dict(s, clip_groups=None, shots=[shot("A", gen_seconds=31, location="L")]))
+        write(self.script, dict(s, clip_groups=None, shots=[shot("A", gen_seconds=31, location="L", **key())]))
         self.assertIn("gen_seconds", " ".join(creative.check(self.p)))
 
     def test_project_name_does_not_shadow_work_folder(self):
@@ -772,8 +809,10 @@ class GenerationTest(unittest.TestCase):
         write(self.p.path("brief.json"), {"aspect": "16:9", "assets": [{"id": "a", "path": str(sheet)}]})
         s = {"cast": [{"id": "a", "asset": "a", "look_zh": "胖小伙"}],
              "locations": [room({"who": "a", "x": 0.5, "z": 0.5})],
-             "shots": [shot("A", location="L", cast=["a"], solo=True), shot("B", location="L", cast=["a"], solo=True)]}
+             "shots": [shot("A", location="L", cast=["a"], solo=True),
+                       shot("B", location="L", cast=["a"], solo=True, continue_from="A")]}
         stage.draw_all(self.p, s)
+        self.assertEqual(accept_all_images(self.p, s), ["plate-L", "master-L"])
         write(self.p.path("clips", "A.mp4"), "clip of A")
 
         def extract(p, images):
@@ -790,15 +829,19 @@ class GenerationTest(unittest.TestCase):
         with patch.object(render, "materialize", side_effect=extract), redirect_stdout(io.StringIO()):
             render._shoot(self.p, s, render.clip_groups(s)[1], False)
         prompt, uploaded = self.api.submit_seedance_reference.call_args.args
-        self.assertEqual([c.args[1] for c in self.api.upload.call_args_list], ["image-to-video"] * 3)
-        self.assertEqual([Path(c.args[0]).name for c in self.api.upload.call_args_list], ["a.png", "L.png", "A-end.png"])
-        self.assertEqual(len(uploaded), 3)
-        self.assertIn("[图片3]是同一地点上一个镜头结束时的画面", prompt)
+        self.assertEqual([c.args[1] for c in self.api.upload.call_args_list], ["image-to-video"] * 5)
+        plate, master = (render._content(stills.path(self.p, sid)) for sid in ("plate-L", "master-L"))
+        self.assertEqual([Path(c.args[0]).name for c in self.api.upload.call_args_list],
+                         ["a.png", "L.png", f"B.still-plate-L.{plate[:8]}.jpg", f"B.still-master-L.{master[:8]}.jpg",
+                          "A-end.png"])
+        self.assertEqual(len(uploaded), 5)
+        self.assertIn("[图片5]是前面一个镜头结束时的画面：人物的衣着、手里的东西和状态照这张接上", prompt)
         self.assertEqual(self.api.submit_seedance_reference.call_args.kwargs,
                          {"duration": 4, "aspect_ratio": "16:9", "resolution": "720p"})
         self.assertEqual(self.p.path("clips", "B.prompt.txt").read_text(encoding="utf8"), prompt)
-        self.assertEqual(read(self.p.path("clips", "B.refs.json"))["relay"],
-                         {"A": render._content(self.p.path("clips", "A.mp4"))})
+        refs = read(self.p.path("clips", "B.refs.json"))
+        self.assertEqual(refs["relay"], {"A": render._content(self.p.path("clips", "A.mp4"))})
+        self.assertEqual(refs["stills"], {"plate-L": plate, "master-L": master})
 
     def test_reference_images_outside_seedance_limits_stop_before_submission(self):
         sheet = self.picture(self.p.path("assets", "a.png"), (3000, 1000))

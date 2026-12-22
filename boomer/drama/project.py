@@ -10,12 +10,15 @@ r"""A drama-ad project folder: the brief, the creative files, generated media an
                              checked version is kept as script.v<N>.json
   stage/<location>.png       staging diagrams drawn from the script (boomer.drama.stage); <location>@<shot>.png after a
                              shot's stage update
+  stills/<id>.png            reference images Nano Banana 3 draws from the script and the agent accepts
+                             (boomer.drama.stills): plate-<location>, master-<location>, master-<location>@<shot>,
+                             key-<shot>, each with its .json record, .prompt.txt and .board.jpg
   clips/<shot>.mp4           Seedance 2.6 clips at 720p (+ <shot>.audio.wav, <shot>.sheet.jpg and <shot>.qa.json for
                              listening, <shot>.look.json and <shot>.look.jpg for looking, <shot>.src.json when cut out
                              of a clip group, <shot>.prompt.txt and <shot>.refs.json when shot alone, <shot>.first.png
                              when a solo re-shoot starts from the old clip's opening)
-  clips/relay/<shot>-mid.png frames of finished shots given to later takes (relay frames): the middle (-mid) or the
-                             last moving moment (-end), each with a .json note of the clip it came from and the time
+  clips/relay/<shot>-end.png the last moving moment of a shot named in a later shot's continue_from (relay frames),
+                             each with a .json note of the clip it came from and the time
   clips/groups/              clip-group generations, their prompts, reference lists (.refs.json) and cut reports
   clips/x2/<shot>.mp4        the frames the cut uses, upscaled 2x for the 2K render (boomer.drama.upscale)
   edl.json                   edit decision list: trims and subtitles per shot (editable)

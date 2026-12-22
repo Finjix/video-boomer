@@ -12,11 +12,13 @@ from boomer.drama.project import Project, write
 
 
 def base() -> dict:
-    """Two people at one location with a door; three plain shots there."""
-    return {"cast": [{"id": "a"}, {"id": "b"}],
-            "locations": [{"id": "L", "place": "屋里", "stage": {"marks": [
-                {"who": "a", "x": 0.3, "z": 0.5}, {"item": "门", "x": 0.9, "z": 0.6}]}}],
-            "shots": [{"id": f"S0{k}", "seconds": 2, "location": "L", "cast": ["a"]} for k in (1, 2, 3)]}
+    """Two people at one location with a door; three plain shots there (one take, opening on S01's keyframe)."""
+    s = {"cast": [{"id": "a"}, {"id": "b"}],
+         "locations": [{"id": "L", "place": "屋里", "stage": {"marks": [
+             {"who": "a", "x": 0.3, "z": 0.5}, {"item": "门", "x": 0.9, "z": 0.6}]}}],
+         "shots": [{"id": f"S0{k}", "seconds": 2, "location": "L", "cast": ["a"]} for k in (1, 2, 3)]}
+    s["shots"][0]["keyframe_prompt"] = "屋里的中景，a 站在门左边看着门"
+    return s
 
 
 class ScriptChecksTest(unittest.TestCase):
@@ -81,9 +83,9 @@ class ScriptChecksTest(unittest.TestCase):
 
     def test_a_retired_field_says_to_delete_it(self):
         s = base()
-        s["shots"][0]["keyframe_prompt"] = "旧的关键帧"
-        self.assertReports(s, "S01: unknown field 'keyframe_prompt' (no longer used: stills are not drawn for every place "
-                              "and take any more; ask for one where needed in the script's stills, then delete it)")
+        s["shots"][0]["prompt"] = "旧的提示词"
+        self.assertReports(s, "S01: unknown field 'prompt' (no longer used, delete it: the plates, masters and "
+                              "keyframes are drawn from place, blocking, stage, changes and keyframe_prompt)")
 
     def test_updates_are_checked_after_the_stage_empties(self):
         s = base()
@@ -168,6 +170,7 @@ class ScriptChecksTest(unittest.TestCase):
         s["cover"] = {"title": "标题", "shot": ["S01"]}
         self.assertReports(s, "cover: unknown shot")
         s = dict(base(), clip_groups=[["S01", "S02"], {"shots": ["S03"]}])
+        s["shots"][2]["keyframe_prompt"] = "屋里的近景，a 回头"        # S03 opens a take of its own
         self.assertEqual(self.check(s), "")
 
     def test_location_marks_have_no_gone_and_need_a_place(self):

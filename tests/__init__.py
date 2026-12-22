@@ -10,3 +10,26 @@ os.environ.setdefault("VIDEO_BOOMER_VISION", "0")
 # it ends and cannot be loaded a second time, so the ones the picture review needs are loaded here once.
 import cv2  # noqa: E402,F401
 import numpy  # noqa: E402,F401
+
+
+def accept_all_images(p, s=None):
+    """Stand in for `stills NAME` and `--ok` on every drawn reference image of the script (plates, masters,
+    keyframes), layer by layer in the order they build on each other, so takes not about those images can be shot.
+    Each gets a plain picture of its own colour and an accepted record of the current script. Returns the ids."""
+    import zlib
+    from PIL import Image
+    from boomer.drama import render, stills
+    from boomer.drama.project import write
+    s = p.script() if s is None else s
+    size = (720, 1280) if p.brief.get("aspect") == "9:16" else (1280, 720)
+    ids = []
+    for e in stills.entries(s):
+        image = stills.path(p, e["id"])
+        image.parent.mkdir(parents=True, exist_ok=True)
+        tint = zlib.crc32(e["id"].encode())
+        Image.new("RGB", size, (tint & 255, tint >> 8 & 255, tint >> 16 & 255)).save(image)
+        write(stills._record_path(p, e["id"]), {"fingerprint": stills.fingerprint(p, s, e), "prompt": "",
+                                                "refs": [], "content": render._content(image), "hints": [],
+                                                "board": "", "ok": True})
+        ids.append(e["id"])
+    return ids
