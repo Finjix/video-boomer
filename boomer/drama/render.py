@@ -48,7 +48,7 @@ SHOT_RESHOOTS = 4          # forced reshoots of one shot alone that already has 
 GROUP_RESHOOTS = 2         # ... of a whole group, counted as reshoot:<group>, not on its shots: it pays for every shot again
 # Seedance 2.6 takes 4-30 s: a shot alone may use all of it, a group (auto or manual) stays within GROUP_MAX_SECONDS.
 GEN_MIN_SECONDS, GEN_MAX_SECONDS = 4, 30
-GROUP_MAX_SECONDS = 15     # a reshoot of the group pays for all of it
+GROUP_MAX_SECONDS = 20     # a reshoot of the group pays for all of it
 RESOLUTION = "720p"        # generated at 720p; the cut upscales every clip 2x (boomer.drama.upscale) to 2K
 MODEL = "seedance-2.6"     # in the take fingerprint: a changed model or resolution never resumes an old job
 MAX_IMAGES, MAX_PROMPT = 30, 9999
