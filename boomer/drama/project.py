@@ -42,6 +42,7 @@ from boomer.common import data_dir
 ROOT = Path(__file__).resolve().parents[2]
 ASSETS = ROOT / "assets"
 ASPECTS = {"16:9": (2560, 1440), "9:16": (1440, 2560)}     # 2K deliveries: 720p clips upscaled 2x
+MAX_SECONDS = 60           # no film runs longer; a brief may ask for less
 _STATE_LOCK = threading.Lock()
 
 
@@ -136,6 +137,11 @@ class Project:
     @property
     def size(self) -> tuple[int, int]:
         return ASPECTS[self.brief["aspect"]]
+
+    @property
+    def max_seconds(self) -> float:
+        """The film's length limit: the script is planned within it and a longer cut is not exported."""
+        return min(MAX_SECONDS, self.brief.get("max_seconds") or MAX_SECONDS)
 
     def script(self) -> dict:
         return read(self.path("script.json"))

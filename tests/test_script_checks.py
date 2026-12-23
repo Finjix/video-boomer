@@ -46,6 +46,20 @@ class ScriptChecksTest(unittest.TestCase):
         self.assertEqual(self.check(base()), "")
         self.assertTrue(self.print_check(base()))
 
+    def test_the_script_is_planned_within_the_length_limit(self):
+        s = base()
+        for x in s["shots"]:
+            x.update(seconds=1, dialogue=[])
+        s["shots"][0]["seconds"] = 61 - len(s["shots"])
+        self.assertNotIn("the script plans", self.check(s))                            # exactly 60 s
+        s["shots"][0]["seconds"] += 0.5
+        self.assertReports(s, "plans 60.5s, over the 60s limit")
+        s["shots"][0].update(seconds=1, dialogue=[{"who": "extra", "line": "一" * 240}])     # the lines take longer
+        self.assertReports(s, "over the 60s limit")
+        for asked, limit in ((90, 60), (30, 30)):                            # a brief may only ask for less
+            write(self.p.path("brief.json"), {"max_seconds": asked, "aspect": "16:9"})
+            self.assertEqual(self.p.max_seconds, limit)
+
     def test_an_empty_cover_is_no_cover(self):
         for cover in (None, [], "", 0):
             with self.subTest(cover=cover):

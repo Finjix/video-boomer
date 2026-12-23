@@ -229,6 +229,10 @@ def check(p: Project) -> list[str]:
             errors.append("cover: at needs shot (it counts seconds into that shot's clip)")
     errors += stage.problems(s)
     if not errors:
+        total = planned_seconds(s)
+        if total > p.max_seconds + 1e-6:
+            errors.append(f"the script plans {total:.1f}s, over the {p.max_seconds:g}s limit: cut {total - p.max_seconds:.1f}s "
+                          f"of action or lines (each shot counts its seconds, or its lines at 4 characters a second if longer)")
         errors += render.group_problems(s)
     if not errors:
         errors += stills.problems(s)
@@ -236,6 +240,12 @@ def check(p: Project) -> list[str]:
         errors += render.take_problems(p, s)
         errors += variant_problems(p)
     return errors
+
+
+def planned_seconds(s: dict) -> float:
+    """How long the script runs at its natural pace: each shot's seconds, or its lines' when they take longer."""
+    from boomer.drama import render
+    return sum(max(float(x["seconds"]), render._spoken_seconds(x)) for x in s["shots"])
 
 
 def variant_problems(p: Project) -> list[str]:
@@ -309,10 +319,6 @@ def notes(p: Project) -> list[str]:
     """Quick editing cues, never prerequisites for generation."""
     s, out = p.script(), []
     shots = s["shots"]
-    total = sum(x["seconds"] for x in shots)
-    limit = p.brief["max_seconds"]
-    if total > limit:
-        out.append(f"planned {total:g}s, target {limit:g}s before checking the actual cut")
     names = {c["id"]: c.get("name") or c["id"] for c in s.get("cast", [])}
     seen = set()
     for k, x in enumerate(shots):

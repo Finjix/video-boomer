@@ -211,6 +211,12 @@ class CutTest(unittest.TestCase):
         self.assertIn("edl.json 未改", out.getvalue())
         self.assertEqual(p.path("edl.json").read_bytes(), plan)
         self.assertEqual(mp4.read_bytes(), video)
+        # nor is a cut over the length limit exported, not even as a draft
+        with patch.object(edit, "total_seconds", return_value=60.5), redirect_stdout(io.StringIO()) as out:
+            self.assertFalse(cli._final(Namespace(rebuild=True, unreviewed=True, no_review=True), p))
+        self.assertIn("超过 60s 上限，不导出", out.getvalue())
+        self.assertEqual(p.path("edl.json").read_bytes(), plan)
+        self.assertEqual(mp4.read_bytes(), video)
         # `edl` moves edl.json ahead of the MP4: the review and the final listen stay with the exported cut
         with redirect_stdout(io.StringIO()):
             planned = edit.build_edl(p)

@@ -63,7 +63,7 @@ def metrics(p: Project, edl: dict, video: Path) -> dict:
     quiet = [(a, b) for a, b in zip(*edges) if b - a >= QUIET]
     group = [x for x in rows if x["cast_in_frame"] >= 2]
     rates = [x["cps"] for x in rows if x["cps"]]
-    return {"duration": round(total, 2), "limit": p.brief["max_seconds"], "within_limit": total <= p.brief["max_seconds"],
+    return {"duration": round(total, 2), "limit": p.max_seconds, "within_limit": total <= p.max_seconds,
             "lufs": mix.get("input_i"), "true_peak": mix.get("input_tp"),
             "shots": len(rows), "avg_shot": round(sum(x["seconds"] for x in rows) / max(1, len(rows)), 2),
             "first_line": round(lines[0][0], 1) if lines else None,

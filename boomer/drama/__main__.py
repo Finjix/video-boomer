@@ -45,7 +45,7 @@ from pathlib import Path
 
 from boomer.common import DATA_ENV, data_dir, use_data_dir
 from boomer.drama import creative, dialogue, edit, listen, look, media, render, review, stage, stills, takes
-from boomer.drama.project import Project, collect_assets, read, write
+from boomer.drama.project import MAX_SECONDS, Project, collect_assets, read, write
 
 MULTI = ("check", "qa", "cover", "edl", "final", "review")
 
@@ -109,6 +109,11 @@ def _final(a, p: Project) -> bool:
     missing = edit.unreviewed(edl)
     if missing and not a.unreviewed:
         print(f"final: 还没审完：{'、'.join(missing)}。listen / look 之后用 note 记录；要先出一版草稿看，加 --unreviewed"
+              + (f"（edl.json 未改：{'; '.join(reasons)}）" if reasons else ""))
+        return False
+    total = edit.total_seconds(edl)
+    if total > p.max_seconds + 1e-6:
+        print(f"final: 成片 {total:.1f}s，超过 {p.max_seconds:g}s 上限，不导出。在 review/edl_overrides.json 里剪短，或删减脚本内容"
               + (f"（edl.json 未改：{'; '.join(reasons)}）" if reasons else ""))
         return False
     if missing:
@@ -347,7 +352,7 @@ def main() -> None:
     new.add_argument("--direction", required=True, help="file or text: outline / plan / direction")
     new.add_argument("--sample-video"); new.add_argument("--sample-script")
     new.add_argument("--assets", nargs="*", default=[]); new.add_argument("--aspect", choices=("16:9", "9:16"), default="16:9")
-    new.add_argument("--max-seconds", type=int, default=60); new.add_argument("--notes")
+    new.add_argument("--max-seconds", type=int, default=MAX_SECONDS, help=f"at most {MAX_SECONDS}"); new.add_argument("--notes")
     va = add("variant"); va.add_argument("source"); va.add_argument("name")
     va.add_argument("--aspect", choices=("16:9", "9:16"), required=True)
     for name in ("analyze", "groups"):
@@ -387,6 +392,8 @@ def main() -> None:
     pk.add_argument("version", nargs="?", type=int, help="put this version back (default: list them)")
     g = add("note"); g.add_argument("name"); g.add_argument("observations", help="JSON text or a .json file")
     a = ap.parse_args()
+    if a.cmd == "new" and not 0 < a.max_seconds <= MAX_SECONDS:
+        ap.error(f"--max-seconds goes up to {MAX_SECONDS}")
     if a.cmd == "clips" and a.fresh and not a.shots:
         ap.error("clips --fresh is for a reshoot: name the --shots")
     if a.cmd == "clips" and (a.force or a.solo) and not a.shots:

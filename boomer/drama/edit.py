@@ -3,7 +3,7 @@
 EDL rows: {"id", "clip", "source" (the clip version the row was timed on), "in", "out" (source seconds), "speed"
 (pitch kept; includes the global FINAL_SPEED), "shot_speed" (the shot's own speed before FINAL_SPEED), "subs" (source
 seconds), "music"}. `final` rebuilds the EDL when a clip, a listening or picture record, review/edl_overrides.json, the script or the
-music library changed since, and does not export a cut with
+music library changed since, and does not export a cut over the length limit or with
 shots nobody has listened to or looked at, nor write its EDL (`--unreviewed` exports one anyway, to see a draft).
 The render keeps the EDL it exported as final/edl.json: the final review and `listen --final` read that copy.
 A shot lasts frames(r) / FPS s on the timeline; every timeline computation goes through `frames()` so picture, sound,
@@ -394,7 +394,7 @@ def total_seconds(edl: dict) -> float:
 def _fit(p: Project, edl: dict, keep: set = frozenset()) -> None:
     """Keep the cut under the limit: speed dialogue up further (to MAX_SPEED at most), then shorten silent shots, then tails.
     Shots in `keep` (reviewer overrides) are left alone."""
-    limit = p.brief["max_seconds"]
+    limit = p.max_seconds
     over = total_seconds(edl) - limit
     if over <= 0:
         return
@@ -418,7 +418,8 @@ def _fit(p: Project, edl: dict, keep: set = frozenset()) -> None:
             if new_out < r["out"]:          # only ever shorten: a floor past the current out-point must not lengthen it
                 r["out"] = _q(new_out)
     if total_seconds(edl) > limit:
-        print(f"warning: cut is {total_seconds(edl):.1f}s, over the {limit:.1f}s limit; trim edl.json by hand")
+        print(f"warning: cut is {total_seconds(edl):.1f}s, over the {limit:.1f}s limit and cannot be exported; drop or "
+              f"shorten shots in review/edl_overrides.json, or cut the script")
 
 
 def bgm_dir(p: Project) -> Path:
