@@ -14,7 +14,8 @@
 
 Each image is drawn once (one image per generation), then judged by the agent on its board (the image under its
 references, with clues from the faces against the character sheets and drawn text) and accepted (`stills NAME --ok
-ID`) or drawn again. An image that builds on another (a master on its plate, a keyframe on its master) waits until
+ID`), edited (`--edit`: one flaw changed, the rest kept) or drawn again, MAX_REDRAWS times at most; then the best of
+its kept versions is picked (`pick NAME ID N`). An image that builds on another (a master on its plate, a keyframe on its master) waits until
 that one is accepted, and a take is shot only once every image it gets is accepted and still matches the script.
 The staging diagrams (boomer.drama.stage) and the cover (a frame of the cut) are not generated.
 
@@ -34,7 +35,7 @@ from boomer.drama.project import Project, read, write
 
 MODEL = "nano-banana-3"            # in the fingerprint: another model never reuses an old image
 RESOLUTION = "2K"                  # about 2700x1500 at 16:9 (2720x1530 and 2752x1536 seen); the takes get a JPEG copy
-MAX_DRAWS = 5                      # generations of one image from the same prompt and references: then change them
+MAX_REDRAWS = 4                    # redraws and edits of one image, whatever its prompt: then the best version is picked
 MAX_CAST = 4                       # character sheets per image: Nano Banana keeps at most 4 people consistent
 PHOTO = ("真实摄影的电影剧照，像用电影摄影机实拍的一帧：自然的皮肤质感和真实的材质细节，干净、不油腻，不过度锐化、不磨皮，"
          "没有塑料感、CG 感、噪点和脏污的色块。")
@@ -241,12 +242,14 @@ def _sources(p: Project, s: dict, e: dict) -> list[dict]:
         c = cast[who]
         sheet = p.asset_path(c["asset"])
         out.append({"path": sheet, "kind": "sheet", "part": render._content(sheet), "label": f"{c.get('name') or who}定妆照",
+                    "names": [c.get("name"), c.get("look_zh")],
                     "text": f"{names[who]}（{c.get('name') or who}）的定妆照：脸、发型、体型和衣着照这张；定妆照里的排版、"
                             "文字说明、表情小图和手上拿的东西不要画进来"})
     for x in s.get("props", []):
         if x["id"] in e["props"]:
             image = prop_image(p, x)
             out.append({"path": image, "kind": "prop", "part": render._content(image), "label": f"{x['name']}道具图",
+                        "names": [x["name"]],
                         "text": f"道具「{x['name']}」的样子：画面里有它时，样式、颜色、材质和新旧照这张，是同一件；"
                                 "大小、位置和角度按下面写的来，不照搬这张图的背景和排列，下面没写到就不画"})
     if e["diagram"] is not False:
@@ -331,6 +334,17 @@ def image_prompt(p: Project, s: dict, e: dict, refs: list[dict]) -> str:
         lines.append(f"画面风格：{s['style']}")
     lines.append(f"{'横' if aspect == '16:9' else '竖'}构图（{aspect}）。{render.SCALE}{render.NO_TEXT}"
                  + (render.VERTICAL_SAFE if aspect == "9:16" else ""))     # the takes copy the image's composition
+    return "\n".join(lines)
+
+
+def edit_prompt(e: dict, change: str, refs: list[dict]) -> str:
+    """The prompt of a local edit; `refs` starts with the image being edited."""
+    lines = ["[图片1]是要修改的原图。只改下面写的地方，其余都和[图片1]一样：机位、构图、场地，每个人的位置、姿势、脸和衣着，"
+             "道具、光线和色调都不变，不重新取景，不添加别的东西。",
+             f"修改：{change.strip()}"]
+    if refs[1:]:
+        lines.append("；".join(f"[图片{n}]是{r['text']}" for n, r in enumerate(refs[1:], 2)) + "。这些图只用来画对要改的地方。")
+    lines.append((PROP_PHOTO if e["kind"] == "prop" else PHOTO) + render.NO_TEXT)
     return "\n".join(lines)
 
 
@@ -484,8 +498,66 @@ def _replace(src: Path, dst: Path) -> Path:
             time.sleep(0.25)
 
 
-def generate_one(p: Project, s: dict, e: dict, force: bool = False) -> dict:
-    """Generate (or reuse) one image, check it and draw its board. Returns the record."""
+def versions(p: Project, sid: str) -> dict[int, Path]:
+    """{N: the kept image}, oldest first (stills/versions/<id>/v<N>/, with its record, prompt and board)."""
+    found = p.path("stills", "versions", sid).glob(f"v*/{sid}.png")
+    return dict(sorted((int(f.parent.name[1:]), f) for f in found if f.parent.name[1:].isdigit()))
+
+
+def keep(p: Project, sid: str) -> int | None:
+    """Keep the current image as a version (once per content). Returns its number, None without an image."""
+    image = path(p, sid)
+    if not image.exists():
+        return None
+    content, kept = render._content(image), versions(p, sid)
+    for n, f in kept.items():
+        if render._content(f) == content:
+            return n
+    n = max(kept, default=0) + 1
+    folder = p.path("stills", "versions", sid, f"v{n}")
+    folder.mkdir(parents=True, exist_ok=True)
+    rec = read(_record_path(p, sid), {})
+    if rec.get("content") == content:       # else changed by hand: its record, prompt and board are not this image's
+        write(folder / f"{sid}.json", rec)
+        for name in (f"{sid}.prompt.txt", f"{sid}.board.jpg"):
+            if p.path("stills", name).exists():
+                shutil.copy2(p.path("stills", name), folder / name)
+    tmp = folder / "image.tmp"              # the image last: a version without one was never finished
+    shutil.copy2(image, tmp)
+    _replace(tmp, folder / image.name)
+    return n
+
+
+def pick(p: Project, sid: str, n: int) -> None:
+    """Use version `n`, looked at and chosen as the best, for the script as it is now: put back and accepted."""
+    s = p.script()
+    e = next(e for e in entries(s) if e["id"] == sid)
+    fp = fingerprint(p, s, e)               # NotReady while an image it builds on is not accepted
+    keep(p, sid)
+    kept = versions(p, sid)
+    if n not in kept:
+        raise ValueError(f"{sid}: no version {n} (kept: {', '.join(map(str, kept)) or 'none'})")
+    folder = kept[n].parent
+    rec = read(folder / f"{sid}.json", {})
+    write(_record_path(p, sid), {})         # stopped part way through the swap, nothing reads as current
+    for name in (f"{sid}.prompt.txt", f"{sid}.board.jpg"):
+        p.path("stills", name).unlink(missing_ok=True)
+        if (folder / name).exists():
+            shutil.copy2(folder / name, p.path("stills", name))
+    tmp = p.path("stills", f"{sid}.pick.png")
+    shutil.copy2(kept[n], tmp)
+    image = _replace(tmp, path(p, sid))
+    write(_record_path(p, sid), {"hints": [], "board": str(p.path("stills", f"{sid}.board.jpg")), **rec,
+                                 "fingerprint": fp, "content": render._content(image), "ok": True})
+    try:
+        contact_sheet(p, s)
+    except OSError as error:                # the pick stands; only the side-by-side sheet is stale
+        render._log(f"{p.name}: review/stills.jpg not updated ({error})")
+
+
+def generate_one(p: Project, s: dict, e: dict, force: bool = False, change: str | None = None) -> dict:
+    """Generate (or reuse) one image, or make the local edit `change` to the current one; check it and draw its board.
+    Returns the record."""
     from lumos_api import lumos
     refs = _sources(p, s, e)
     fp = fingerprint(p, s, e, refs)
@@ -493,41 +565,58 @@ def generate_one(p: Project, s: dict, e: dict, force: bool = False) -> dict:
     rec = read(rec_path, {})
     folder = p.path("stills")
     folder.mkdir(parents=True, exist_ok=True)
-    if not force and rec.get("fingerprint") == fp and rec.get("content") and path(p, e["id"]).exists() \
+    if not force and not change and rec.get("fingerprint") == fp and rec.get("content") and path(p, e["id"]).exists() \
             and render._content(path(p, e["id"])) == rec["content"]:
         render._log(f"{p.name} {e['id']}: reusing the image")
         return rec
-    prompt = image_prompt(p, s, e, refs)
-    write(folder / f"{e['id']}.prompt.txt", prompt)
+    built_on = {dep: render._content(path(p, dep)) for dep in e["deps"]}
+    job_fp = fp
+    if change:
+        n = keep(p, e["id"])
+        if n is None:
+            raise ValueError(f"{e['id']}: 还没有图，没法局部编辑：先 stills {p.name} --ids {e['id']} 画一张")
+        source = versions(p, e["id"])[n]        # the kept copy: the current image is replaced by the edit
+        refs = [{"path": source, "part": render._content(source), "label": f"修改前 v{n}"}] \
+            + [r for r in refs if any(name and name in change for name in r.get("names", []))]
+        prompt = edit_prompt(e, change, refs)
+        job_fp = render._fingerprint(MODEL, RESOLUTION, _aspect(p, e), prompt, *(r["part"] for r in refs))
+    else:
+        prompt = image_prompt(p, s, e, refs)
     key = f"still-draws:{e['id']}"
 
     def drawn() -> dict:
+        """The images drawn so far, counted afresh once an image this one builds on was replaced (that is no fault
+        of this one); a changed prompt goes on counting."""
         state = p.state().get(key) or {}
-        return state if state.get("fingerprint") == fp else {"fingerprint": fp, "n": 0, "jobs": []}
+        before = state.get("deps", {})
+        fresh = any(before.get(dep, content) != content for dep, content in built_on.items())
+        return {"deps": {**before, **built_on}, "n": 0 if fresh else state.get("n", 0), "jobs": state.get("jobs", [])}
 
     def submit():
-        if drawn()["n"] >= MAX_DRAWS:
-            raise ValueError(f"{e['id']}: 同样的提示词和参考图已画出 {MAX_DRAWS} 张，未提交。别再重抽，换个做法：改脚本里它来自的"
-                             "文字（place、blocking、changes 或 keyframe_prompt：换说法、写明不要什么）、少放几个人，"
-                             "或者把难画的东西改由动作表现。")
+        if drawn()["n"] > MAX_REDRAWS:          # the first image and its redraws
+            raise ValueError(f"{e['id']} 已返工 {MAX_REDRAWS} 次，达到上限，未提交。用 pick {p.name} {e['id']} 列出各版，"
+                             f"对比后用 pick {p.name} {e['id']} <版本> 选最好的一版。")
         uploaded = [render._upload(r["path"], "image-to-image") for r in refs]
         return lumos.submit_nano_banana(prompt, uploaded, aspect_ratio=_aspect(p, e), resolution=RESOLUTION,
                                         sample_count=1)
 
     # The new image and its board are made under staging names: until they are swapped in, the old record, board and
     # image (and whether it was accepted) stay as they were.
-    staged = render._wait_download(p, f"still:{e['id']}", submit, folder / f"{e['id']}.new.png", fingerprint=fp,
-                                   reroll=force)
+    staged = render._wait_download(p, f"still:{e['id']}", submit, folder / f"{e['id']}.new.png", fingerprint=job_fp,
+                                   reroll=force or bool(change))
     job = (p.state().get(f"still:{e['id']}") or {}).get("generation_id")
     count = drawn()                          # images that came back, not submissions the server failed
     if job not in count["jobs"]:
-        p.remember(key, {"fingerprint": fp, "n": count["n"] + 1, "jobs": (count["jobs"] + [job])[-MAX_DRAWS:]})
+        p.remember(key, {**count, "n": count["n"] + 1, "jobs": (count["jobs"] + [job])[-MAX_REDRAWS - 1:]})
     clues, boxes = hints(p, s, e, staged)
     board = _board(p, e, refs, staged, clues, boxes, folder / f"{e['id']}.board.new.jpg")
+    keep(p, e["id"])                                # the image it replaces
     write(rec_path, {})                             # stopped part way through the swap, nothing reads as current
     image = _replace(staged, path(p, e["id"]))
     board = _replace(board, folder / f"{e['id']}.board.jpg")
-    rec = {"fingerprint": fp, "prompt": str(folder / f"{e['id']}.prompt.txt"), "refs": [str(r["path"]) for r in refs],
+    write(folder / f"{e['id']}.prompt.txt", prompt)
+    edits = [*rec.get("edits", []), change] if change else []
+    rec = {"fingerprint": fp, "edits": edits, "prompt": str(folder / f"{e['id']}.prompt.txt"), "refs": [str(r["path"]) for r in refs],
            "content": render._content(image), "hints": clues, "board": str(board), "ok": False}
     write(rec_path, rec)
     return rec
@@ -557,6 +646,19 @@ def generate(p: Project, only: list[str] | None = None, force: bool = False) -> 
             results[e["id"]] = error
     with cf.ThreadPoolExecutor(max_workers=max(1, len(chosen))) as pool:
         results.update(render._gather({pool.submit(generate_one, p, s, e, force): e["id"] for e in chosen}))
+    try:
+        contact_sheet(p, s)
+    except OSError as error:                # what was drawn is still reported
+        render._log(f"{p.name}: review/stills.jpg not updated ({error})")
+    return results
+
+
+def edit(p: Project, sid: str, change: str) -> dict:
+    """Make one local edit to an image. {sid: record or Exception}, as generate."""
+    s = p.script()
+    e = next(e for e in entries(s) if e["id"] == sid)
+    with cf.ThreadPoolExecutor(max_workers=1) as pool:
+        results = render._gather({pool.submit(generate_one, p, s, e, change=change): sid})
     try:
         contact_sheet(p, s)
     except OSError as error:                # what was drawn is still reported

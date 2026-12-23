@@ -7,10 +7,10 @@
   variant SRC NAME --aspect 16:9    copy the story and music for reframing
   groups NAME               each take: length, shot timing, counts of sheets / diagrams / drawn images / relay frames, the
                             takes it waits for, how long the waiting chain is, takes that could merge, stale references
-  stills NAME [--ids ID ...] [--force] | --ok ID ...
+  stills NAME [--ids ID ...] [--force] | --ids ID --edit TEXT_OR_FILE | --ok ID ...
                             draw the reference images (Nano Banana 3): props, plates, staging and stage masters, keyframes,
                             each one image with a board and clues, once what it builds on is accepted; looked at and
-                            accepted (--ok), it is what the takes of its shots get
+                            accepted (--ok), it is what the takes of its shots get; --edit changes one flaw and keeps the rest
   clips NAME... [--shots ID ...] [--force] [--solo] [--fresh] [--no-qa] [--workers N]
                             shoot by take, split and prepare each shot for listening and looking
   qa NAME... [--shots ID ...] [--force] [--workers N]   local audio, sheets, picture hints and subtitle timing drafts
@@ -19,7 +19,8 @@
   look NAME... [--shots ID ...] [--force]    each take's checklist, picture hints and boards; faces, places and props
                             across shots (review/people.jpg, review/places.jpg)
   note NAME JSON_OR_FILE    record what was heard and seen (clips/<shot>.qa.json, clips/<shot>.look.json)
-  pick NAME SHOT [N]        list the versions of a reshot shot with their verdicts, or put version N back as its clip
+  pick NAME SHOT [N]        list the versions of a reshot shot with their verdicts, or put version N back as its clip;
+                            with an image id (key-S01), the same for a redrawn reference image (N is also accepted)
   cover NAME...             preview the cover: a frame of the cut with the title (final/cover.jpg)
   edl NAME...               edit from dialogue timings and review/edl_overrides.json
   final NAME... [--rebuild] [--unreviewed] [--no-review]  render, then export review material
@@ -220,6 +221,24 @@ def _pick(p: Project, sid: str, n: int | None) -> None:
               + (f"  {'；'.join(issues)}" if issues else "") + f"  {clip}")
 
 
+def _pick_still(p: Project, sid: str, n: int | None) -> None:
+    """List a reference image's versions, or put version `n` back and accept it."""
+    try:
+        if n is not None:
+            stills.pick(p, sid, n)
+        current = stills.keep(p, sid)
+    except ValueError as error:
+        raise SystemExit(f"error: {error}") from None
+    if current is None:
+        raise SystemExit(f"error: {sid} has no image yet")
+    for k, image in stills.versions(p, sid).items():
+        rec = read(image.with_suffix(".json"), {})
+        notes = [*(f"局部编辑：{x}" for x in rec.get("edits", [])[-1:]), *rec.get("hints", [])]
+        print(f"{'*' if k == current else ' '} {sid} v{k}  {'；'.join(notes) or '没有自动提示'}  {image}")
+    if n is not None:
+        print(f"{sid}: v{n} is used and accepted")
+
+
 def _stills(a, p: Project) -> None:
     """Generate the reference images that can be drawn now (all at once) or accept looked-at ones."""
     s = p.script()
@@ -236,7 +255,7 @@ def _stills(a, p: Project) -> None:
         problems = creative.check(p)
         if problems:
             raise SystemExit(f"{p.name}: fix the script first (python -m boomer.drama check):\n  " + "\n  ".join(problems))
-        results = stills.generate(p, a.ids, force=a.force)
+        results = stills.edit(p, a.ids[0], _text(a.edit)) if a.edit else stills.generate(p, a.ids, force=a.force)
     except ValueError as error:
         raise SystemExit(f"error: {error}") from None
     s = p.script()
@@ -250,8 +269,8 @@ def _stills(a, p: Project) -> None:
         print(f"{sid}: board {rec['board']}")
         print(f"  {stills.path(p, sid)}  {'；'.join(rec['hints']) or '没有自动提示'}" + ("（已认可）" if ready else ""))
         if not ready:
-            print(f"  看对照图和原图：能用就 stills {p.name} --ok {sid}；不能用就改脚本里它来自的文字再生成，"
-                  f"或 stills {p.name} --ids {sid} --force 重新生成")
+            print(f"  看对照图和原图：能用就 stills {p.name} --ok {sid}；局部问题用 stills {p.name} --ids {sid} "
+                  f"--edit \"改什么\"；整体不对就改脚本里它来自的文字再生成，或加 --force 重新生成")
     for sid, why in waiting.items():
         print(f"{sid}: 还不能生成：{why}")
     if p.path("review", "stills.jpg").exists():
@@ -364,6 +383,7 @@ def main() -> None:
         add(name).add_argument("name")
     st = add("stills"); st.add_argument("name"); st.add_argument("--ids", nargs="+", help="only these images (prop-sled, plate-L1, master-L1, master-L1@S07, key-S01)")
     st.add_argument("--force", action="store_true", help="draw the image again even if it matches the script")
+    st.add_argument("--edit", metavar="TEXT_OR_FILE", help="change only this in the image named with --ids, keep the rest")
     st.add_argument("--ok", nargs="+", metavar="ID", help="the image was looked at and is good enough for its takes")
     for name in ("check", "cover", "edl"):
         add(name).add_argument("names", nargs="+")
@@ -393,7 +413,7 @@ def main() -> None:
     li.add_argument("--final", action="store_true", help="each shot of the exported mix, beside its subtitles")
     li.add_argument("--range", nargs=2, type=float, metavar=("START", "END"), help="a stretch, in seconds")
     li.add_argument("--source", default="final", help="for --range: final (timeline), sample or a shot id")
-    pk = add("pick"); pk.add_argument("name"); pk.add_argument("shot")
+    pk = add("pick"); pk.add_argument("name"); pk.add_argument("shot", help="a shot, or a reference image (key-S01)")
     pk.add_argument("version", nargs="?", type=int, help="put this version back (default: list them)")
     g = add("note"); g.add_argument("name"); g.add_argument("observations", help="JSON text or a .json file")
     a = ap.parse_args()
@@ -403,8 +423,10 @@ def main() -> None:
         ap.error("clips --fresh is for a reshoot: name the --shots")
     if a.cmd == "clips" and (a.force or a.solo) and not a.shots:
         ap.error("clips --force / --solo re-shoots (and pays for) every group: name them with --shots")
-    if a.cmd == "stills" and a.ok and (a.ids or a.force):
-        ap.error("stills --ok accepts images already drawn: run it without --ids / --force")
+    if a.cmd == "stills" and a.ok and (a.ids or a.force or a.edit):
+        ap.error("stills --ok accepts images already drawn: run it without --ids / --force / --edit")
+    if a.cmd == "stills" and a.edit is not None and (len(a.ids or []) != 1 or a.force or not a.edit.strip()):
+        ap.error("stills --edit changes one image: say what to change, name it with --ids, without --force")
     if a.cmd == "stills" and a.force and not a.ids:
         ap.error("stills --force draws (and pays for) every image again: name them with --ids")
     _work_folder(a)
@@ -454,7 +476,9 @@ def main() -> None:
         _stills(a, p)
 
     elif a.cmd == "pick":
-        _pick(p, a.shot, a.version)
+        s = p.script()
+        image = a.shot not in {x["id"] for x in s.get("shots", [])} and a.shot in {e["id"] for e in stills.entries(s)}
+        (_pick_still if image else _pick)(p, a.shot, a.version)
 
     elif a.cmd == "note":
         try:

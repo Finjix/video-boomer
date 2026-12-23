@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 from argparse import Namespace
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -80,6 +80,10 @@ class StillsTest(unittest.TestCase):
     def generate(self, **kwargs):
         with redirect_stdout(io.StringIO()):
             return stills.generate(self.p, **kwargs)
+
+    def edit(self, sid, change):
+        with redirect_stdout(io.StringIO()):
+            return stills.edit(self.p, sid, change)
 
     def accept(self, *ids):
         with redirect_stdout(io.StringIO()):
@@ -367,7 +371,7 @@ class StillsTest(unittest.TestCase):
         self.assertIn("drawn again in this run", str(results["master-L@B"]))
         self.assertEqual(self.api.submit_nano_banana.call_count, calls + 1)
 
-    def test_one_prompt_is_drawn_at_most_five_times_and_free_redownloads_do_not_count(self):
+    def test_an_image_is_redrawn_at_most_four_times_and_free_redownloads_do_not_count(self):
         jobs = itertools.count(1)
         self.api.submit_nano_banana.side_effect = lambda *a, **k: {"generation_id": f"img{next(jobs)}"}
         self.generate(only=["plate-M"])
@@ -377,16 +381,76 @@ class StillsTest(unittest.TestCase):
         picture(stills.path(self.p, "plate-M"), colour="white")       # an image changed by hand is drawn again too
         self.generate(only=["plate-M"])
         self.assertEqual(self.api.submit_nano_banana.call_count, 1)
-        for _ in range(stills.MAX_DRAWS - 1):
+        for _ in range(stills.MAX_REDRAWS):
             self.assertNotIsInstance(self.generate(only=["plate-M"], force=True)["plate-M"], Exception)
-        self.assertRegex(str(self.generate(only=["plate-M"], force=True)["plate-M"]), "已画出 5 张，未提交。别再重抽，换个做法")
-        self.assertEqual(self.api.submit_nano_banana.call_count, stills.MAX_DRAWS)
+        self.assertRegex(str(self.generate(only=["plate-M"], force=True)["plate-M"]), "已返工 4 次，达到上限，未提交。用 pick")
+        self.assertEqual(self.api.submit_nano_banana.call_count, stills.MAX_REDRAWS + 1)
 
         def other(s):
-            s["locations"][1]["place"] = "雪地摩托的黑色车座上"          # another way of asking starts again
+            s["locations"][1]["place"] = "雪地摩托的黑色车座上"          # another way of asking goes on counting
         self.write_script(other)
-        self.assertNotIsInstance(self.generate(only=["plate-M"])["plate-M"], Exception)
-        self.assertEqual(self.api.submit_nano_banana.call_count, stills.MAX_DRAWS + 1)
+        self.assertIn("达到上限", str(self.generate(only=["plate-M"])["plate-M"]))
+        self.assertIn("达到上限", str(self.edit("plate-M", "去掉车灯")["plate-M"]))
+        self.assertEqual(self.api.submit_nano_banana.call_count, stills.MAX_REDRAWS + 1)
+        # The best version is picked instead, and holds for the script as it is now.
+        first = stills.versions(self.p, "plate-M")[2].read_bytes()
+        with redirect_stdout(io.StringIO()) as out:
+            cli._pick_still(self.p, "plate-M", 2)
+        self.assertIn("* plate-M v2", out.getvalue())
+        self.assertEqual(stills.path(self.p, "plate-M").read_bytes(), first)
+        self.assertEqual(stills.status(self.p, self.p.script(), self.entry("plate-M")), (True, "checked and accepted"))
+        self.assertNotIsInstance(self.generate(only=["key-D"])["key-D"], Exception)
+        with self.assertRaisesRegex(ValueError, "no version 99"):
+            stills.pick(self.p, "plate-M", 99)
+
+    def test_the_count_starts_again_when_an_image_it_builds_on_is_replaced(self):
+        jobs = itertools.count(1)
+        self.api.submit_nano_banana.side_effect = lambda *a, **k: {"generation_id": f"img{next(jobs)}"}
+        self.generate(only=["plate-M"])
+        self.accept("plate-M")
+        self.generate(only=["key-D"])
+        self.generate(only=["key-D"], force=True)
+        self.assertEqual(self.p.state()["still-draws:key-D"]["n"], 2)
+        self.generate(only=["plate-M"], force=True)
+        with self.assertRaises(stills.NotReady):            # not picked over an image still to be checked
+            stills.pick(self.p, "key-D", 1)
+        self.accept("plate-M")
+        self.generate(only=["key-D"])
+        self.assertEqual(self.p.state()["still-draws:key-D"]["n"], 1)
+
+    def test_an_edit_changes_the_current_image_and_counts_as_a_redraw(self):
+        jobs = itertools.count(1)
+        self.api.submit_nano_banana.side_effect = lambda *a, **k: {"generation_id": f"img{next(jobs)}"}
+        self.assertIn("还没有图", str(self.edit("plate-M", "去掉车灯")["plate-M"]))
+        self.generate(only=["plate-M"])
+        self.accept("plate-M")
+        self.generate(only=["key-D"])
+        self.accept("key-D")
+        old = stills.path(self.p, "key-D").read_bytes()
+        self.api.upload.reset_mock()
+        rec = self.edit("key-D", "宅男的帽子改成红色")["key-D"]
+        prompt, images = self.api.submit_nano_banana.call_args.args
+        self.assertIn("修改：宅男的帽子改成红色", prompt)
+        self.assertIn("[图片2]是胖小伙（宅男）的定妆照", prompt)            # named in the change; the plate is not given
+        self.assertEqual(len(images), 2)
+        self.assertEqual(stills.versions(self.p, "key-D")[1].read_bytes(), old)
+        self.assertNotEqual(stills.path(self.p, "key-D").read_bytes(), old)
+        self.assertEqual(rec["edits"], ["宅男的帽子改成红色"])
+        self.assertEqual(stills.status(self.p, self.p.script(), self.entry("key-D")), (False, "generated, not checked yet"))
+        self.assertEqual(self.p.state()["still-draws:key-D"]["n"], 2)
+        calls = self.api.submit_nano_banana.call_count
+        self.generate(only=["key-D"])                       # the edited image is the script's: reused
+        self.assertEqual(self.api.submit_nano_banana.call_count, calls)
+        self.edit("key-D", "背景里的人去掉")
+        self.assertEqual(len(self.api.submit_nano_banana.call_args.args[1]), 1)
+
+    def test_edit_names_one_image(self):
+        for args in (["--edit", "去掉车灯"], ["--ids", "a", "b", "--edit", "x"], ["--ids", "a", "--edit", "x", "--force"]):
+            with patch.object(sys, "argv", ["drama", "stills", "x", *args]), redirect_stderr(io.TextIOWrapper(io.BytesIO(), encoding="utf-8")) as err, \
+                    redirect_stdout(io.TextIOWrapper(io.BytesIO(), encoding="utf-8")):
+                self.assertRaises(SystemExit, cli.main)
+            err.seek(0)
+            self.assertIn("--edit changes one image", err.read())
 
     def test_generations_the_server_failed_do_not_use_up_the_draws(self):
         jobs = itertools.count(1)
@@ -461,14 +525,14 @@ class StillsTest(unittest.TestCase):
 
     def test_ok_needs_a_generated_image(self):
         with self.assertRaisesRegex(SystemExit, "nothing generated yet"):
-            cli._stills(Namespace(ok=["plate-L"], ids=None, force=False), self.p)
+            cli._stills(Namespace(ok=["plate-L"], ids=None, force=False, edit=None), self.p)
         with self.assertRaisesRegex(SystemExit, "unknown images nope"):
-            cli._stills(Namespace(ok=["nope"], ids=None, force=False), self.p)
+            cli._stills(Namespace(ok=["nope"], ids=None, force=False, edit=None), self.p)
         with self.assertRaisesRegex(SystemExit, "unknown images: nope"):
-            cli._stills(Namespace(ok=None, ids=["nope"], force=False), self.p)
+            cli._stills(Namespace(ok=None, ids=["nope"], force=False, edit=None), self.p)
         out = io.StringIO()
         with redirect_stdout(out):
-            cli._stills(Namespace(ok=None, ids=None, force=False), self.p)
+            cli._stills(Namespace(ok=None, ids=None, force=False, edit=None), self.p)
         self.assertIn("master-L: 还不能生成：waits for plate-L to be accepted", out.getvalue())
         self.assertIn("plate-L: board", out.getvalue())
 
