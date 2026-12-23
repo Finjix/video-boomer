@@ -9,7 +9,7 @@ from pathlib import Path
 from boomer.drama import creative, edit, media
 from boomer.drama.project import Project, write
 
-FAST_CPS = 9.0         # over the seconds actually spoken: a normal line at 1.2x measures 6-9
+FAST_CPS = 9.0         # over the seconds actually spoken: normal lines measured 6-9 when the film played at 1.2x
 FAST_SUB_CPS = 8.0
 QUIET = 6.0            # seconds of the film with no line: long enough to say so
 SAME_FACE = 0.45       # faces either side of a cut this alike are one person ...

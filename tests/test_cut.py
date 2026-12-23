@@ -194,13 +194,17 @@ class CutTest(unittest.TestCase):
         p = self.project([silent("S01"), silent("S02")])
         row = lambda sid, out: {"id": sid, "in": 0.0, "out": out, "speed": edit.FINAL_SPEED, "subs": []}
         edl = {"cover_frame": True, "shots": [row("S01", 30.0), row("S02", 30.0)]}
-        self.assertEqual((edit.natural_seconds(edl), edit.over_limit(p, edl)), (60.0, 0))     # 60 s is allowed
+        self.assertAlmostEqual(edit.natural_seconds(edl), 60)
+        self.assertEqual(edit.over_limit(p, edl), 0)                # 60 s is allowed
         edit._fit(p, edl)
         self.assertEqual([r["out"] for r in edl["shots"]], [30.0, 30.0])
-        edl["shots"][1]["out"] = 33.0                               # 52.5 s on the timeline, 63 s before the speed-up
-        self.assertAlmostEqual(edit.over_limit(p, edl), 2.5)
+        edl["shots"][1]["out"] = 33.0                               # 63 s before the speed-up
+        self.assertAlmostEqual(edit.over_limit(p, edl), 3 / edit.FINAL_SPEED)
         edit._fit(p, edl)
-        self.assertLessEqual(edit.over_limit(p, edl), 0)
+        self.assertEqual(edit.over_limit(p, edl), 0)
+        edl["shots"][1]["out"] += 60 - edit.natural_seconds(edl) + 0.01      # a part of a frame over still comes off
+        edit._fit(p, edl)
+        self.assertEqual(edit.over_limit(p, edl), 0)
         self.assertGreater(edit.natural_seconds(edl), 59.8)
 
     def test_the_review_reads_the_edl_the_export_was_cut_from(self):

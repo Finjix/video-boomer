@@ -305,5 +305,5 @@ class LocalReviewTest(unittest.TestCase):
     def test_keep_and_speed_override_survive_rebuild(self):
         write(self.p.path("review", "edl_overrides.json"), {"S01": {"keep": [0, 2.75], "speed": 1.05}})
         row = edit.build_edl(self.p)["shots"][0]
-        self.assertEqual((row["in"], row["speed"]), (0, 1.26))
+        self.assertEqual((row["in"], row["speed"]), (0, round(1.05 * edit.FINAL_SPEED, 4)))
         self.assertGreaterEqual(row["out"], 2.75)

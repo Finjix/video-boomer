@@ -44,9 +44,9 @@ DIALOGUE_LUFS = -16.0
 AMBIENT_LUFS = -26.0           # shots without lines: their wind/room sound stays a bed under the music
 BGM_GAIN_DB = -9.0             # music bed ~10 dB under dialogue, ducked further while someone speaks
 TARGET_LUFS, TARGET_TP = -12.0, -1.5
-FINAL_SPEED = 1.2              # the whole cut plays at 1.2x (picture and dialogue, pitch kept; music keeps its tempo)
+FINAL_SPEED = 1.1              # the whole cut plays at 1.1x (picture and dialogue, pitch kept; music keeps its tempo)
 TARGET_CPS = 4.8               # characters per second of dialogue, excluding gaps between lines
-                               # before FINAL_SPEED, i.e. ~5.8 c/s heard; generated speech runs ~4-5 c/s
+                               # before FINAL_SPEED, i.e. ~5.3 c/s heard; generated speech runs ~4-5 c/s
 MAX_SPEED = 1.55               # automatic speed ceiling, including FINAL_SPEED
 POST = 0.25                    # at least this much after the voice dies away before a cut (when the clip has it)
 TAIL_KEEP = 2.5                # the generated clip is used as it is, from its first moving frame: a dialogue shot only
@@ -308,7 +308,7 @@ def _digest(value) -> str:
 
 def inputs(p: Project) -> dict:
     """What the cut is built from, as short digests: each shot's clip, listening record and picture verdict, the
-    overrides, the script and the music library."""
+    overrides, the script, the music library and the global speed."""
     def file(path: Path):
         return version(path) if path.exists() else None
 
@@ -323,7 +323,8 @@ def inputs(p: Project) -> dict:
                                   {k: seen.get(k) for k in ("source", "picture_ok", "picture_issues")},
                                   look.spans(seen, ("subtitle",)), *([chars] if chars else [])])
     return {"shots": shots, "overrides": file(p.path("review", "edl_overrides.json")),
-            "script": _digest(p.script()), "music": file(bgm_dir(p) / "library.json")}
+            "script": _digest(p.script()), "music": file(bgm_dir(p) / "library.json"),
+            "speed": FINAL_SPEED}
 
 
 def off_subtitles(sid: str, a: float, b: float, spans: list[tuple[float, float]], voice: list | None) -> tuple[float, float]:
@@ -341,7 +342,7 @@ def off_subtitles(sid: str, a: float, b: float, spans: list[tuple[float, float]]
 
 def stale_reasons(p: Project, edl: dict) -> list[str]:
     """Why edl.json no longer matches the project: a clip, a listening record or a picture verdict changed since it
-    was built, or the overrides, the script (shots, cover) or the music library."""
+    was built, or the overrides, the script (shots, cover), the music library or the global speed."""
     old, now = edl.get("inputs") or {}, inputs(p)
     out = []
     for sid, digest in now["shots"].items():
@@ -351,7 +352,7 @@ def stale_reasons(p: Project, edl: dict) -> list[str]:
             new = not rows or not clip.exists() or rows[0].get("source") != version(clip)
             out.append(f"{sid} {'换了片段' if new else '的听审或看片记录变了'}")
     for key, label in (("overrides", "review/edl_overrides.json 改了"), ("script", "script.json 改了"),
-                       ("music", "配乐库改了")):
+                       ("music", "配乐库改了"), ("speed", "全片倍速改了")):
         if old.get(key) != now[key]:
             out.append(label)
     return out
@@ -393,12 +394,13 @@ def total_seconds(edl: dict) -> float:
 
 def natural_seconds(edl: dict) -> float:
     """The cut's length before the global FINAL_SPEED (without the cover frame): what the length limit is for."""
-    return sum(frames(r) for r in edl["shots"]) * FINAL_SPEED / FPS
+    return sum((r["out"] - r["in"]) / r.get("speed", 1.0) for r in edl["shots"]) * FINAL_SPEED
 
 
 def over_limit(p: Project, edl: dict) -> float:
-    """Timeline seconds the cut must lose to be within the length limit (0 or less: it is)."""
-    return round((natural_seconds(edl) - p.max_seconds) / FINAL_SPEED, 6)
+    """Timeline seconds the cut must lose to be within the length limit, at least a frame (0: it is within)."""
+    over = (natural_seconds(edl) - p.max_seconds) / FINAL_SPEED
+    return max(over, 1 / FPS) if over > 1e-3 else 0.0
 
 
 def _fit(p: Project, edl: dict, keep: set = frozenset()) -> None:
