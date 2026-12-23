@@ -136,10 +136,10 @@ class WorkflowTest(unittest.TestCase):
                 self.assertIn("dialogue at", " ".join(creative.check(self.p)))
 
     def test_group_plan_does_not_shorten_long_dialogue(self):
-        s = {"shots": [shot("A", "一" * 28), shot("B", window=22), shot("C"), shot("D", solo=True, gen_seconds=5)]}
+        s = {"shots": [shot("A", "一" * 28), shot("B", window=7), shot("C"), shot("D", solo=True, gen_seconds=5)]}
         groups = render.clip_groups(s)
         self.assertEqual([g["id"] for g in groups], ["A-B", "C", "D"])
-        self.assertEqual(render.group_timing(groups[0]["shots"])[0], 30)
+        self.assertEqual(render.group_timing(groups[0]["shots"])[0], 15)
         self.assertEqual(render.group_timing(groups[-1]["shots"]), (5, [(0, 5)]))
         self.assertEqual(render.group_problems(s), [])
 
@@ -482,15 +482,15 @@ class WorkflowTest(unittest.TestCase):
             with self.subTest(plan=plan):
                 self.assertTrue(render.group_problems(dict(s, clip_groups=plan)))
 
-    def test_every_take_stops_at_30_seconds(self):
+    def test_groups_stop_at_15_seconds_and_single_shots_at_30(self):
         s = {"locations": [room({"item": "门", "x": 0, "z": 0.5})],
-             "shots": [shot("A", window=15, location="L", **key()), shot("B", window=15, location="L")]}
+             "shots": [shot("A", window=7.5, location="L", **key()), shot("B", window=7.5, location="L")]}
         s["clip_groups"] = [["A", "B"]]
         write(self.script, s)
         self.assertEqual(creative.check(self.p), [])
-        s["shots"][1]["window"] = 16
+        s["shots"][1]["window"] = 8.5
         write(self.script, s)
-        self.assertIn("31s exceeds the 30s", " ".join(creative.check(self.p)))
+        self.assertIn("16s exceeds the 15s", " ".join(creative.check(self.p)))
         self.assertEqual(render.gen_seconds({"seconds": 30}), 30)
         write(self.script, dict(s, clip_groups=None, shots=[shot("A", gen_seconds=30, location="L", **key())]))
         self.assertEqual(creative.check(self.p), [])

@@ -46,9 +46,9 @@ LUMOS_POLL_SOURCE = 20     # ... of a take whose frames later takes wait for
 LUMOS_TIMEOUT_RETRIES = 4  # independent of other failures
 SHOT_RESHOOTS = 4          # forced reshoots of one shot alone that already has a clip, counted in state.json as reshoot:<shot>
 GROUP_RESHOOTS = 2         # ... of a whole group, counted as reshoot:<group>, not on its shots: it pays for every shot again
-# Seedance 2.6 takes 4-30 s, so every take of the pipeline -- auto group, manual group or solo -- is 4-30 s.
+# Seedance 2.6 takes 4-30 s: a shot alone may use all of it, a group (auto or manual) stays within GROUP_MAX_SECONDS.
 GEN_MIN_SECONDS, GEN_MAX_SECONDS = 4, 30
-GROUP_MAX_SECONDS = 30
+GROUP_MAX_SECONDS = 15     # a reshoot of the group pays for all of it
 RESOLUTION = "720p"        # generated at 720p; the cut upscales every clip 2x (boomer.drama.upscale) to 2K
 MODEL = "seedance-2.6"     # in the take fingerprint: a changed model or resolution never resumes an old job
 MAX_IMAGES, MAX_PROMPT = 30, 9999
@@ -771,8 +771,9 @@ def group_problems(s: dict) -> list[str]:
         total, _ = group_timing(g["shots"])
         if len({x.get("location") for x in g["shots"]}) > 1:
             problems.append(f"clip group {g['id']}: more than one location")
-        if total > GEN_MAX_SECONDS:
-            problems.append(f"clip group {g['id']}: {total}s exceeds the {GEN_MAX_SECONDS}s generation limit")
+        limit = GROUP_MAX_SECONDS if len(g["shots"]) > 1 else GEN_MAX_SECONDS
+        if total > limit:
+            problems.append(f"clip group {g['id']}: {total}s exceeds the {limit}s limit")
     return problems
 
 
@@ -818,7 +819,7 @@ def plan_notes(s: dict, takes: list[dict]) -> list[str]:
         shots = a["shots"] + b["shots"]
         alone = [x for x in shots if x.get("solo") or one_take(x)]
         if (not alone and len({x.get("location") for x in shots}) == 1
-                and group_timing(shots)[0] <= GEN_MAX_SECONDS and b["id"] in depth and a["id"] in waits_for(s, takes, b)):
+                and group_timing(shots)[0] <= GROUP_MAX_SECONDS and b["id"] in depth and a["id"] in waits_for(s, takes, b)):
             out.append(f"{a['id']} 和 {b['id']} 同一地点，合起来 {group_timing(shots)[0]}s，能并成一条（少等一轮）")
     return out
 
@@ -1077,7 +1078,7 @@ def _shoot(p: Project, s: dict, g: dict, force: bool, poll: float = LUMOS_POLL, 
         if reworked and p.state().get(counter, 0) >= limit:
             raise ValueError(f"{g['id']} 已{'单镜' if solo else '整组'}返工 {limit} 次，达到上限，未提交。"
                              + (f"用 pick {p.name} {g['id']} 列出各版，选最好的一版。" if solo else
-                                f"有问题的镜头用 --solo 单拍，或用 pick {p.name} <镜号> 逐镜选最好的一版。"))
+                                f"满 {GEN_MIN_SECONDS} 秒的镜头用 --solo 单拍，其余用 pick {p.name} <镜号> 逐镜选最好的一版。"))
         uploaded = [_upload(r, "image-to-video") for r in refs]
         return lumos.submit_seedance_reference(prompt, uploaded, duration=seconds, aspect_ratio=aspect,
                                                resolution=RESOLUTION)
