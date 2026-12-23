@@ -18,7 +18,7 @@ from boomer.drama.project import Project, read, version, write
 
 GAP = dialogue.GAP
 EDGE = 0.05             # a word this close to a final-cut slice's edge may be clipped or belong to the next shot
-PICTURE = {"picture_ok", "picture_issues", "seen"}
+PICTURE = {"picture_ok", "picture_issues", "seen", "scale"}
 OFF_TIME = 0.5          # a recorded line this far from where it was heard is pointed out
 PITCH_JUMP = 1.35       # a speaker this much higher or lower than in their other shots (three or more) is pointed out
 align_lines = dialogue.align_lines
@@ -284,7 +284,9 @@ def note(p: Project, observations: dict) -> None:
         "times": [[start, end], ...] or "asr"       the scripted lines at these times / at the heard times
         "text_checked": true                        with lines whose words are neither the script's nor what was heard
       picture_ok (true / false), picture_issues (what is wrong in the picture; required with false) and
-      seen (the cast ids counted in the picture; required to pass a shot of several people)
+      seen (the cast ids counted in the picture; required to pass a shot of several people) and
+      scale ({prop id: metres judged against the people in the picture, or null}; required to pass a shot of people
+      with a prop that has a size, and the film's shots must agree)
     in clips/<shot>.qa.json and clips/<shot>.look.json. A take must have been heard (`listen`, when it has sound)
     and shown by `look` (for picture fields) in its current version. `true` does not clear picture issues already
     recorded for the take: say {"picture_ok": true} for that. Every entry is checked before any is written."""
@@ -309,14 +311,15 @@ def note(p: Project, observations: dict) -> None:
         if picture.get("picture_ok") is True and "picture_issues" not in picture:
             picture["picture_issues"] = []
         sound = _sound(p, shots[sid], update) if update else None
-        if picture:
-            look.checked(p, sid, picture)
         checked.append((sid, sound, picture))
+    pictures = {sid: picture for sid, _, picture in checked if picture}
+    for sid, picture in pictures.items():
+        look.checked(p, sid, picture, pictures)
     for sid, sound, picture in checked:          # nothing is written unless every entry is right
         if sound:
             write(*sound)
         if picture:
-            look.note(p, sid, picture)
+            look.note(p, sid, picture, pictures)
         qa = read(p.path("clips", f"{sid}.qa.json"), {})
         if sound and qa.get("lines"):
             for doubt in _doubts(qa["lines"], read(_asr_file(p, sid), {})):

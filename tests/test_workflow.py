@@ -136,10 +136,10 @@ class WorkflowTest(unittest.TestCase):
                 self.assertIn("dialogue at", " ".join(creative.check(self.p)))
 
     def test_group_plan_does_not_shorten_long_dialogue(self):
-        s = {"shots": [shot("A", "一" * 28), shot("B", window=12), shot("C"), shot("D", solo=True, gen_seconds=5)]}
+        s = {"shots": [shot("A", "一" * 28), shot("B", window=7), shot("C"), shot("D", solo=True, gen_seconds=5)]}
         groups = render.clip_groups(s)
         self.assertEqual([g["id"] for g in groups], ["A-B", "C", "D"])
-        self.assertEqual(render.group_timing(groups[0]["shots"])[0], 20)
+        self.assertEqual(render.group_timing(groups[0]["shots"])[0], 15)
         self.assertEqual(render.group_timing(groups[-1]["shots"]), (5, [(0, 5)]))
         self.assertEqual(render.group_problems(s), [])
 
@@ -180,16 +180,16 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual([render.waits_for(s, takes, g) for g in takes], [[], [], []])
 
         prompt = render.take_prompt(self.p, s, solo["shots"])
-        self.assertIn("[图片1]是穿蓝棉袄的胖小伙（小胖）的定妆照（三视图和脸部特写）", prompt)
-        self.assertIn("[图片2]是这个地点的站位示意图", prompt)
+        self.assertIn("图1是穿蓝棉袄的胖小伙（小胖）的定妆照（三视图和脸部特写）", prompt)
+        self.assertIn("图2是这个地点的站位示意图", prompt)
         self.assertIn("画面里不出现这张图的线条", prompt)
-        self.assertIn("[图片3]是这个地点的空景", prompt)
-        self.assertIn("[图片4]是这个地点的站位母版", prompt)
-        self.assertIn("[图片5]是这个镜头开头的画面", prompt)
+        self.assertIn("图3是这个地点的空景", prompt)
+        self.assertIn("图4是这个地点的站位母版", prompt)
+        self.assertIn("图5是这个镜头开头的画面", prompt)
         self.assertNotIn("已经拍好的同一地点的画面", prompt)
         self.assertNotIn("上一个镜头结束时的画面", prompt)
         self.assertIn("地点：冰屋里", prompt)
-        self.assertIn("[图片6]是镜头1开头的画面", render.take_prompt(self.p, s, first["shots"]))
+        self.assertIn("图6是镜头1开头的画面", render.take_prompt(self.p, s, first["shots"]))
         # someone standing at the place but not in the shot is kept out of the frame
         self.assertIn("本镜画面里只有穿蓝棉袄的胖小伙，金少在画外，不入画。", prompt)
         self.assertEqual(render.in_frame(s, s["shots"][1]), "")              # everyone there is in it
@@ -234,12 +234,12 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual([i["path"].name for i in images],
                          ["a.png", "L.png", "L@A.png", "plate-L.png", "master-L.png", "master-L@A.png", "key-A.png"])
         prompt = render.take_prompt(self.p, s, g["shots"], images)
-        self.assertIn("[图片3]是镜头1之后的站位示意图（两道墙右移，右屋只剩一半），镜头2起照这张", prompt)
+        self.assertIn("图3是镜头1之后的站位示意图（两道墙右移，右屋只剩一半），镜头2起照这张", prompt)
         self.assertIn("开场站位（左右以主机位为准", prompt)
         self.assertIn("两道墙分三间", prompt)
         self.assertIn("镜头1结束时两道墙右移，右屋只剩一半，镜头2起保持。", prompt)
         self.assertIn("镜头3结束时第二道墙推到隧道口。", prompt)
-        self.assertIn("[图片6]是镜头1之后的场景状态母版（两道墙右移，右屋只剩一半），镜头2起照这张", prompt)
+        self.assertIn("图6是镜头1之后的场景状态母版（两道墙右移，右屋只剩一半），镜头2起照这张", prompt)
         # A later take starts from the latest state: the latest diagram and the stage master after the latest change
         # (C's, drawn although C moved no mark), not a frame of the take before it.
         solo = render.reference_images(self.p, s, [d])
@@ -345,7 +345,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertFalse(any(n.startswith("A: no cast") for n in notes))
         self.assertEqual(creative.check(self.p), [])
 
-    def test_takes_seedance_would_refuse_are_caught_by_check(self):
+    def test_takes_magi_would_refuse_are_caught_by_check(self):
         # A take with no image of its own: its first shot needs a keyframe, which is then the image it gets.
         write(self.script, {"shots": [shot("A")]})
         self.assertIn("A: the first shot of a take needs a keyframe_prompt", " ".join(creative.check(self.p)))
@@ -353,14 +353,14 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(creative.check(self.p), [])
         s = self.p.script()
         self.assertEqual([i.get("still") for i in render.reference_images(self.p, s, s["shots"])], ["key-A"])
-        names = [f"p{i}" for i in range(30)]                      # 30 sheets and the keyframe
+        names = [f"p{i}" for i in range(10)]                      # 10 sheets and the keyframe
         self.sheets(*names)
         crowd = {"cast": [{"id": n, "asset": n} for n in names], "shots": [shot("A", cast=names, **key())]}
         write(self.script, crowd)
-        self.assertIn("31 reference images", " ".join(creative.check(self.p)))
-        crowd = dict(crowd, shots=[shot("A", cast=names[:2], video_prompt="走" * 10000, **key())])
+        self.assertIn("11 reference images", " ".join(creative.check(self.p)))
+        crowd = dict(crowd, shots=[shot("A", cast=names[:2], video_prompt="走" * 15001, **key())])
         write(self.script, crowd)
-        self.assertIn("Seedance 2.6 takes 9999", " ".join(creative.check(self.p)))
+        self.assertIn("Magi-2 takes 15000", " ".join(creative.check(self.p)))
 
     def test_one_take_shot_is_never_grouped(self):
         take = dict(shot("S02", "你来了", camera="跟拍"), seconds=14)
@@ -437,7 +437,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(calls["A"], {"poll": render.LUMOS_POLL_SOURCE, "opening": True})
         self.assertEqual(calls["C"], {"poll": render.LUMOS_POLL, "opening": True})
         takes = render.clip_groups(s)
-        self.assertEqual(render.plan_notes(s, takes), ["最长要一条接一条拍 2 轮（到 B，约 18 分钟）"])
+        self.assertEqual(render.plan_notes(s, takes), ["最长要一条接一条拍 2 轮（到 B，约 10 分钟）"])
         merged = dict(s, shots=[dict(x, solo=False) for x in s["shots"]], clip_groups=[["A"], ["B"]])
         self.assertIn("A 和 B 同一地点，合起来 4s，能并成一条（少等一轮）",
                       render.plan_notes(merged, render.clip_groups(merged)))
@@ -482,15 +482,36 @@ class WorkflowTest(unittest.TestCase):
             with self.subTest(plan=plan):
                 self.assertTrue(render.group_problems(dict(s, clip_groups=plan)))
 
-    def test_groups_stop_at_20_seconds_and_single_shots_at_30(self):
+    def test_automatic_groups_stop_at_ten_reference_images(self):
+        names = [f"p{i}" for i in range(9)]
+        self.sheets(*names)
+        s = {"cast": [{"id": n, "asset": n} for n in names],
+             "locations": [room({"item": "门", "x": 0, "z": 0.5}, place="")],
+             "props": [{"id": "car", "name": "车", "asset": "p0"}, {"id": "bag", "name": "包", "look_zh": "红布包"}],
+             "shots": [shot("A", location="L", cast=names[:4], stage=[{"item": "门", "x": 1, "z": 0.5}], **key()),
+                       shot("B", location="L", cast=names[4:6], props=["car"]),        # 6 sheets, 2 diagrams, key, car: 10
+                       shot("C", location="L", cast=names[:1], props=["bag"], **key()),
+                       shot("D", location="L", cast=names[:2], continue_from="A")]}
+        groups = render.clip_groups(s)
+        self.assertEqual([g["id"] for g in groups], ["A-B", "C-D"])
+        for g in groups + [{"shots": s["shots"]}] + [{"shots": [x]} for x in s["shots"]]:
+            with self.subTest(shots=[x["id"] for x in g["shots"]]):
+                self.assertEqual(render.image_count(s, g["shots"]), len(render.reference_images(self.p, s, g["shots"])))
+        self.assertEqual(render.image_count(s, groups[0]["shots"]), 10)
+        # a plan written by hand is kept as it is; check says what is wrong with it
+        s["clip_groups"] = [["A", "B", "C", "D"]]
+        self.assertEqual([g["id"] for g in render.clip_groups(s)], ["A-D"])
+        self.assertIn("A-D: 12 reference images", " ".join(render.take_problems(self.p, s)))
+
+    def test_groups_stop_at_15_seconds_and_single_shots_at_30(self):
         s = {"locations": [room({"item": "门", "x": 0, "z": 0.5})],
-             "shots": [shot("A", window=10, location="L", **key()), shot("B", window=10, location="L")]}
+             "shots": [shot("A", window=8, location="L", **key()), shot("B", window=7, location="L")]}
         s["clip_groups"] = [["A", "B"]]
         write(self.script, s)
         self.assertEqual(creative.check(self.p), [])
-        s["shots"][1]["window"] = 11
+        s["shots"][1]["window"] = 8
         write(self.script, s)
-        self.assertIn("21s exceeds the 20s", " ".join(creative.check(self.p)))
+        self.assertIn("16s exceeds the 15s", " ".join(creative.check(self.p)))
         self.assertEqual(render.gen_seconds({"seconds": 30}), 30)
         write(self.script, dict(s, clip_groups=None, shots=[shot("A", gen_seconds=30, location="L", **key())]))
         self.assertEqual(creative.check(self.p), [])
@@ -736,7 +757,6 @@ class GenerationTest(unittest.TestCase):
 
         self.api.GenerationFailed = GenerationFailed
         self.api.result_urls.return_value = ["local"]
-        self.api.SEEDANCE_LIMITS = {"images": 30, "image_edge": (300, 6000), "image_aspect": (0.4, 2.5)}
         self.api.upload.return_value = {"id": "ref"}
         net = Mock()
         net.download.side_effect = lambda url, dst, timeout: dst.write_bytes(b"result")
@@ -746,6 +766,7 @@ class GenerationTest(unittest.TestCase):
         self.addCleanup(modules.stop)
         self.submit = Mock(return_value={"generation_id": "new"})
 
+        patch.object(render.media, "drop_repeats").start()          # the takes here are not videos
         self.sleep = patch.object(render.time, "sleep").start()
         self.addCleanup(patch.stopall)
 
@@ -824,39 +845,39 @@ class GenerationTest(unittest.TestCase):
                 out.append(i)
             return out
 
-        self.api.submit_seedance_reference.return_value = {"id": "g"}
+        self.api.submit_image_to_video.return_value = {"id": "g"}
         self.api.wait.return_value = {}
         with patch.object(render, "materialize", side_effect=extract), redirect_stdout(io.StringIO()):
             render._shoot(self.p, s, render.clip_groups(s)[1], False)
-        prompt, uploaded = self.api.submit_seedance_reference.call_args.args
+        prompt, uploaded = self.api.submit_image_to_video.call_args.args
         self.assertEqual([c.args[1] for c in self.api.upload.call_args_list], ["image-to-video"] * 5)
         plate, master = (render._content(stills.path(self.p, sid)) for sid in ("plate-L", "master-L"))
         self.assertEqual([Path(c.args[0]).name for c in self.api.upload.call_args_list],
                          ["a.png", "L.png", f"B.still-plate-L.{plate[:8]}.jpg", f"B.still-master-L.{master[:8]}.jpg",
                           "A-end.png"])
         self.assertEqual(len(uploaded), 5)
-        self.assertIn("[图片5]是前面一个镜头结束时的画面：人物的衣着、手里的东西和状态照这张接上", prompt)
-        self.assertEqual(self.api.submit_seedance_reference.call_args.kwargs,
-                         {"duration": 4, "aspect_ratio": "16:9", "resolution": "720p"})
+        self.assertIn("图5是前面一个镜头结束时的画面：人物的衣着、手里的东西和状态照这张接上", prompt)
+        self.assertEqual(self.api.submit_image_to_video.call_args.kwargs,
+                         {"duration": 4, "aspect_ratio": "16:9"})
         self.assertEqual(self.p.path("clips", "B.prompt.txt").read_text(encoding="utf8"), prompt)
         refs = read(self.p.path("clips", "B.refs.json"))
         self.assertEqual(refs["relay"], {"A": render._content(self.p.path("clips", "A.mp4"))})
         self.assertEqual(refs["stills"], {"plate-L": plate, "master-L": master})
 
-    def test_reference_images_outside_seedance_limits_stop_before_submission(self):
-        sheet = self.picture(self.p.path("assets", "a.png"), (3000, 1000))
+    def test_reference_images_outside_magi_limits_stop_before_submission(self):
+        sheet = self.picture(self.p.path("assets", "a.png"), (4100, 4000))
         write(self.p.path("brief.json"), {"aspect": "16:9", "assets": [{"id": "a", "path": str(sheet)}]})
         s = {"cast": [{"id": "a", "asset": "a"}], "shots": [shot("A", cast=["a"])]}
-        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "Seedance 2.6 reference images"):
+        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "Magi-2 reference images"):
             render._shoot(self.p, s, render.clip_groups(s)[0], False)
-        self.api.submit_seedance_reference.assert_not_called()
+        self.api.submit_image_to_video.assert_not_called()
 
     def test_quality_reshoots_of_one_shot_stop_after_four(self):
         sheet = self.picture(self.p.path("assets", "a.png"))
         write(self.p.path("brief.json"), {"aspect": "16:9", "assets": [{"id": "a", "path": str(sheet)}]})
         s = {"cast": [{"id": "a", "asset": "a"}], "shots": [shot("A", cast=["a"])]}
         group = {"id": "A", "shots": s["shots"]}
-        self.api.submit_seedance_reference.side_effect = [{"id": f"g{n}"} for n in range(6)]
+        self.api.submit_image_to_video.side_effect = [{"id": f"g{n}"} for n in range(6)]
         self.api.wait.return_value = {}
         with patch.object(render, "_upload"), patch.object(render, "_discard_review"), \
                 patch.object(render, "opening_frame", side_effect=lambda p, sid: self.picture(
@@ -869,27 +890,27 @@ class GenerationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "A 已单镜返工 4 次"):
                 render._shoot(self.p, s, group, True)
             render._shoot(self.p, s, group, False)       # a resume or plain rerun is not a reshoot
-        self.assertEqual(self.api.submit_seedance_reference.call_count, 5)
+        self.assertEqual(self.api.submit_image_to_video.call_count, 5)
         # a solo reshoot is shown the opening of the clip it replaces
-        self.assertIn("这个镜头上一版的开头画面", self.api.submit_seedance_reference.call_args.args[0])
+        self.assertIn("这个镜头上一版的开头画面", self.api.submit_image_to_video.call_args.args[0])
         self.sleep.assert_not_called()
 
-    def test_group_reshoots_stop_after_two_and_are_counted_apart_from_the_shots(self):
+    def test_group_reshoots_stop_after_four_and_are_counted_apart_from_the_shots(self):
         sheet = self.picture(self.p.path("assets", "a.png"))
         write(self.p.path("brief.json"), {"aspect": "16:9", "assets": [{"id": "a", "path": str(sheet)}]})
         s = {"cast": [{"id": "a", "asset": "a"}], "shots": [shot("A", cast=["a"]), shot("B", cast=["a"])]}
         for sid in "AB":
             write(self.p.path("clips", f"{sid}.mp4"), "old")
         self.p.remember("reshoot:A", 4)                  # a shot at its own limit does not hold its group back
-        self.api.submit_seedance_reference.side_effect = [{"id": f"g{n}"} for n in range(3)]
+        self.api.submit_image_to_video.side_effect = [{"id": f"g{n}"} for n in range(5)]
         self.api.wait.return_value = {}
         with patch.object(render, "_upload"), patch.object(render, "split_group"), redirect_stdout(io.StringIO()):
-            for _ in range(2):
+            for _ in range(4):
                 render._shoot(self.p, s, {"id": "A-B", "shots": s["shots"]}, True)
-            with self.assertRaisesRegex(ValueError, "A-B 已整组返工 2 次"):
+            with self.assertRaisesRegex(ValueError, "A-B 已整组返工 4 次"):
                 render._shoot(self.p, s, {"id": "A-B", "shots": s["shots"]}, True)
-        self.assertEqual(self.api.submit_seedance_reference.call_count, 2)
-        self.assertEqual({k: v for k, v in self.p.state().items() if k.startswith("reshoot:")}, {"reshoot:A": 4, "reshoot:A-B": 2})
+        self.assertEqual(self.api.submit_image_to_video.call_count, 4)
+        self.assertEqual({k: v for k, v in self.p.state().items() if k.startswith("reshoot:")}, {"reshoot:A": 4, "reshoot:A-B": 4})
 
     def test_changed_prompt_or_finished_reroll_gets_new_id(self):
         for fingerprint, done in (("different", False), ("same", True)):

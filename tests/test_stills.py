@@ -40,10 +40,9 @@ class StillsTest(unittest.TestCase):
                 super().__init__("failed")
                 self.generation, self.timed_out = generation or {}, False
         self.api.GenerationFailed = GenerationFailed
-        self.api.SEEDANCE_LIMITS = {"images": 30, "image_edge": (300, 6000), "image_aspect": (0.4, 2.5)}
         self.api.upload.return_value = {"media_id": "ref"}
         self.api.submit_nano_banana.return_value = {"generation_id": "img"}
-        self.api.submit_seedance_reference.return_value = {"generation_id": "vid"}
+        self.api.submit_image_to_video.return_value = {"generation_id": "vid"}
         self.api.wait.return_value = {}
         self.api.result_urls.return_value = ["u1"]
         colours = itertools.cycle(["red", "green", "blue", "yellow", "purple", "cyan", "gray", "pink"])
@@ -53,6 +52,7 @@ class StillsTest(unittest.TestCase):
         modules = patch.dict(sys.modules, {"lumos_api": SimpleNamespace(lumos=self.api, net=net)})
         modules.start()
         self.addCleanup(modules.stop)
+        patch.object(render.media, "drop_repeats").start()          # the takes here are not videos
         patch.object(render.time, "sleep").start()
         self.addCleanup(patch.stopall)
 
@@ -269,7 +269,7 @@ class StillsTest(unittest.TestCase):
         self.assertIn("画出来的参考图（空景、母版、开头画面）是同一部片的设定", prompt)
         with redirect_stdout(io.StringIO()), patch.object(render, "split_group", return_value={}):
             render._shoot(self.p, s, take, False)
-        self.api.submit_seedance_reference.assert_called_once()
+        self.api.submit_image_to_video.assert_called_once()
         used = read(self.p.path("clips", "groups", "A-C.refs.json"))["stills"]
         self.assertEqual(sorted(used), ["key-A", "master-L", "master-L@B", "plate-L"])
         # The other location's take runs without waiting: no relay frames from A-C.
@@ -511,12 +511,12 @@ class StillsTest(unittest.TestCase):
         shot_from = first.read_bytes()
         self.generate(only=["key-D"], force=True)
         self.accept("key-D")
-        self.api.submit_seedance_reference.side_effect = ValueError("reshoot cap reached")
+        self.api.submit_image_to_video.side_effect = ValueError("reshoot cap reached")
         with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "reshoot cap"):
             render._shoot(self.p, s, take, True)
         self.assertEqual(key_copy(), first)
         self.assertEqual(first.read_bytes(), shot_from)          # the copy the existing take was shot from
-        self.api.submit_seedance_reference.side_effect = None
+        self.api.submit_image_to_video.side_effect = None
         with redirect_stdout(io.StringIO()):
             render._shoot(self.p, s, take, True)
         now = key_copy()

@@ -1,6 +1,6 @@
 """Text the video model drew into a take: burned-in subtitles, captions, watermarks, signs.
 
-Seedance sometimes writes a line of dialogue across the bottom of the frame although the prompt forbids text. A
+A video model sometimes writes a line of dialogue across the bottom of the frame although the prompt forbids text. A
 PP-OCRv3 text detector (OpenCV DNN, boomer.drama.faces.MODELS["text"]) finds text regions in the sampled frames; a
 region found in at least two samples is reported. Detection only: what the text says is read by the reviewer on the
 board. Measured on generated takes: a burned-in subtitle scores 0.99, sits low and centred, does not move by a pixel

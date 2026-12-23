@@ -251,7 +251,9 @@ def _sources(p: Project, s: dict, e: dict) -> list[dict]:
             out.append({"path": image, "kind": "prop", "part": render._content(image), "label": f"{x['name']}道具图",
                         "names": [x["name"]],
                         "text": f"道具「{x['name']}」的样子：画面里有它时，样式、颜色、材质和新旧照这张，是同一件；"
-                                "大小、位置和角度按下面写的来，不照搬这张图的背景和排列，下面没写到就不画"})
+                                + (f"真实大小：{x['size'].strip().rstrip('。')}，近景里也按这个大小画，不缩小；" if x.get("size")
+                                   else "大小、")
+                                + "位置和角度按下面写的来，不照搬这张图的背景和排列，下面没写到就不画"})
     if e["diagram"] is not False:
         diagram = stage.draw(p, s, e["location"], e["diagram"] or None)
         out.append({"path": diagram, "kind": "diagram", "part": render._content(diagram), "label": "站位示意图",

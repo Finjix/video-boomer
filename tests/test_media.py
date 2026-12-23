@@ -140,9 +140,9 @@ class MediaTest(unittest.TestCase):
         self.assertFalse(any(sound(report["audio"]["mix"])[1]))
         self.assertFalse(Path(report["subtitles"]).read_text(encoding="utf8"))
 
-    def test_reference_images_must_fit_seedance(self):
+    def test_reference_images_must_fit_magi(self):
         from PIL import Image
-        for size, ok in (((1536, 1024), True), ((299, 600), False), ((3000, 1000), False), ((6001, 3000), False)):
+        for size, ok in (((1536, 1024), True), ((3000, 1000), True), ((15, 600), False), ((10001, 100), False), ((4100, 4000), False)):
             path = self.p.path(f"ref-{size[0]}x{size[1]}.png")
             path.parent.mkdir(parents=True, exist_ok=True)
             Image.new("RGB", size).save(path)
@@ -150,8 +150,40 @@ class MediaTest(unittest.TestCase):
                 if ok:
                     render.check_image(path)
                 else:
-                    with self.assertRaisesRegex(ValueError, "Seedance 2.6"):
+                    with self.assertRaisesRegex(ValueError, "Magi-2"):
                         render.check_image(path)
+
+    def test_the_repeated_frame_of_every_second_is_dropped_from_a_take(self):
+        take, plain = self.p.path("take.mp4"), self.p.path("plain.mp4")
+        take.parent.mkdir(parents=True, exist_ok=True)
+        # 24 fps pictures sent as 25 fps: fps=25 repeats one frame a second
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:d=4,fps=25", "-f", "lavfi", "-i",
+               "sine=f=400:r=44100:d=4", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", take)
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", plain)
+        self.assertEqual(sum(d < 0.1 for d in media.motion(take)[1:]), 4)
+        self.assertTrue(media.drop_repeats(take))
+        diffs = media.motion(take)
+        self.assertEqual((media.fps(take), len(diffs)), (24, 96))
+        self.assertGreater(min(diffs[1:]), 0.1)                       # every copy is gone
+        self.assertAlmostEqual(media.duration(take), 4, delta=0.05)
+        self.assertIn("audio", {s["codec_type"] for s in media.probe(take)["streams"]})
+        self.assertFalse(media.drop_repeats(take))                    # once is enough
+        before = plain.read_bytes()
+        self.assertFalse(media.drop_repeats(plain))                   # nothing repeats: left as it is
+        self.assertEqual(plain.read_bytes(), before)
+
+    def test_faces_and_text_are_looked_for_on_720p_frames(self):
+        from boomer.drama import faces
+        for size, sampled in (("1080x1920", (720, 1280)), ("1920x1080", (1280, 720)), ("640x360", (640, 360))):
+            clip = self.p.path(f"{size}.mp4")
+            clip.parent.mkdir(parents=True, exist_ok=True)
+            ffmpeg("-f", "lavfi", "-i", f"testsrc2=size={size}:rate=24:d=0.5", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                   clip)
+            with self.subTest(size=size):
+                self.assertEqual(faces.frame_size(clip), sampled)
+                for frames in (faces.frames(clip), faces.frames_between(clip, 0, 0.5, 12)):
+                    self.assertTrue(frames)
+                    self.assertEqual({image.shape[1::-1] for _, image in frames}, {sampled})
 
     def test_split_preserves_all_frames_and_invalidates_prior_review(self):
         source = self.p.path("clips", "groups", "S01-S02.mp4")
@@ -181,8 +213,7 @@ class MediaTest(unittest.TestCase):
                "-f", "lavfi", "-i", f"sine=f=330:r=44100:d={seconds}", "-c:v", "libx264", "-c:a", "aac", video)
 
         api, net = Mock(), Mock()
-        api.submit_seedance_reference.side_effect = [{"generation_id": "group"}, {"generation_id": "solo"}]
-        api.SEEDANCE_LIMITS = {"images": 30, "image_edge": (300, 6000), "image_aspect": (0.4, 2.5)}
+        api.submit_image_to_video.side_effect = [{"generation_id": "group"}, {"generation_id": "solo"}]
         api.result_urls.return_value = ["file"]
         api.upload.side_effect = lambda path, kind: {"id": Path(path).name}
         net.download.side_effect = lambda url, dst, timeout: shutil.copyfile(video, dst)
@@ -192,7 +223,7 @@ class MediaTest(unittest.TestCase):
             self.assertEqual(set(first), {"S01-S02", "qa:S01", "qa:S02"})
             self.assertTrue(self.p.path(first["qa:S02"]["audio"]).is_file())
             self.assertTrue(look.record_path(self.p, "S01").is_file())   # picture hints made as the take landed
-            prompt, uploaded = api.submit_seedance_reference.call_args.args
+            prompt, uploaded = api.submit_image_to_video.call_args.args
             self.assertIn("守夜人压低声音说", prompt)
             self.assertEqual(prompt.count(sample["shots"][0]["dialogue"][0]["line"]), 1)
             # The first take is shown the code-drawn staging diagram and its own copies of the accepted plate,
@@ -200,28 +231,27 @@ class MediaTest(unittest.TestCase):
             names = lambda uploaded: [re.sub(r"\.[0-9a-f]{8}\.jpg$", ".jpg", u["id"]) for u in uploaded]
             self.assertEqual(names(uploaded), ["L1.png", "S01-S02.still-plate-L1.jpg", "S01-S02.still-master-L1.jpg",
                                                "S01-S02.still-key-S01.jpg"])
-            self.assertIn("[图片1]是这个地点的站位示意图", prompt)
-            self.assertIn("[图片2]是这个地点的空景", prompt)
-            self.assertIn("[图片3]是这个地点的站位母版", prompt)
-            self.assertIn("[图片4]是镜头1开头的画面", prompt)
+            self.assertIn("图1是这个地点的站位示意图", prompt)
+            self.assertIn("图2是这个地点的空景", prompt)
+            self.assertIn("图3是这个地点的站位母版", prompt)
+            self.assertIn("图4是镜头1开头的画面", prompt)
             self.assertIn("地点：木板搭的小避寒棚", prompt)
-            self.assertEqual(api.submit_seedance_reference.call_args.kwargs["duration"], seconds)
-            self.assertEqual(api.submit_seedance_reference.call_args.kwargs["resolution"], "720p")
+            self.assertEqual(api.submit_image_to_video.call_args.kwargs["duration"], seconds)
             qa = self.p.path("clips", "S02.qa.json")
             write(qa, dict(read(qa), matches_script=True))
             again = render.clips(self.p)
             self.assertTrue(again["qa:S02"]["matches_script"])
-            api.submit_seedance_reference.assert_called_once()
+            api.submit_image_to_video.assert_called_once()
             take = render.clips(self.p, only=["S02"], force=True, solo=True)
             self.assertFalse(self.p.path("clips", "S02.src.json").exists())
             self.assertIsNone(take["qa:S02"]["matches_script"])
-            self.assertEqual(api.submit_seedance_reference.call_count, 2)
-            prompt, uploaded = api.submit_seedance_reference.call_args.args
+            self.assertEqual(api.submit_image_to_video.call_count, 2)
+            prompt, uploaded = api.submit_image_to_video.call_args.args
             # The reshoot (S02 has no keyframe) sees the staging, the plate and master its shot is given and its own
             # last opening; no frame of the shot before it at the same location.
             self.assertEqual(names(uploaded), ["L1.png", "S02.still-plate-L1.jpg", "S02.still-master-L1.jpg",
                                                "S02.first.png"])
-            self.assertIn("[图片4]是这个镜头上一版的开头画面", prompt)
+            self.assertIn("图4是这个镜头上一版的开头画面", prompt)
             self.assertNotIn("上一个镜头结束时的画面", prompt)
             self.assertEqual(read(self.p.path("clips", "S02.refs.json"))["relay"], {})
             self.assertEqual(render.stale(self.p, sample), [])

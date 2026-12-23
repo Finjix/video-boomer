@@ -201,8 +201,7 @@ class RelayTest(unittest.TestCase):
 
     def shoot(self, take):
         api, net = Mock(), Mock()
-        api.SEEDANCE_LIMITS = {"images": 30, "image_edge": (300, 6000), "image_aspect": (0.4, 2.5)}
-        api.submit_seedance_reference.return_value = {"generation_id": "g"}
+        api.submit_image_to_video.return_value = {"generation_id": "g"}
         api.result_urls.return_value = ["file"]
         api.upload.side_effect = lambda path, kind: {"id": Path(path).name}
         net.download.side_effect = lambda url, dst, timeout: shutil.copyfile(self.moving, dst)
@@ -226,9 +225,9 @@ class RelayTest(unittest.TestCase):
         self.assertIsNone(error)
         self.assertIn("S01: 整镜没有能接的干净画面", log)
         self.assertIn("S02: 要接的画面都不能用，改带 S00 的结尾只作画风参考", log)
-        prompt, uploaded = api.submit_seedance_reference.call_args.args
+        prompt, uploaded = api.submit_image_to_video.call_args.args
         self.assertEqual(uploaded, [{"id": "S00-end.png"}])
-        self.assertIn("[图片1]是前一个镜头的画面：只参考画风、色调和质感，不是这个地点", prompt)
+        self.assertIn("图1是前一个镜头的画面：只参考画风、色调和质感，不是这个地点", prompt)
         self.assertEqual(read(self.p.path("clips", "S02.refs.json"))["relay"],
                          {"S00": render._content(self.p.path("clips", "S00.mp4"))})
 
@@ -237,7 +236,7 @@ class RelayTest(unittest.TestCase):
         self.clip("S01", self.still)
         api, log, error = self.shoot("S02")
         self.assertRegex(str(error), r"S02: no reference image -- 要接的画面都不能用：S01 的接力帧（.+）；S00 的接力帧（.+）。重拍")
-        api.submit_seedance_reference.assert_not_called()
+        api.submit_image_to_video.assert_not_called()
         # the film's first shot is never its own fallback, nor one already left out
         s = self.p.script()
         self.assertEqual(render.look_fallback(self.p, s, [self.shots[0]], []), [])

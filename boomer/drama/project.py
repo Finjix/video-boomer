@@ -15,7 +15,7 @@ r"""A drama-ad project folder: the brief, the creative files, generated media an
   stills/<id>.png            reference images Nano Banana 3 draws from the script and the agent accepts
                              (boomer.drama.stills): prop-<prop>, plate-<location>, master-<location>,
                              master-<location>@<shot>, key-<shot>, each with its .json record, .prompt.txt and .board.jpg
-  clips/<shot>.mp4           Seedance 2.6 clips at 720p (+ <shot>.audio.wav, <shot>.sheet.jpg and <shot>.qa.json for
+  clips/<shot>.mp4           Magi-2 clips at 1080p, 24 fps (+ <shot>.audio.wav, <shot>.sheet.jpg and <shot>.qa.json for
                              listening, <shot>.look.json and <shot>.look.jpg for looking, <shot>.src.json when cut out
                              of a clip group, <shot>.prompt.txt and <shot>.refs.json when shot alone, <shot>.first.png
                              when a solo re-shoot starts from the old clip's opening)
@@ -40,7 +40,7 @@ from boomer.common import data_dir
 
 ROOT = Path(__file__).resolve().parents[2]
 ASSETS = ROOT / "assets"
-ASPECTS = {"16:9": (1920, 1080), "9:16": (1080, 1920)}     # deliveries: 720p clips scaled to 1080p
+ASPECTS = {"16:9": (1920, 1080), "9:16": (1080, 1920)}     # deliveries, the size Magi-2 renders
 MAX_SECONDS = 60           # no film runs longer; a brief may ask for less
 _STATE_LOCK = threading.Lock()
 

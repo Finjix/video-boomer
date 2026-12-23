@@ -10,8 +10,8 @@ A shot lasts frames(r) / FPS s on the timeline; every timeline computation goes 
 subtitles and music stay in sync.
 
 Audio pass: per-shot dialogue levelled to the same loudness, BGM sections by mood with fades and ducking under speech,
-two-pass loudness normalisation to -12 LUFS. Video pass: the 720p clips scaled to 1080p (Lanczos),
-24 fps CFR (Seedance 2.6's own rate), ASS subtitles (Source Han Sans SC Heavy, styled after the sample), the warning
+two-pass loudness normalisation to -12 LUFS. Video pass: the 1080p clips (others are scaled, Lanczos),
+24 fps CFR (Magi-2's real rate, see media.drop_repeats), ASS subtitles (Source Han Sans SC Heavy, styled after the sample), the warning
 overlay, and the cover -- a frame of the cut with the title drawn on (make_cover) -- as one frame at the head and as
 the embedded thumbnail. H.264 CRF 22, 1080p (1920x1080 / 1080x1920), AAC 192 kbps 44.1 kHz.
 """
@@ -28,7 +28,7 @@ from pathlib import Path
 from boomer.drama import creative, dialogue, look, media
 from boomer.drama.project import ASSETS, Project, read, version, write
 
-FPS = 24                       # Seedance 2.6 renders 24 fps; the cut keeps that rate
+FPS = 24                       # what Magi-2 clips are once their repeated frames are dropped (media.drop_repeats)
 SAMPLE_RATE = 44100
 X264_PRESET = os.getenv("VIDEO_BOOMER_X264_PRESET", "slow")     # the tests encode with a fast one
 FONT_DIR = ASSETS / "fonts" / "source-han-sans-sc"

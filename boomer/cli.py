@@ -1,11 +1,11 @@
-"""video-boomer: Lumos login and Seedance 2.6 video generation from the command line.
+"""video-boomer: Lumos login and Magi-2 video generation from the command line.
 
   python -m boomer login                       Feishu QR login (opens the QR image; scan with Feishu)
   python -m boomer auth                        show the stored login
   python -m boomer v2v  "prompt" --video v.mp4 [--image a.png] [--audio a.mp3]
   python -m boomer i2v  "prompt" --image a.png [b.png ...] [--audio a.mp3]
-Video (Seedance 2.6): --duration 4-30 --aspect 16:9 --resolution 720p|1080p|4k --no-audio
-v2v (参考生视频) takes 1-10 videos (2-30 s each); i2v (参考图片) takes 1-30 images; both up to 10 audios.
+Video (Magi-2, 1080p at 25 fps): --duration 4-30 --aspect 16:9 --no-audio
+v2v takes 1-5 videos (2-30 s in total); i2v (参考图片) takes 1-10 images; both up to 5 audios.
 --out DIR (without it: --data DIR or VIDEO_BOOMER_DATA, + /output), --no-wait
 """
 from __future__ import annotations
@@ -24,9 +24,9 @@ from boomer.common import data_dir, use_data_dir
 
 def _seconds(value: str) -> int:
     seconds = int(value)
-    low, high = lumos.SEEDANCE_SECONDS
+    low, high = lumos.MAGI_SECONDS
     if not low <= seconds <= high:
-        raise argparse.ArgumentTypeError(f"Seedance 2.6 takes {low}-{high} s")
+        raise argparse.ArgumentTypeError(f"Magi-2 takes {low}-{high} s")
     return seconds
 
 
@@ -68,8 +68,7 @@ def main() -> None:
     def generation(name):
         p = sub.add_parser(name)
         p.add_argument("--duration", type=_seconds, default=5, help="4-30 s")
-        p.add_argument("--aspect", default="16:9", choices=lumos.SEEDANCE_ASPECTS)
-        p.add_argument("--resolution", default="720p", choices=lumos.SEEDANCE_RESOLUTIONS)
+        p.add_argument("--aspect", default="16:9", choices=lumos.MAGI_ASPECTS)
         p.add_argument("--no-audio", action="store_true", help="do not generate audio")
         p.add_argument("--out", help="download folder (default: DATA/output)"); p.add_argument("--data")
         p.add_argument("--timeout", type=float, help="optional local wait limit in seconds")
@@ -103,17 +102,16 @@ def main() -> None:
         else:
             for kind in ("video", "image", "audio"):
                 given = getattr(args, kind, None) or []
-                most = lumos.SEEDANCE_LIMITS[f"{kind}s"]
+                most = lumos.MAGI_LIMITS[f"{kind}s"]
                 if len(given) > most:
-                    raise ValueError(f"Seedance 2.6 takes at most {most} reference {kind}s")
-            common = dict(duration=args.duration, aspect_ratio=args.aspect, resolution=args.resolution,
-                          generate_audio=not args.no_audio)
+                    raise ValueError(f"Magi-2 takes at most {most} reference {kind}s")
+            common = dict(duration=args.duration, aspect_ratio=args.aspect, generate_audio=not args.no_audio)
             if args.command == "v2v":
-                submit = partial(lumos.submit_seedance_video, args.prompt, _uploads(args.video, "video-to-video"),
+                submit = partial(lumos.submit_video_to_video, args.prompt, _uploads(args.video, "video-to-video"),
                                                         images=_uploads(args.image, "video-to-video"),
                                                         audios=_uploads(args.audio, "video-to-video"), **common)
             else:
-                submit = partial(lumos.submit_seedance_reference, args.prompt, _uploads(args.image, "image-to-video"),
+                submit = partial(lumos.submit_image_to_video, args.prompt, _uploads(args.image, "image-to-video"),
                                                         audios=_uploads(args.audio, "image-to-video"), **common)
             code = _finish(args, submit)
     except credentials.MissingCredential as error:

@@ -1,4 +1,4 @@
-"""Shoot the takes with Seedance 2.6, split clip groups and prepare each shot for listening and looking.
+"""Shoot the takes with Magi-2, split clip groups and prepare each shot for listening and looking.
 
 Every take runs in 参考图片 mode with the people's character sheets, the location's staging diagrams
 (boomer.drama.stage, drawn by code from the script) and the reference images Nano Banana 3 draws for it
@@ -11,7 +11,7 @@ relay frame is taken from a moment the picture review did not flag (no burned-in
 picture, and where possible no extra person) and is picked again when that review changes; a take left with no
 image at all falls back to the end of the film's first shot, for the look.
 
-Every Seedance 2.6 submission's generation id is written to state.json before waiting, so a rerun resumes the wait
+Every Magi-2 submission's generation id is written to state.json before waiting, so a rerun resumes the wait
 instead of paying for a new generation (also a rerun of a `--force` command: force only replaces a generation that
 already finished). A failed request is retried 4 times, 3 minutes apart (LUMOS_RETRIES), resubmitting only after the
 generation itself failed; then the take is skipped and reported. A shot is reshot alone for quality at most
@@ -37,6 +37,7 @@ from boomer.drama.project import Project, cache_dir, file_lock, read, write
 
 NO_TEXT = "画面里不出现字幕、水印、台标和多余的文字（脚本写明的牌子和屏幕除外）。"
 SCALE = "人和物比例真实协调，像实拍一样，不为效果放大缩小；人坐进去的东西要装得下整个人，看得到腿或撑着边的手。"
+REAL_TIME = "所有动作都是真实的正常速度，没有慢动作。"
 # 9:16: subtitles sit at y~1530-1610 and the warning banner at y~1818-1894 of 1920
 VERTICAL_SAFE = "竖版构图：人脸和关键道具放在画面中段，最上面约15%和最下面四分之一不放人脸和关键道具，那里要压字幕和警示条。"
 LUMOS_RETRIES = 4          # retries after a failed Lumos request, then the clip is skipped and reported
@@ -45,13 +46,14 @@ LUMOS_POLL = 60            # seconds between status checks of a submitted genera
 LUMOS_POLL_SOURCE = 20     # ... of a take whose frames later takes wait for
 LUMOS_TIMEOUT_RETRIES = 4  # independent of other failures
 SHOT_RESHOOTS = 4          # forced reshoots of one shot alone that already has a clip, counted in state.json as reshoot:<shot>
-GROUP_RESHOOTS = 2         # ... of a whole group, counted as reshoot:<group>, not on its shots: it pays for every shot again
-# Seedance 2.6 takes 4-30 s: a shot alone may use all of it, a group (auto or manual) stays within GROUP_MAX_SECONDS.
+GROUP_RESHOOTS = 4         # ... of a whole group, counted as reshoot:<group>, not on its shots: it pays for every shot again
+# Magi-2 takes 4-30 s: a shot alone may use all of it, a group (auto or manual) stays within GROUP_MAX_SECONDS.
 GEN_MIN_SECONDS, GEN_MAX_SECONDS = 4, 30
-GROUP_MAX_SECONDS = 20     # a reshoot of the group pays for all of it
-RESOLUTION = "720p"        # generated at 720p; the cut scales it to 1080p
-MODEL = "seedance-2.6"     # in the take fingerprint: a changed model or resolution never resumes an old job
-MAX_IMAGES, MAX_PROMPT = 30, 9999
+GROUP_MAX_SECONDS = 15     # a reshoot of the group pays for all of it
+RESOLUTION = "1080p"       # the only one Magi-2 renders (lumos_api sends it), and the size of the cut
+MODEL = "magi-2"           # in the take fingerprint: a changed model or resolution never resumes an old job
+MAX_IMAGES, MAX_PROMPT = 10, 15000
+IMAGE_EDGE, IMAGE_PIXELS = (16, 10000), 16_000_000     # of a reference image
 QA_WORKERS = 6             # local work per landed take; only the remote generations run wide
 RELAY_PICK = "clean-2"     # how relay frames are chosen; a frame chosen another way is chosen again
 RELAY_TRIES = 10           # candidate moments checked for drawn text, next to the moment asked for
@@ -73,9 +75,9 @@ def _content(path: Path) -> str:
 
 
 def _wait_download(p: Project, key: str, submit, dst: Path, *, fingerprint: str, reroll: bool = False,
-                   poll: float = LUMOS_POLL, replacing=None) -> Path:
-    """Keep confirmed timeouts separate from other errors. Only terminal failures clear a saved ID. `replacing` is
-    called once the new file is here, just before it takes the place of `dst`."""
+                   poll: float = LUMOS_POLL, landed=None, replacing=None) -> Path:
+    """Keep confirmed timeouts separate from other errors. Only terminal failures clear a saved ID. `landed` is given
+    the downloaded file to work on, `replacing` is called just before it takes the place of `dst`."""
     from lumos_api import lumos
     errors = []
     failures = 0
@@ -85,7 +87,7 @@ def _wait_download(p: Project, key: str, submit, dst: Path, *, fingerprint: str,
             # A retry resumes the new job once one was submitted, never the one being replaced.
             again = reroll and (p.state().get(key) or {}).get("generation_id") == replaced
             return _wait_download_once(p, key, submit, dst, fingerprint=fingerprint, reroll=again, poll=poll,
-                                       replacing=replacing)
+                                       landed=landed, replacing=replacing)
         except Exception as error:
             if isinstance(error, ValueError) and not isinstance(error, (json.JSONDecodeError, UnicodeError)):
                 raise
@@ -106,7 +108,7 @@ def _wait_download(p: Project, key: str, submit, dst: Path, *, fingerprint: str,
 
 
 def _wait_download_once(p: Project, key: str, submit, dst: Path, *, fingerprint: str, reroll: bool = False,
-                        poll: float = LUMOS_POLL, replacing=None) -> Path:
+                        poll: float = LUMOS_POLL, landed=None, replacing=None) -> Path:
     """Resume the saved job directly. Polling or download errors must not trigger a new paid submission."""
     from lumos_api import lumos, net
     state = p.state().get(key) or {}
@@ -135,6 +137,8 @@ def _wait_download_once(p: Project, key: str, submit, dst: Path, *, fingerprint:
         raise
     tmp = dst.with_suffix(".download" + dst.suffix)
     net.download(lumos.result_urls(done)[0], tmp, timeout=600)
+    if landed:
+        landed(tmp)
     if replacing:
         replacing()
     tmp.replace(dst)
@@ -193,15 +197,14 @@ def _light(path: Path, limit: int = 3_000_000) -> Path:
 
 
 def check_image(path: Path) -> None:
-    """Seedance 2.6 takes reference images with edges of 300-6000 px and an aspect ratio within 2:5-5:2."""
-    from lumos_api import lumos
+    """Magi-2 takes reference images with edges of 16-10000 px and at most 16 million pixels."""
     from PIL import Image
     with Image.open(path) as im:
         w, h = im.size
-    (low, high), (narrow, wide) = lumos.SEEDANCE_LIMITS["image_edge"], lumos.SEEDANCE_LIMITS["image_aspect"]
-    if not (low <= min(w, h) and max(w, h) <= high and narrow <= w / h <= wide):
-        raise ValueError(f"{path}: {w}x{h} -- Seedance 2.6 reference images need edges of {low}-{high} px and an "
-                         f"aspect ratio within 2:5-5:2; redraw or pad it")
+    low, high = IMAGE_EDGE
+    if not (low <= min(w, h) and max(w, h) <= high and w * h <= IMAGE_PIXELS):
+        raise ValueError(f"{path}: {w}x{h} -- Magi-2 reference images need edges of {low}-{high} px and at most "
+                         f"{IMAGE_PIXELS // 1_000_000} million pixels; scale it down")
 
 
 def _upload(path: Path, kind: str) -> dict:
@@ -308,7 +311,9 @@ def reference_images(p: Project, s: dict, shots: list[dict], solo: bool = False)
         look_zh = f"（{x['look_zh'].strip().rstrip('。')}）" if x.get("look_zh") else ""
         image = {"path": stills.prop_image(p, x), "kind": "prop" if x.get("asset") else "still", "shot": None,
                  "text": f"道具「{x['name']}」{look_zh}的样子：每次出现都是同一件，样式、颜色、材质和新旧照这张；"
-                         "大小、位置和角度按镜头里写的来，不照搬这张图的背景和排列"}
+                         + (f"真实大小：{x['size'].strip().rstrip('。')}，每个镜头里都是这么大，近景里也不缩小；"
+                            if x.get("size") else "大小、")
+                         + "位置和角度按镜头里写的来，不照搬这张图的背景和排列"}
         images.append(image if x.get("asset") else {**image, "still": f"prop-{x['id']}", "drawn": "prop"})
     for sid, which, role in relay_sources(s, shots):
         images.append(_relay_image(p, s, sid, which, role, location))
@@ -318,6 +323,17 @@ def reference_images(p: Project, s: dict, shots: list[dict], solo: bool = False)
             images.append({"path": p.path("clips", f"{sid}.first.png"), "kind": "opening", "shot": sid,
                            "text": "这个镜头上一版的开头画面：构图、景别和人物位置照这张"})
     return images
+
+
+def image_count(s: dict, shots: list[dict], drawn: list[dict] | None = None) -> int:
+    """How many images reference_images gives a take of these shots (a solo reshoot's old opening aside), from the
+    script alone. `drawn` is stills.entries(s), when the caller has it."""
+    ids = {x["id"] for x in shots}
+    sheets = {c["id"] for c in s.get("cast", []) if c.get("asset")}
+    diagrams = 1 + sum(bool(x.get("stage")) for x in shots[:-1]) if stage.has_stage(s, shots[0].get("location")) else 0
+    return (len(sheets.intersection(w for x in shots for w in x.get("cast", []))) + diagrams
+            + sum(bool(ids.intersection(e["shots"])) for e in (stills.entries(s) if drawn is None else drawn))
+            + sum(bool(x.get("asset")) for x in stills.props_of(s, shots)) + len(relay_sources(s, shots)))
 
 
 def _relay_image(p: Project, s: dict, sid: str, which: str, role: str, location: str | None) -> dict:
@@ -354,7 +370,7 @@ def reference_legend(images: list[dict]) -> str:
                     "画面质感按真实电影实拍，不照搬参考图的锐度")
     if kinds & {"relay", "opening"}:
         tail.append("这些画面来自同一部片，画风和光线保持一致")
-    return "；".join(f"[图片{n}]是{i['text']}" for n, i in enumerate(images, 1)) + "。" + "，".join(tail) + (
+    return "；".join(f"图{n}是{i['text']}" for n, i in enumerate(images, 1)) + "。" + "，".join(tail) + (
         "。" if tail else "")
 
 
@@ -417,7 +433,7 @@ def _drawn_text(path: Path) -> bool:
     """A still with a line of white text low in the middle: a subtitle the picture review missed. Raises when the
     detector cannot run."""
     from boomer.drama import faces, glyphs
-    image = faces.read_image(path)
+    image = stills._scaled(faces.read_image(path))
     h, w = image.shape[:2]
     return any(f["score"] >= glyphs.SURE and glyphs.subtitle_like(f["box"], w, h) and glyphs.white(image, f["box"])
                for f in glyphs.detect(image))
@@ -562,7 +578,7 @@ def gen_seconds(shot: dict) -> int:
 
 
 def _style_tail(s: dict, shots: list[dict], aspect: str) -> str:
-    parts = ["写实真人短剧，动作连贯，保留现场环境音。", SCALE, NO_TEXT]
+    parts = ["写实真人短剧，动作连贯，保留现场环境音。", REAL_TIME, SCALE, NO_TEXT]
     if aspect == "9:16":
         parts.append(VERTICAL_SAFE)
     if any(x.get("cast") for x in shots):
@@ -695,8 +711,8 @@ def one_take(shot: dict) -> bool:
 def clip_groups(s: dict) -> list[dict]:
     """[{"id", "shots": [shot dicts]}] in script order. The script may list them itself
     ("clip_groups": [["S01", "S02"], {"shots": ["S03", "S04"]}, ...]; unlisted shots go alone);
-    otherwise consecutive shots in the same location join up to GROUP_MAX_SECONDS. A shot with
-    "solo": true or timed lines (one_take) is generated alone."""
+    otherwise consecutive shots in the same location join up to GROUP_MAX_SECONDS and MAX_IMAGES
+    reference images. A shot with "solo": true or timed lines (one_take) is generated alone."""
     shots = s.get("shots", [])
     by_id = {x["id"]: x for x in shots}
     groups = []
@@ -714,11 +730,13 @@ def clip_groups(s: dict) -> list[dict]:
             seen.add(ids)
             groups.append({"shots": [by_id[i] for i in ids]})
     else:
+        drawn = stills.entries(s)
         for x in shots:
             alone = bool(x.get("solo")) or one_take(x)
             g = groups[-1] if groups else None
             if (g and not alone and not g["alone"] and x.get("location") == g["shots"][0].get("location")
-                    and sum(map(shot_window, g["shots"])) + shot_window(x) <= GROUP_MAX_SECONDS):
+                    and sum(map(shot_window, g["shots"])) + shot_window(x) <= GROUP_MAX_SECONDS
+                    and image_count(s, g["shots"] + [x], drawn) <= MAX_IMAGES):
                 g["shots"].append(x)
             else:
                 groups.append({"shots": [x], "alone": alone})
@@ -778,19 +796,19 @@ def group_problems(s: dict) -> list[str]:
 
 
 def take_problems(p: Project, s: dict) -> list[str]:
-    """Takes Seedance 2.6 would refuse: more than 30 images, a prompt over 9999 characters, or nothing to show it."""
+    """Takes Magi-2 would refuse: more than 10 images, a prompt over 15000 characters, or nothing to show it."""
     out = []
     for g in clip_groups(s):
         images = reference_images(p, s, g["shots"])
         if len(images) > MAX_IMAGES:
-            out.append(f"{g['id']}: {len(images)} reference images, Seedance 2.6 takes at most {MAX_IMAGES} -- split it")
+            out.append(f"{g['id']}: {len(images)} reference images, Magi-2 takes at most {MAX_IMAGES} -- split it")
         if not images:
             out.append(f"{g['id']}: no reference image (the first take of the film with nobody's character sheet, no "
                        f"stage and no place to draw a plate from): give its location a place or a stage, or cast someone "
                        f"with a sheet")
         length = len(take_prompt(p, s, g["shots"], images))
         if length > MAX_PROMPT:
-            out.append(f"{g['id']}: the prompt has {length} characters, Seedance 2.6 takes {MAX_PROMPT} -- split the take")
+            out.append(f"{g['id']}: the prompt has {length} characters, Magi-2 takes {MAX_PROMPT} -- split the take")
     return out
 
 
@@ -801,7 +819,7 @@ def waits_for(s: dict, takes: list[dict], g: dict) -> list[str]:
     return list(dict.fromkeys(owner[sid] for sid in sources if sid in owner and owner[sid] != g["id"]))
 
 
-TAKE_MINUTES = 9           # about how long one Seedance 2.6 take of 10-30 s takes to come back
+TAKE_MINUTES = 5           # about how long one Magi-2 take of up to 18 s takes to come back
 
 
 def plan_notes(s: dict, takes: list[dict]) -> list[str]:
@@ -819,7 +837,8 @@ def plan_notes(s: dict, takes: list[dict]) -> list[str]:
         shots = a["shots"] + b["shots"]
         alone = [x for x in shots if x.get("solo") or one_take(x)]
         if (not alone and len({x.get("location") for x in shots}) == 1
-                and group_timing(shots)[0] <= GROUP_MAX_SECONDS and b["id"] in depth and a["id"] in waits_for(s, takes, b)):
+                and group_timing(shots)[0] <= GROUP_MAX_SECONDS and image_count(s, shots) <= MAX_IMAGES
+                and b["id"] in depth and a["id"] in waits_for(s, takes, b)):
             out.append(f"{a['id']} 和 {b['id']} 同一地点，合起来 {group_timing(shots)[0]}s，能并成一条（少等一轮）")
     return out
 
@@ -1065,11 +1084,11 @@ def _shoot(p: Project, s: dict, g: dict, force: bool, poll: float = LUMOS_POLL, 
             f"要接的画面都不能用：{'；'.join(lost)}。重拍这些镜头，或给这个地点画站位图、给出镜的人定妆照" if lost else
             "give its location a place or a stage, or cast someone with a sheet"))
     if len(images) > MAX_IMAGES:
-        raise ValueError(f"{g['id']}: {len(images)} reference images, Seedance 2.6 takes at most {MAX_IMAGES} -- split it")
+        raise ValueError(f"{g['id']}: {len(images)} reference images, Magi-2 takes at most {MAX_IMAGES} -- split it")
     refs = [i["path"] for i in images]
     prompt = take_prompt(p, s, shots, images)
     if len(prompt) > MAX_PROMPT:
-        raise ValueError(f"{g['id']}: the prompt has {len(prompt)} characters, Seedance 2.6 takes {MAX_PROMPT}")
+        raise ValueError(f"{g['id']}: the prompt has {len(prompt)} characters, Magi-2 takes {MAX_PROMPT}")
     dst = folder / f"{g['id']}.mp4"
     write(dst.with_suffix(".prompt.txt"), prompt)
     aspect = p.brief["aspect"]
@@ -1080,13 +1099,12 @@ def _shoot(p: Project, s: dict, g: dict, force: bool, poll: float = LUMOS_POLL, 
                              + (f"用 pick {p.name} {g['id']} 列出各版，选最好的一版。" if solo else
                                 f"满 {GEN_MIN_SECONDS} 秒的镜头用 --solo 单拍，其余用 pick {p.name} <镜号> 逐镜选最好的一版。"))
         uploaded = [_upload(r, "image-to-video") for r in refs]
-        return lumos.submit_seedance_reference(prompt, uploaded, duration=seconds, aspect_ratio=aspect,
-                                               resolution=RESOLUTION)
+        return lumos.submit_image_to_video(prompt, uploaded, duration=seconds, aspect_ratio=aspect)
 
     fp = _fingerprint(prompt, seconds, MODEL, RESOLUTION, "reference", aspect, *(_content(r) for r in refs))
     relay = {i["shot"]: i["source"] for i in images if i["kind"] == "relay"}     # the clips the frames came from
     _wait_download(p, f"clip:{g['id']}", submit, dst, fingerprint=fp, reroll=force, poll=poll,
-                   replacing=(lambda: takes.keep(p, shots[0]["id"])) if solo else None)
+                   landed=media.drop_repeats, replacing=(lambda: takes.keep(p, shots[0]["id"])) if solo else None)
     if solo:
         result = dst
         dst.with_suffix(".src.json").unlink(missing_ok=True)

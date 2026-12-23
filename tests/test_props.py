@@ -1,15 +1,17 @@
 """Props of the script: one drawn picture each, given to every image that names it and every shot that lists it, kept
 by a variant; the notes on the story, and a take's line on how the shot before it ended."""
 import copy
+import io
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from boomer.drama import creative, look, render, stills
-from boomer.drama.project import Project, read, write
+from boomer.drama import creative, listen, look, media, render, stills
+from boomer.drama.project import Project, read, version, write
 from tests import accept_all_images
 
 
@@ -206,6 +208,124 @@ class StoryNotesTest(unittest.TestCase):
         rows = creative.batch_notes(films)
         self.assertEqual(len(rows), 4)
         self.assertIn("在 甲、乙 里几乎一样", rows[3])
+
+
+class SizeTest(unittest.TestCase):
+    """A prop's size: given to every picture and take, noted when missing, and judged alike in every shot."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.p = Project(Path(folder.name) / "测试")
+        write(self.p.path("brief.json"), {"aspect": "9:16", "max_seconds": 60})
+        self.s = base()
+        self.s["props"][0]["size"] = "两米长，坐垫到大人的膝盖。"
+        write(self.p.path("script.json"), self.s)
+
+    def test_the_size_is_told_wherever_the_prop_is_given(self):
+        self.assertEqual(creative.check(self.p), [])
+        accept_all_images(self.p)
+        said = render.take_prompt(self.p, self.s, self.s["shots"][2:])
+        self.assertIn("真实大小：两米长，坐垫到大人的膝盖，每个镜头里都是这么大", said)
+        key = next(e for e in stills.entries(self.s) if e["id"] == "key-S01")
+        texts = [r["text"] for r in stills._sources(self.p, self.s, key) if r["kind"] == "prop"]
+        self.assertIn("真实大小：两米长", texts[0])
+        self.assertIn("是同一件；大小、位置和角度按下面写的来", texts[1])           # no size: worded as before
+        self.assertTrue(any("雪橇 sled（两米长" in r for r in look.checklist(self.s, self.s["shots"][0])))
+        self.s["props"][0]["size"] = 2
+        write(self.p.path("script.json"), self.s)
+        self.assertIn("prop sled: size must be text", creative.check(self.p))
+
+    def test_props_without_a_size_and_big_things_that_are_no_props_are_noted(self):
+        del self.s["props"][0]["size"]
+        self.assertIn("雪橇 没写 size", "\n".join(creative._size_notes(self.s)))
+        self.s["props"][0]["size"] = "两米长"
+        self.assertEqual(creative._size_notes(self.s), [])                       # the cup is in one shot only
+        self.s["locations"][0]["stage"] = {"width": 8, "marks": [
+            {"item": "大白熊", "x": 0.5, "z": 0.5, "w": 0.3}, {"item": "木门", "x": 0.9, "z": 0.9, "h": 2.2},
+            {"item": "水桶", "x": 0.1, "z": 0.5, "h": 0.4}]}
+        for x in self.s["shots"][:2]:
+            x["video_prompt"] += "，白熊、水桶在木门旁边"
+        self.assertEqual([n.split("是几镜")[0] for n in creative._size_notes(self.s)], ["白熊（S01、S02）"])
+
+    def shown(self, *ids):
+        for sid in ids:
+            clip = self.p.path("clips", f"{sid}.mp4")
+            clip.parent.mkdir(exist_ok=True)
+            clip.write_bytes(sid.encode())
+            write(look.record_path(self.p, sid), {"source": version(clip), "shown": version(clip), "hints": []})
+
+    def test_a_shot_passes_only_with_a_size_that_agrees_with_the_others(self):
+        self.shown("S01", "S03")
+        good = {"picture_ok": True}
+        for update, why in ((good, "scale 写量出的米数"), ({**good, "scale": {"sled": "大"}}, "metres"),
+                            ({**good, "scale": {"cup": 1}}, "metres"), ({**good, "scale": {"sled": 0}}, "metres")):
+            with self.subTest(update=update), self.assertRaisesRegex(ValueError, why):
+                look.note(self.p, "S01", update)
+        with redirect_stdout(io.StringIO()):
+            listen.note(self.p, {"S01": {**good, "scale": {"sled": 2.0}}})
+            with self.assertRaisesRegex(ValueError, "S03: 雪橇在这镜量出 1.2 米，S01 2 米：同一件东西大小变了"):
+                listen.note(self.p, {"S03": {**good, "scale": {"sled": 1.2}}})
+            listen.note(self.p, {"S03": {**good, "scale": {"sled": None}}})         # nothing there to judge it by
+            with self.assertRaisesRegex(ValueError, "大小变了"):                     # two of one batch
+                listen.note(self.p, {k: {**good, "scale": {"sled": v}} for k, v in (("S01", 1.2), ("S03", 2.0))})
+            # the wrong one is recorded as a fault: the other passes with it, in one batch
+            listen.note(self.p, {"S01": {"picture_issues": ["雪橇小了一半"]}, "S03": {**good, "scale": {"sled": 1.2}}})
+        self.assertEqual(read(look.record_path(self.p, "S03"))["scale"], {"sled": 1.2})
+
+    def test_the_scale_board_shows_each_sized_prop_from_start_to_end(self):
+        import shutil
+        if not shutil.which("ffmpeg"):
+            self.skipTest("requires ffmpeg")
+        self.assertIsNone(look.scale_board(self.p, self.s))
+        accept_all_images(self.p)
+        self.p.path("clips").mkdir(exist_ok=True)
+        for sid in ("S01", "S03"):
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=360x640:rate=24:d=1",
+                            "-pix_fmt", "yuv420p", str(self.p.path("clips", f"{sid}.mp4"))], check=True)
+        with patch.object(look, "draw_rows", wraps=look.draw_rows) as drawn:
+            self.assertTrue(look.scale_board(self.p, self.s).is_file())
+        rows = drawn.call_args.args[0]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual([label for _, label in rows[0][1]],
+                         ["道具图", "master-L", "key-S01", "key-S03"]
+                         + [f"{sid} {t}" for sid in ("S01", "S03") for t in ("开头", "中间", "结尾")])
+
+
+class SpeedTest(unittest.TestCase):
+    """Fast shots that would come out as slow motion."""
+
+    def test_a_fast_shot_needs_something_passing_and_no_spare_time(self):
+        shot = {"id": "S01", "seconds": 4, "camera": "在车前方后退跟拍，慢慢推近", "video_prompt": "车高速冲下坡",
+                "dialogue": [{"who": "a", "line": "快跑快跑快跑快跑"}]}
+        notes = lambda **new: [n for n in creative._speed_notes({"shots": [{**shot, **new}]})]
+        self.assertEqual(len(notes()), 1)
+        self.assertIn("拍出来像慢放", notes()[0])
+        self.assertEqual(notes(camera="后退跟拍，两旁的木桩唰唰掠过"), [])
+        self.assertEqual(notes(camera="固定"), [])
+        self.assertEqual(notes(video_prompt="两人慢慢走"), [])
+        self.assertIn("高速动作留了 6 秒，台词和动作约 4 秒就够", notes(camera="固定", gen_seconds=6)[0])
+
+    def test_the_take_is_measured_only_when_the_script_wants_it_fast(self):
+        import shutil
+        if not shutil.which("ffmpeg"):
+            self.skipTest("requires ffmpeg")
+        with tempfile.TemporaryDirectory() as folder:
+            clips = {}
+            for name, step in (("slow", 2), ("fast", 16)):                        # px a frame at 640 px high
+                clips[name] = Path(folder) / f"{name}.mp4"
+                subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                                "testsrc2=size=1440x640:rate=1:d=1,noise=alls=60:allf=0,gblur=3,loop=loop=30:size=1,fps=24,"
+                                f"crop=360:640:x='n*{step}':y=0", "-frames:v", "24", "-pix_fmt", "yuv420p",
+                                str(clips[name])], check=True)
+            fast = {"video_prompt": "车高速冲下坡"}
+            self.assertLess(max(media.pace(clips["slow"])), look.SLOW_PACE)
+            self.assertEqual([h["kind"] for h in look._pace_hint(fast, clips["slow"])], ["slow"])
+            self.assertEqual(look._pace_hint(fast, clips["fast"]), [])
+            self.assertEqual(look._pace_hint({"video_prompt": "车停着"}, clips["slow"]), [])
+            with patch.object(media, "pace", return_value=[0.05] * 18 + [0.4] * 30):     # only its start is slow
+                [hint] = look._pace_hint(fast, clips["fast"])
+            self.assertEqual((hint["t"], hint["until"]), (0.0, 2.0 - 1 / 12))
 
 
 class PlacesBoardTest(unittest.TestCase):

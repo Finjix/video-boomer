@@ -27,10 +27,14 @@ from boomer.drama.project import Project, read, version, write
 FREEZE_DIFF = 0.15        # a frame this close to the one before is a copy
 FREEZE_FRAMES = 8         # this many copies in a row inside the moving part: the picture stops
 STILL_MEDIAN = 0.2        # median frame difference under this: the whole take hardly moves (real takes: 0.37-2.4)
+SLOW_PACE = 0.16          # a shot written as fast whose picture moves less than this (media.pace; slow-looking real takes:
+                          # 0.09-0.15, ones that look fast: 0.16-0.33)
+SLOW_STRETCH = 0.1        # ... or less than this for a whole second of it, however fast the rest is
+SCALE_DRIFT = 1.25        # a prop judged this many times larger or smaller than in the film's other shots changed size
 FLASH_LEVEL = 10.0        # a jump of mean luma (0-255) that comes back within 3 frames: a flash
 STRIPS = 5                # 6 fps strips drawn around motion hints, the most telling kinds first
 CROWD_WORDS = ("群演", "路人", "人群", "众人", "行人", "顾客", "观众", "围观", "排队")
-# height of the largest face over the frame height, per shot size (720p takes), and how far off is reported
+# height of the largest face over the frame height, per shot size, and how far off is reported
 SIZE_RATIO = {"大特写": (0.45, 1.0), "特写": (0.3, 0.7), "近景": (0.2, 0.45), "中近景": (0.15, 0.36),
               "中景": (0.08, 0.25), "中全景": (0.05, 0.16), "全景": (0.0, 0.12), "远景": (0.0, 0.07),
               "大远景": (0.0, 0.05)}
@@ -43,7 +47,7 @@ SPEAKER_SAMPLES = 6       # mouth samples of each face needed during the line
 AVOID = {"subtitle", "text", "flash", "black", "still"}        # stretches no later take may copy
 DOUBT = {"extra", "twin", "stranger", "count", "freeze", "worn"}  # ... nor these, where there is a choice
 GENERIC = ("字幕、乱码文字或水印", "手指、手臂和腿是否畸形或多出来", "脸和服装是否跟定妆照一致、前后镜头是否换了样",
-           "人或道具凭空出现、消失或穿过别的东西", "人和物比例是否真实", "视线方向和左右关系是否接得上",
+           "人或道具凭空出现、消失或穿过别的东西", "人和物比例是否真实、和前后镜头是否一样大", "视线方向和左右关系是否接得上",
            "口型是否对上说话的人", "动作有没有做完、做对")
 _GALLERIES: dict = {}
 _GALLERY_LOCK = threading.Lock()
@@ -104,6 +108,12 @@ def checklist(s: dict, shot: dict) -> list[str]:
     if props:
         rows.append("道具（样式、颜色和新旧跟道具图、前后镜头一致）：" + "、".join(
             f"{x.get('name') or x['id']}" + (f"（{x['look_zh']}）" if x.get("look_zh") else "") for x in props))
+    sized = creative.sized_props(s, shot)
+    if sized:
+        rows.append("大小（拿旁边的人当尺子量，再和前后镜头比，用 scale 记下量出的米数）：" + "、".join(
+            f"{x['name']} {x['id']}（{x['size']}）" for x in sized))
+    if creative.is_fast(shot):
+        rows.append("速度：看起来要真的快，近处有东西掠过；像慢放、飘着走就记成画面问题")
     for field, label in (("video_prompt", "动作"), ("must_show", "必须拍清"), ("acting", "表演"),
                          ("end_state", "结束时"), ("changes", "本镜造成的持久变化"), ("background", "背景")):
         if shot.get(field):
@@ -320,6 +330,28 @@ def _fewer_hints(names: dict, cast: list, by_frame: dict[int, list[dict]]) -> li
     return hints
 
 
+def _pace_hint(shot: dict, clip: Path) -> list[dict]:
+    """A shot the script wants fast whose picture hardly moves, all of it or for a second of it."""
+    from statistics import median
+    if not creative.is_fast(shot):
+        return []
+    try:
+        steps = media.pace(clip)
+    except ImportError:
+        return []
+    if not steps:
+        return []
+    speed, second = median(steps), media.PACE_FPS
+    if speed < SLOW_PACE:
+        return [{"t": 0.0, "kind": "slow", "text": f"脚本写的是高速，画面每秒只移动 {speed:.0%} 个画面高：像不像慢放"
+                                                   f"（看着快的镜头在 {SLOW_PACE:.0%} 以上）"}]
+    slow = [k for k in range(len(steps) - second + 1) if median(steps[k:k + second]) < SLOW_STRETCH]
+    if not slow:
+        return []
+    a, b = slow[0] / second, (slow[-1] + second) / second
+    return [{"t": a, "until": b, "kind": "slow", "text": f"脚本写的是高速，{a:.1f}–{b:.1f}s 画面几乎不往前走：这一段像不像慢放"}]
+
+
 def _size_hint(shot: dict, found: list[dict], samples: int, height: int) -> list[dict]:
     """The script's shot size against the largest face: only a size far off is reported (wide shots often show no
     face big enough to measure, and over-the-shoulder shots have a head in the way)."""
@@ -433,7 +465,7 @@ def prepare(p: Project, shot: dict, force: bool = False) -> dict:
         diffs, levels, spreads = media.signal(clip, spread=True)
         rate = media.fps(clip)
         seconds = len(diffs) / rate if diffs else media.duration(clip)
-        hints = _motion_hints(diffs, levels, spreads, rate) + _plan_hints(p, sid, seconds)
+        hints = _motion_hints(diffs, levels, spreads, rate) + _plan_hints(p, sid, seconds) + _pace_hint(shot, clip)
         samples, found, motion = [], [], {}
         state = "off"
         if vision:
@@ -480,7 +512,7 @@ def prepare(p: Project, shot: dict, force: bool = False) -> dict:
                   "hints": [{k: v for k, v in h.items() if k != "face"} for h in sorted(hints, key=lambda h: h["t"])],
                   "people": people, "picture_ok": None, "picture_issues": []}
         if old.get("source") == current:
-            result.update({k: old[k] for k in ("picture_ok", "picture_issues", "seen", "shown") if k in old})
+            result.update({k: old[k] for k in ("picture_ok", "picture_issues", "seen", "scale", "shown") if k in old})
         write(record, result)
         return result
 
@@ -671,7 +703,7 @@ def people_board(p: Project, s: dict, records: dict[str, dict]) -> Path | None:
             if full is None:
                 continue
             x, y, w, h = seen["box"]
-            k = 720 / int(next(v for v in media.probe(clip)["streams"] if v["codec_type"] == "video")["height"])
+            k = 720 / faces.frame_size(clip)[1]           # the box was found on a frame of this size
             box = (max(0, int((x - 0.9 * w) * k)), max(0, int((y - 0.5 * h) * k)),
                    min(full.width, int((x + 1.9 * w) * k)), min(full.height, int((y + 3.6 * h) * k)))
             piece = full.crop(box)
@@ -718,6 +750,32 @@ def places_board(p: Project, s: dict) -> Path | None:
             rows.append((f"{prop.get('name') or prop['id']}：样式、颜色和新旧是否前后一样",
                          ([(_thumb(image, height), "道具图")] if image.exists() else []) + frames))
     return draw_rows(rows, p.path("review", "places.jpg"), width=2400) if rows else None
+
+
+def scale_board(p: Project, s: dict) -> Path | None:
+    """review/scale.jpg: for each prop with a size, its picture, the drawn images it is in, then the opening, the middle
+    and the end of every shot with it, in the film's order. The same thing larger or smaller than in the shot before
+    stands out."""
+    from boomer.drama import stills
+    height = 260 if p.brief["aspect"] == "16:9" else 420
+    rows = []
+    for prop in s.get("props", []):
+        shots = [x for x in s["shots"] if prop in creative.sized_props(s, x) and p.path("clips", f"{x['id']}.mp4").exists()]
+        if not shots:
+            continue
+        cells = [(_thumb(image, height), "道具图")] if (image := stills.prop_image(p, prop)).exists() else []
+        cells += [(_thumb(stills.path(p, e["id"]), height), e["id"]) for e in stills.entries(s)
+                  if e["kind"] in ("master", "stage", "key") and prop["id"] in e["props"] and stills.path(p, e["id"]).exists()]
+        for x in shots:
+            clip = p.path("clips", f"{x['id']}.mp4")
+            stats = media.motion_stats(clip)
+            a, b = stats["start"], max(stats["start"], stats["end"] - 0.15)
+            for t, label in ((a, "开头"), ((a + b) / 2, "中间"), (b, "结尾")):
+                im = _still(clip, t, height)
+                if im:
+                    cells.append((im, f"{x['id']} {label}"))
+        rows.append((f"{prop['name']}：{prop['size']}。每镜拿旁边的人当尺子，和前一格比是不是一样大", cells))
+    return draw_rows(rows, p.path("review", "scale.jpg"), width=2400) if rows else None
 
 
 def film_board(p: Project, s: dict) -> Path | None:
@@ -812,6 +870,9 @@ def run(p: Project, ids: list[str] | None = None, force: bool = False) -> list[d
     board = places_board(p, s) if len(everyone) > 1 else None
     if board:
         print(f"场景对照：{board}（每个地点和每件道具在各镜里的样子，看陈设、光线、道具有没有变）", flush=True)
+    board = scale_board(p, s)
+    if board:
+        print(f"大小对照：{board}（写了 size 的东西在各镜的开头、中间和结尾：拿旁边的人当尺子，逐格和前一镜比）", flush=True)
     board = film_board(p, s) if len(everyone) > 1 else None
     if board:
         print(f"整片对照：{board}（按成片顺序每镜的开头和结尾，标着该入画的人：先数人，再看前后接不接得上）", flush=True)
@@ -820,9 +881,9 @@ def run(p: Project, ids: list[str] | None = None, force: bool = False) -> list[d
     return out
 
 
-def checked(p: Project, sid: str, update: dict) -> dict:
+def checked(p: Project, sid: str, update: dict, batch: dict | None = None) -> dict:
     """The take's look record with the verdict applied, or ValueError if `look` has not shown this take or the
-    verdict is malformed. Nothing is written."""
+    verdict is malformed. `batch` holds the verdicts recorded together with it ({shot: update}). Nothing is written."""
     clip = p.path("clips", f"{sid}.mp4")
     rec = read(record_path(p, sid), {})
     if not clip.exists() or rec.get("source") != version(clip) or rec.get("shown") != rec.get("source"):
@@ -837,7 +898,43 @@ def checked(p: Project, sid: str, update: dict) -> dict:
     if update.get("picture_ok") is False and not issues:
         raise ValueError(f"{sid}: picture_ok false needs picture_issues (what is wrong, in words)")
     _count(p, sid, update)
+    _scale(p, sid, update, batch or {})
     return {**rec, **update}
+
+
+def _scale(p: Project, sid: str, update: dict, batch: dict) -> None:
+    """A shot of people with a sized prop passes only with `scale`: the metres the whole thing (standing, laid out)
+    comes to in this shot measured against the people beside it, or null where nothing in the picture tells. The
+    values of the film's passed shots must agree."""
+    s = p.script()
+    shot = next((x for x in s["shots"] if x["id"] == sid), {})
+    sized = {x["id"]: x for x in creative.sized_props(s, shot)}
+    scale = update.get("scale")
+    if scale is not None and not (isinstance(scale, dict) and set(scale) <= set(sized) and all(
+            v is None or isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 for v in scale.values())):
+        raise ValueError(f"{sid}: scale gives metres (or null) for the shot's sized props "
+                         f"({', '.join(sized) or 'it has none'})")
+    if update.get("picture_ok") is not True or not sized or not shot.get("cast"):
+        return
+    lost = [i for i in sized if i not in (scale or {})]
+    if lost:
+        example = json.dumps({i: 1.5 for i in lost})
+        raise ValueError(f"{sid}: 这一镜有{'、'.join(sized[i]['name'] for i in lost)}。打开 review/scale.jpg，拿旁边的人（约 1.7 米）"
+                         f"当尺子量它整件多大，用 scale 写量出的米数，例如 {{\"scale\": {example}}}；画面里没有能比的写 null")
+    for i, value in scale.items():
+        others = {}
+        for x in s["shots"]:
+            rec = batch.get(x["id"]) if x["id"] in batch else read(record_path(p, x["id"]), {})
+            clip = p.path("clips", f"{x['id']}.mp4")
+            if x["id"] == sid or not isinstance(rec, dict) or rec.get("picture_ok") is not True or not clip.exists() \
+                    or x["id"] not in batch and rec.get("source") != version(clip):
+                continue
+            if (rec.get("scale") or {}).get(i):
+                others[x["id"]] = rec["scale"][i]
+        off = [f"{k} {v:g} 米" for k, v in others.items() if value and max(v / value, value / v) > SCALE_DRIFT]
+        if off:
+            raise ValueError(f"{sid}: {sized[i]['name']}在这镜量出 {value:g} 米，{'、'.join(off)}：同一件东西大小变了，"
+                             f"对照 size（{sized[i]['size']}）把不对的那镜写进 picture_issues")
 
 
 def _count(p: Project, sid: str, update: dict) -> None:
@@ -866,8 +963,8 @@ def _count(p: Project, sid: str, update: dict) -> None:
                          + "，和脚本的 cast 对不上，不能记成没问题：写进 picture_issues，或改正脚本")
 
 
-def note(p: Project, sid: str, update: dict) -> dict:
+def note(p: Project, sid: str, update: dict, batch: dict | None = None) -> dict:
     """Record the picture verdict of the current take (picture_ok, picture_issues)."""
-    rec = checked(p, sid, update)
+    rec = checked(p, sid, update, batch)
     write(record_path(p, sid), rec)
     return rec

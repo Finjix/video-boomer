@@ -132,28 +132,36 @@ def gallery(sheets: dict[str, Path]) -> tuple[dict[str, list], list]:
     return own, prints
 
 
-def frames(clip: Path, fps: float = SAMPLE_FPS):
-    """(seconds, BGR frame) of the clip at `fps`: the frame shown at each sample time (round=up, so sample k is the
-    source frame at k/fps, not two frames later)."""
-    import numpy as np
+def frame_size(clip: Path) -> tuple[int, int]:
+    """(width, height) the clip's frames are sampled at: a short side of at most 720 px, the size the face and text
+    thresholds are set for. Every box found on a sample is in these coordinates."""
     v = next(s for s in media.probe(clip)["streams"] if s["codec_type"] == "video")
     w, h = int(v["width"]), int(v["height"])
+    k = min(1.0, 720 / min(w, h))
+    return round(w * k), round(h * k)
+
+
+def frames(clip: Path, fps: float = SAMPLE_FPS):
+    """(seconds, BGR frame at frame_size) of the clip at `fps`: the frame shown at each sample time (round=up, so
+    sample k is the source frame at k/fps, not two frames later)."""
+    import numpy as np
+    w, h = frame_size(clip)
     raw = subprocess.run([media.FFMPEG, "-v", "error", "-i", str(clip), "-map", "0:v:0", "-vf",
-                          f"setpts=PTS-STARTPTS,fps={fps}:round=up", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
-                         capture_output=True).stdout
+                          f"setpts=PTS-STARTPTS,fps={fps}:round=up,scale={w}:{h}:flags=area", "-f", "rawvideo", "-pix_fmt",
+                          "bgr24", "-"], capture_output=True).stdout
     n = len(raw) // (w * h * 3)
     video = np.frombuffer(raw, np.uint8, count=n * w * h * 3).reshape(n, h, w, 3)     # views, no copies
     return [(k / fps, video[k]) for k in range(n)]
 
 
 def frames_between(clip: Path, start: float, end: float, fps: float):
-    """(seconds, BGR frame) of the clip from `start` to `end` at `fps`."""
+    """(seconds, BGR frame at frame_size) of the clip from `start` to `end` at `fps`."""
     import numpy as np
-    v = next(s for s in media.probe(clip)["streams"] if s["codec_type"] == "video")
-    w, h = int(v["width"]), int(v["height"])
+    w, h = frame_size(clip)
     raw = subprocess.run([media.FFMPEG, "-v", "error", "-ss", f"{max(0.0, start):.3f}", "-t", f"{end - start:.3f}",
-                          "-i", str(clip), "-map", "0:v:0", "-vf", f"setpts=PTS-STARTPTS,fps={fps}:round=up",
-                          "-f", "rawvideo", "-pix_fmt", "bgr24", "-"], capture_output=True).stdout
+                          "-i", str(clip), "-map", "0:v:0", "-vf",
+                          f"setpts=PTS-STARTPTS,fps={fps}:round=up,scale={w}:{h}:flags=area", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
+                         capture_output=True).stdout
     n = len(raw) // (w * h * 3)
     video = np.frombuffer(raw, np.uint8, count=n * w * h * 3).reshape(n, h, w, 3)
     return [(max(0.0, start) + k / fps, video[k]) for k in range(n)]

@@ -271,6 +271,25 @@ def motion(src: Path) -> list[float]:
     return signal(src)[0]
 
 
+PACE_FPS = 12
+
+
+def pace(src: Path, fps: float = PACE_FPS, height: int = 320) -> list[float]:
+    """How fast the picture moves at each step of 1/fps second, in frame heights a second: the 90th percentile of
+    optical flow, i.e. the fastest tenth of the frame (what is near the camera, the subject)."""
+    import cv2
+    import numpy as np
+    v = next(x for x in probe(src)["streams"] if x["codec_type"] == "video")
+    width = round(int(v["width"]) * height / int(v["height"]) / 2) * 2
+    raw = subprocess.run([FFMPEG, "-v", "error", "-i", str(src), "-map", "0:v:0", "-vf",
+                          f"setpts=PTS-STARTPTS,fps={fps},scale={width}:{height}:flags=area", "-f", "rawvideo", "-pix_fmt",
+                          "gray", "-"], capture_output=True).stdout
+    count = len(raw) // (width * height)
+    grey = np.frombuffer(raw, np.uint8, count=count * width * height).reshape(count, height, width)
+    return [float(np.percentile(np.hypot(flow[..., 0], flow[..., 1]), 90)) * fps / height for a, b in zip(grey, grey[1:])
+            for flow in [cv2.calcOpticalFlowFarneback(a, b, None, 0.5, 4, 21, 3, 5, 1.1, 0)]]
+
+
 BLACK_LEVEL = 24.0     # mean luma (0-255, video range starts at 16) of a black frame ...
 BLACK_SPREAD = 40.0    # ... whose brightest and darkest pixels are this close: nothing to see
 FADE_FRAMES = 6        # a steady slide to or from black over at least this many frames at a clip's edge: a fade
@@ -316,10 +335,39 @@ def dark_edges(levels: list[float], spreads: list[float]) -> tuple[int, int]:
 
 
 def fps(src: Path) -> float:
-    """The video stream's frame rate (Seedance 2.6 renders 24 fps)."""
+    """The video stream's frame rate."""
     rate = next(s for s in probe(src)["streams"] if s["codec_type"] == "video")["r_frame_rate"]
     num, den = (float(x) for x in rate.split("/"))
     return num / den
+
+
+REPEAT_CYCLE = 25      # Magi-2 sends 24 fps pictures as 25 fps: one frame in 25 is a copy of the one before
+
+
+def repeat_phase(diffs: list[float]) -> int | None:
+    """Which frame of every REPEAT_CYCLE is a copy (24 in the takes measured), from the frame differences: the place
+    in the cycle that is stillest, when it is less than half as lively as the take. None when no place stands out."""
+    from statistics import median
+    if len(diffs) <= REPEAT_CYCLE:
+        return None
+    places = {k: median(diffs[k or REPEAT_CYCLE::REPEAT_CYCLE]) for k in range(REPEAT_CYCLE)}
+    k = min(places, key=places.get)
+    return k if places[k] < 0.5 * median(diffs[1:]) else None
+
+
+def drop_repeats(src: Path) -> bool:
+    """Turn a 25 fps take that repeats a frame every second into the 24 fps it was made at, in place: the copies go,
+    every other frame and the sound stay as they are, and so does the length. Dropped by position: FFmpeg's decimate
+    garbles the first second. A take at another rate or with no regular copy is left alone (False)."""
+    if abs(fps(src) - 25) > 0.01 or (k := repeat_phase(motion(src))) is None:
+        return False
+    tmp = src.with_name(f"{src.stem}.24fps{src.suffix}")
+    # an intermediate (split and cut again later): visually lossless
+    run([FFMPEG, "-v", "error", "-y", "-i", src, "-map", "0:v:0", "-map", "0:a?",
+         "-vf", f"select='not(eq(mod(n\\,{REPEAT_CYCLE})\\,{k}))',setpts=N/24/TB", "-r", "24", "-c:v", "libx264",
+         "-crf", "10", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "copy", tmp])
+    tmp.replace(src)
+    return True
 
 
 CUT_DIFF = 12.0        # media.motion (luma difference at 320 px) of a hard cut; motion inside a shot stays far lower
@@ -344,8 +392,8 @@ def cut_peaks(diffs: list[float]) -> list[int]:
     return peaks
 
 
-# media.motion of a moving frame: calm Seedance 2.6 takes (a talking close-up, a fixed wide shot) run 0.12-0.5 with a
-# median of 0.27-0.47, a held frame measures under 0.02, and the padding copies (18 fps sent as 24) about 0.15-0.2
+# media.motion of a moving frame: calm takes (a talking close-up, a fixed wide shot; measured on Seedance 2.6) run
+# 0.12-0.5 with a median of 0.27-0.47, a held frame measures under 0.02, and padding copies about 0.15-0.2
 MOVING_DIFF = 0.2
 
 
@@ -360,7 +408,8 @@ def motion_stats(src: Path) -> dict:
     body = sorted(diffs[1:])
     still = max(MOVING_DIFF, 0.15 * body[len(body) // 2])
     moving = [i for i, d in enumerate(diffs[1:], 1) if d >= still and head < i < len(diffs) - tail]
-    # Look for a repeated frame every fourth frame (18 fps padded to 24), not a stationary shot.
+    # Look for a repeated frame every fourth frame (18 fps padded to 24, as Seedance 2.6 does), not a stationary
+    # shot. Magi-2's one copy a second is dropped when the take lands (drop_repeats).
     repeated = [i for i, d in enumerate(diffs[1:], 1) if d < 0.2]
     periodic = sum(b - a == 4 for a, b in zip(repeated, repeated[1:]))
     return {"start": round(max(head, moving[0] - 1) / rate, 3) if moving else round(head / rate, 3),

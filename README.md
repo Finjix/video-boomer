@@ -3,9 +3,9 @@
 批量制作《无尽冬日》真人剧情广告。主创在当前对话里写故事和分镜、看画面、决定怎么剪，程序负责其余的事：
 
 - **参考图**　程序按脚本画站位图，Lumos 的 Nano Banana 3 画道具、空景、站位母版和关键帧，主创逐张审核。
-- **片段**　Lumos 的 Seedance 2.6 照着定妆照和这些图生成 720p 带同期声的视频。
+- **片段**　Lumos 的 Magi-2 照着定妆照和这些图生成 1080p 带同期声的视频。
 - **听和看**　本机 Qwen3-ASR 听台词，OpenCV 的人脸和文字检测给看片提示。
-- **成片**　FFmpeg 剪辑、混音、加字幕和封面，720p 片段放大到 1080p，导出 24 fps 的 MP4。
+- **成片**　FFmpeg 剪辑、混音、加字幕和封面，导出 1080p、24 fps 的 MP4。
 
 ## 文档
 
@@ -14,7 +14,7 @@
 | 从方向到交付的步骤、怎么审 | [剧情视频工作流](.claude/skills/drama-ad/SKILL.md) |
 | 故事、对白、镜头和生成的经验 | [创作手册](docs/drama-playbook.md) |
 | 脚本字段、记录格式、参考图、重试和导出的规则 | [项目文件说明](docs/drama-script-spec.md) |
-| Seedance 2.6 和 Nano Banana 3 的接口与实测 | [Lumos 接口](docs/lumos-seedance26.md) |
+| Magi-2 和 Nano Banana 3 的接口与实测 | [Lumos 接口](docs/lumos-magi2.md) |
 
 ## 准备
 
@@ -65,7 +65,7 @@ python -m boomer.drama final demo              # 剪辑、导出、准备复核�
 
 ## 单独生成视频
 
-不经过剧情流水线，直接用 Seedance 2.6：
+不经过剧情流水线，直接用 Magi-2，输出 1080p、25 fps：
 
 ```powershell
 python -m boomer v2v "提示词" --video src.mp4
@@ -73,8 +73,8 @@ python -m boomer i2v "提示词" --image a.png b.png --audio voice.mp3 --duratio
 python -m boomer status <generation_id>
 ```
 
-- `v2v` 参考 1–10 段视频（每段 2–30 秒），可带图片；`i2v` 参考 1–30 张图片。两者都可带最多 10 段音频。
-- `--duration` 4–30 秒，默认 5；`--aspect` 默认 16:9，可选 `adaptive`；`--resolution` 默认 `720p`，可选 `1080p`、`4k`；`--no-audio` 关闭同期声。
+- `v2v` 参考 1–5 段视频（总长 2–30 秒），可带最多 10 张图片；`i2v` 参考 1–10 张图片。两者都可带最多 5 段音频。
+- `--duration` 4–30 秒，默认 5；`--aspect` 默认 16:9；`--no-audio` 关闭同期声。
 - 下载到工作目录的 `output/`，或用 `--out` 指定。`--no-wait` 只提交；`--timeout` 限定本地等待秒数。
 - 每 60 秒查询一次，一直等到出结果。服务端确认超时失败后隔 3 分钟重提，最多 3 次，可能产生新费用。
 

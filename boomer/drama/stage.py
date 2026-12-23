@@ -16,7 +16,7 @@ from pathlib import Path
 from boomer.drama.project import ASSETS, Project, read, write
 
 FONT = ASSETS / "fonts" / "source-han-sans-sc" / "SourceHanSansSC-Heavy.otf"
-SIZE = (1800, 900)                    # two 900x900 panels, 2:1 (Seedance takes 2:5-5:2)
+SIZE = (1800, 900)                    # two 900x900 panels, 2:1
 PEOPLE_COLORS = ["#d94841", "#2f6fdf", "#e0a100", "#2e9e5b", "#8e44ad", "#e67e22", "#16a6b6", "#c2185b"]
 HEIGHTS = {"站": 1.7, "坐": 1.2, "蹲": 1.0, "跪": 1.1, "趴": 0.5, "躺": 0.45}
 FACINGS = {"镜头": (0, -1), "后": (0, 1), "左": (-1, 0), "右": (1, 0)}

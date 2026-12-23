@@ -40,7 +40,7 @@ FIELDS = {
     "script": {"title", "style", "cast", "locations", "props", "shots", "clip_groups", "cover", "story", "logline", "must_know",
                "terms", "review_notes"},
     "cast": {"id", "asset", "name", "look_zh", "voice"},
-    "prop": {"id", "name", "look_zh", "asset"},
+    "prop": {"id", "name", "look_zh", "size", "asset"},
     "location": {"id", "place", "blocking", "stage", "background_motion"},
     "shot": {"id", "seconds", "location", "cast", "shot", "camera", "video_prompt", "dialogue", "must_show", "acting",
              "end_state", "changes", "stage", "background", "music", "window", "gen_seconds", "solo", "continue_from",
@@ -68,7 +68,7 @@ def _label(kind: str, value) -> str:
 
 # Fields read as text; a number, list or null there is an input error.
 TEXT = {"script": ("title", "style", "logline", "review_notes"), "cast": ("asset", "name", "look_zh", "voice"),
-        "location": ("place", "blocking", "background_motion"), "prop": ("name", "look_zh", "asset"),
+        "location": ("place", "blocking", "background_motion"), "prop": ("name", "look_zh", "size", "asset"),
         "shot": ("location", "shot", "camera", "video_prompt", "must_show", "acting", "end_state", "changes",
                  "background", "logic", "music", "keyframe_prompt"),
         "dialogue": ("speaker", "emotion"), "cover": ("title", "subtitle")}
@@ -273,6 +273,67 @@ SCREEN_WORDS = ("显示", "写着", "屏幕", "面板", "字样", "标着", "牌
 
 
 OUT_OF_FRAME = ("画外", "不入画", "镜头外")
+FAST_WORDS = ("高速", "飞速", "飞快", "极快", "全速", "猛冲", "直冲", "冲坡", "狂奔", "飞奔", "疾驰", "飞驰")
+PASSING = ("掠过", "闪过", "擦过", "擦着", "冲出", "出画", "横穿", "飞过", "穿过", "唰唰", "甩在身后", "甩到身后")   # speed the viewer can see
+SAME_SPEED = ("跟拍", "后退", "倒退", "跟着", "跟随", "推近")      # a camera travelling along: the subject hangs still in frame
+FAST_REST = 2.0           # seconds a fast shot may run past its lines before the model fills them by moving slower
+FIXTURES = ("门", "窗", "墙", "洞", "柱")        # part of the building: the place's own pictures hold their size
+
+
+def is_fast(shot: dict) -> bool:
+    """The script asks for fast travel in this shot."""
+    return any(w in f"{shot.get('video_prompt') or ''}{shot.get('must_show') or ''}" for w in FAST_WORDS)
+
+
+def sized_props(s: dict, shot: dict) -> list[dict]:
+    """The props of the shot whose size the script gives."""
+    return [x for x in s.get("props", []) if x["id"] in (shot.get("props") or []) and (x.get("size") or "").strip()]
+
+
+def _speed_notes(s: dict) -> list[str]:
+    """Fast shots written in a way that comes out as slow motion."""
+    from boomer.drama import render
+    out = []
+    for x in s["shots"]:
+        if not is_fast(x):
+            continue
+        text = f"{x.get('camera') or ''}{x.get('video_prompt') or ''}"
+        if any(w in x.get("camera", "") for w in SAME_SPEED) and not any(w in text for w in PASSING):
+            out.append(f"{x['id']}: 写的是高速，镜头却和它同速走，画面里没有东西掠过，拍出来像慢放：让近处的东西唰唰掠过，"
+                       "或让它超过镜头、冲出画面")
+        longest = max(float(x.get("seconds") or 0), float(x.get("gen_seconds") or 0))
+        needed = max(render.GEN_MIN_SECONDS, render._spoken_seconds(x) + FAST_REST)
+        if longest > needed + 0.05:
+            out.append(f"{x['id']}: 高速动作留了 {longest:g} 秒，台词和动作约 {needed:g} 秒就够：多出来的时间模型会用放慢动作填满，"
+                       "缩短 seconds 和 gen_seconds，或多写一个动作")
+    return out
+
+
+def _size_notes(s: dict) -> list[str]:
+    """Things whose size will drift between takes: a prop with no size given, a big thing several shots are about that
+    is not a prop."""
+    from boomer.drama import stage
+    shots, props, out = s["shots"], s.get("props", []), []
+    blank = [x["name"] for x in props if not (x.get("size") or "").strip()
+             and sum(1 for y in shots if x["id"] in (y.get("props") or []) and y.get("cast")) >= 2]
+    if blank:
+        out.append(f"{'、'.join(blank)} 没写 size：写真实尺寸和跟人比到哪（会蹲会躺的每种姿势都写），不然每次生成的大小都不一样，看片时也没有尺子")
+    big: dict[str, list[str]] = {}
+    for loc in s.get("locations", []):
+        room = stage._stage(loc)
+        for m in stage._marks(loc):
+            name = (m.get("item") or "").lstrip("大小")
+            wide = float(m.get("w") or 0) * float(room.get("width") or 6)
+            if len(name) < 2 or name.endswith(FIXTURES) or max(wide, float(m.get("h") or 0)) < 1.5 \
+                    or any(name in x["name"] or x["name"] in name for x in props):
+                continue
+            where = [x["id"] for x in shots if x.get("location") == loc["id"] and x.get("cast")
+                     and name in " ".join(str(x.get(k) or "") for k in ("shot", "video_prompt", "must_show", "keyframe_prompt"))]
+            if len(where) >= 2:
+                big[name] = where
+    out += [f"{name}（{'、'.join(where)}）是几镜都要拍的大件，没写进 props：没有参考图和 size，换个景别大小就会变"
+            for name, where in big.items()]
+    return out
 
 
 def left_out(s: dict, shot: dict) -> list[str]:
@@ -384,7 +445,7 @@ def notes(p: Project) -> list[str]:
                 if phrase and not any(phrase in line for line in lines) and not any(
                         w in raw[max(0, m.start() - 8):m.start()] for w in SCREEN_WORDS):
                     out.append(f"{x['id']}: check {field} quote “{m[1]}” against dialogue")
-    out += _story_notes(s)
+    out += _story_notes(s) + _speed_notes(s) + _size_notes(s)
     from boomer.drama import stills
     for e in stills.entries(s):
         ready, why = stills.status(p, s, e)
@@ -453,7 +514,8 @@ def script_markdown(s: dict) -> str:
     must_know = s.get("must_know") or []
     rows += [f"- {item.get('shot', '')} 交代 {item.get('fact', '')}" if isinstance(item, dict) else f"- {item}"
              for item in (must_know if isinstance(must_know, list) else [must_know])]
-    rows += [f"- 道具 {x.get('name') or x['id']}：{x.get('look_zh') or x.get('asset')}" for x in s.get("props", [])]
+    rows += [f"- 道具 {x.get('name') or x['id']}：{x.get('look_zh') or x.get('asset')}"
+             + (f"；大小：{x['size']}" if x.get("size") else "") for x in s.get("props", [])]
     rows += ["", "| 镜 | 秒 | 节拍 | 因果 | 景别与运镜 | 入画（在场没入画） | 画面 | 台词 | 配乐 |", "|---|---|---|---|---|---|---|---|---|"]
     names = {c["id"]: c.get("name", c["id"]) for c in s.get("cast", [])}
     for sh in shots:
