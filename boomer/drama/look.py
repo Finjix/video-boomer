@@ -10,11 +10,12 @@ faces than the shot has people), a shot size far from the script, and whose mout
 hints go to clips/<shot>.look.json, each with the stretch it covers (t to until), and the board to
 clips/<shot>.look.jpg. `run` prints them under the shot's checklist, compares each person's face across the shots and
 draws review/people.jpg (every person's face and costume in every shot, side by side) and review/places.jpg (the
-same for every location and prop). The verdict is recorded with
-`note` (picture_ok / picture_issues) against this exact take, once `look` has shown it.
+same for every location and prop), and review/film.jpg, the whole film in order with who should be in each shot. The
+verdict is recorded with `note` (picture_ok / picture_issues, and who was seen in a shot of several people) against this exact take, once `look` has shown it.
 """
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import threading
@@ -35,6 +36,7 @@ SIZE_RATIO = {"大特写": (0.45, 1.0), "特写": (0.3, 0.7), "近景": (0.2, 0.
               "大远景": (0.0, 0.05)}
 SIZE_SLACK = 1.6
 DRIFT = 0.45              # a person's face in one shot this little like the same person in the location's other shots
+GONE_SECONDS = 1.0        # someone not recognised for this long to the end of the shot, while others are, may have vanished
 SPEAKER = 1.5             # someone else's mouth moves this many times more than the speaker's during a line ...
 SPEAKER_GAP = 0.12        # ... and by at least this much
 SPEAKER_SAMPLES = 6       # mouth samples of each face needed during the line
@@ -89,9 +91,13 @@ def checklist(s: dict, shot: dict) -> list[str]:
     rows = [f"景别运镜：{shot.get('shot', '')}{'，' + shot['camera'] if shot.get('camera') else ''}"]
     cast = shot.get("cast", [])
     if cast:
-        rows.append("出镜：" + "、".join(f"{names.get(w, w)}（{looks.get(w, '')}）" if looks.get(w) else names.get(w, w)
+        rows.append(f"出镜 {len(cast)} 人，从头到尾数一遍：" + "、".join(f"{names.get(w, w)}（{looks.get(w, '')}）" if looks.get(w) else names.get(w, w)
                                        for w in cast))
-        others = [names[c["id"]] for c in s.get("cast", []) if c["id"] not in cast]
+        away = creative.left_out(s, shot)
+        if away:
+            rows.append("在场但没写进 cast：" + "、".join(names[w] for w in away)
+                        + "。对照前后镜，这个构图里该看得到却没有，就记成画面问题")
+        others = [names[c["id"]] for c in s.get("cast", []) if c["id"] not in cast and c["id"] not in away]
         if others:
             rows.append("不该出现：" + "、".join(others) + "，以及长得像主演的群演")
     props = [x for x in s.get("props", []) if x["id"] in shot.get("props", [])]
@@ -287,6 +293,30 @@ def _face_hints(s: dict, shot: dict, found: list[dict], gallery: dict) -> list[d
                           "text": f"整镜没认出{names.get(who, who)}的脸"
                                   + (f"（最像的一张 {near['sim']:.2f}）" if near else "")
                                   + "：背身、遮挡、没入画，或长相变了"})
+    if not any(h["kind"] == "missing" for h in hints):
+        hints += _fewer_hints(names, shot.get("cast", []), by_frame)
+    return hints
+
+
+def _fewer_hints(names: dict, cast: list, by_frame: dict[int, list[dict]]) -> list[dict]:
+    """Fewer people than the shot should have: never that many faces at once, or someone recognised early on who is
+    not seen again while others still are."""
+    if len(cast) < 2 or len(by_frame) < 3:
+        return []
+    hints = []
+    most = max(len(fs) for fs in by_frame.values())
+    if most < len(cast):
+        hints.append({"t": 0.0, "kind": "fewer",
+                      "text": f"同一帧里最多看到 {most} 张脸，这一镜该有 {len(cast)} 人：背身、遮挡，还是少了人，逐个数一遍"})
+    for who in cast:
+        mine = [k for k, fs in by_frame.items() if any(f["who"] == who for f in fs)]
+        after = sorted(k for k in by_frame if mine and k > max(mine))
+        if len(mine) < 3 or len(after) < 4:
+            continue
+        last, end = by_frame[max(mine)][0]["t"], by_frame[after[-1]][0]["t"]
+        if end - last >= GONE_SECONDS and all(len(by_frame[k]) < len(cast) for k in after):
+            hints.append({"t": last, "until": end, "kind": "gone",
+                          "text": f"{last:.2f}s 之后没再认出{names.get(who, who)}，别人还在：转身、走开，还是凭空消失了"})
     return hints
 
 
@@ -450,7 +480,7 @@ def prepare(p: Project, shot: dict, force: bool = False) -> dict:
                   "hints": [{k: v for k, v in h.items() if k != "face"} for h in sorted(hints, key=lambda h: h["t"])],
                   "people": people, "picture_ok": None, "picture_issues": []}
         if old.get("source") == current:
-            result.update({k: old[k] for k in ("picture_ok", "picture_issues", "shown") if k in old})
+            result.update({k: old[k] for k in ("picture_ok", "picture_issues", "seen", "shown") if k in old})
         write(record, result)
         return result
 
@@ -690,6 +720,32 @@ def places_board(p: Project, s: dict) -> Path | None:
     return draw_rows(rows, p.path("review", "places.jpg"), width=2400) if rows else None
 
 
+def film_board(p: Project, s: dict) -> Path | None:
+    """review/film.jpg: the opening and the end of every shot there is, in the film's order, a row for each stay at a
+    place, labelled with who should be in frame. Someone who drops out of a scene stands out before anything is cut."""
+    names = _names(s)
+    height = 200 if p.brief["aspect"] == "16:9" else 320
+    rows: list[tuple[str, list]] = []
+    place = object()
+    for x in s["shots"]:
+        clip = p.path("clips", f"{x['id']}.mp4")
+        if x.get("location") != place:
+            place = x.get("location")
+            rows.append((f"{place or '（没写地点）'}：按成片顺序数人，看谁该在却不见了，动作和东西接不接得上", []))
+        if not clip.exists():
+            continue
+        stats = media.motion_stats(clip)
+        who = "、".join(names.get(w, w) for w in x.get("cast") or []) or "无主要人物"
+        away = "、".join(names.get(w, w) for w in creative.left_out(s, x))
+        for t, label in ((stats["start"], f"{x['id']} {who}"),
+                         (max(stats["start"], stats["end"] - 0.15), "结尾" + (f"，没写 {away}" if away else ""))):
+            im = _still(clip, t, height)
+            if im:
+                rows[-1][1].append((im, label))
+    rows = [r for r in rows if r[1]]
+    return draw_rows(rows, p.path("review", "film.jpg"), width=2400) if rows else None
+
+
 def across(s: dict, records: dict[str, dict]) -> list[str]:
     """A person whose face in one shot is far from their face in the location's other shots (4+ samples each)."""
     import numpy as np
@@ -756,6 +812,9 @@ def run(p: Project, ids: list[str] | None = None, force: bool = False) -> list[d
     board = places_board(p, s) if len(everyone) > 1 else None
     if board:
         print(f"场景对照：{board}（每个地点和每件道具在各镜里的样子，看陈设、光线、道具有没有变）", flush=True)
+    board = film_board(p, s) if len(everyone) > 1 else None
+    if board:
+        print(f"整片对照：{board}（按成片顺序每镜的开头和结尾，标着该入画的人：先数人，再看前后接不接得上）", flush=True)
     print("逐镜打开联系表和细看图，对照检查项和自动提示判断（提示只是线索，以画面为准），用 note 记录 picture_ok / picture_issues。",
           flush=True)
     return out
@@ -777,7 +836,34 @@ def checked(p: Project, sid: str, update: dict) -> dict:
         raise ValueError(f"{sid}: picture_ok true with picture_issues; drop one")
     if update.get("picture_ok") is False and not issues:
         raise ValueError(f"{sid}: picture_ok false needs picture_issues (what is wrong, in words)")
+    _count(p, sid, update)
     return {**rec, **update}
+
+
+def _count(p: Project, sid: str, update: dict) -> None:
+    """A shot of several people (or with someone at the place whom its cast leaves out) passes only with `seen`, the
+    cast ids counted in the picture, and only when nobody of its cast is missing from it."""
+    s = p.script()
+    shot = next((x for x in s["shots"] if x["id"] == sid), {})
+    names, cast, away = _names(s), shot.get("cast") or [], creative.left_out(s, shot)
+    seen = update.get("seen")
+    if seen is not None and not (isinstance(seen, list) and all(isinstance(w, str) and w in names for w in seen)):
+        raise ValueError(f"{sid}: seen lists the cast ids seen in the shot ({', '.join(names) or 'the script has no cast'})")
+    if update.get("picture_ok") is not True:
+        return
+    if seen is None:
+        if len(cast) > 1 or away:
+            ids = json.dumps(cast, ensure_ascii=False)
+            raise ValueError(f"{sid}: 这一镜该有 {'、'.join(names.get(w, w) for w in cast)}"
+                             + (f"，{'、'.join(names[w] for w in away)}在场但没写进 cast" if away else "")
+                             + f"。在画面里数过人，用 seen 写下看到的角色 ID，例如 {{\"picture_ok\": true, \"seen\": {ids}}}")
+        return
+    lost = [names.get(w, w) for w in cast if w not in seen]
+    extra = [names[w] for w in seen if w not in cast and w not in away]
+    if lost or extra:
+        raise ValueError(f"{sid}: " + "；".join(([f"没看到{'、'.join(lost)}"] if lost else [])
+                                               + ([f"多出{'、'.join(extra)}"] if extra else []))
+                         + "，和脚本的 cast 对不上，不能记成没问题：写进 picture_issues，或改正脚本")
 
 
 def note(p: Project, sid: str, update: dict) -> dict:

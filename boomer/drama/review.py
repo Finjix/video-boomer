@@ -145,12 +145,15 @@ def frames_and_sheets(p: Project, video: Path, timeline) -> list[Path]:
 
 def story(p: Project, edl: dict) -> list[dict]:
     """What each shot was meant to tell, beside when it plays and what is said, to read against the film."""
-    script = {s["id"]: s for s in p.script()["shots"]}
+    s = p.script()
+    script = {x["id"]: x for x in s["shots"]}
+    names = {c["id"]: c.get("name") or c["id"] for c in s.get("cast", [])}
     said: dict[str, list[str]] = {}
     times = _timeline(edl)
     for a, b, text in edit.subtitle_events(edl):
         said.setdefault(_shot_at(times, (a + b) / 2), []).append(text)
     return [{"id": r["id"], "start": round(a, 1), "end": round(b, 1), "said": said.get(r["id"], []),
+             "cast": [names.get(w, w) for w in (script.get(r["id"].split(".")[0]) or {}).get("cast") or []],
              **{k: (script.get(r["id"].split(".")[0]) or {}).get(k, "") for k in ("logic", "must_show")}}
             for a, b, r in times]
 
@@ -180,6 +183,7 @@ def run(p: Project, video: Path | None = None) -> dict:
         result = {
             "video": str(video), "subtitles": str(p.path("final", f"{p.name}.srt")),
             "metrics": metrics(p, edl, video), "speech_cuts": edit.check_speech_cuts(p, edl),
+            "subtitle_doubts": edit.subtitle_doubts(p, edl),
             "cuts": cuts.result(), "jumps": pairs.result()[1],
             "cut_board": str(pairs.result()[0]) if pairs.result()[0] else None, "story": story(p, edl),
             "audio": sound.result(), "sheets": [str(f) for f in frames.result()],
@@ -206,7 +210,7 @@ def markdown(r: dict) -> str:
            "看开头能否抓住人，关键动作是否清楚，人物和道具是否接得上，字幕和警示语是否遮挡画面。"
            "台词是否只说画面给不了的，有没有复述前情或替观众解释。",
            "", "下表列出源片听看状态。语速和切点由时间码及能量估算，成片仍需实际听看。", ""]
-    issues = [*r["cuts"], *r["jumps"], *r["speech_cuts"]]
+    issues = [*r["cuts"], *r["jumps"], *r["speech_cuts"], *(f"字幕和脚本不一样：{x}" for x in r["subtitle_doubts"])]
     issues += [f"{', '.join(m['quiet'])} 没有台词，看画面撑不撑得住"] if m["quiet"] else []
     issues += [f"语速可能偏快 {', '.join(m['fast_shots'])}"] if m["fast_shots"] else []
     issues += [f"字幕偏快 {s}" for s in m["fast_subs"]]
@@ -218,9 +222,9 @@ def markdown(r: dict) -> str:
     out += [f"- {item}" for item in issues] or ["自动检查未发现明显的切点或语速问题。"]
     def cell(text) -> str:
         return str(text).replace("|", "/").replace("\n", " ") or "—"
-    out += ["", "## 故事核对", "", "只看画面和字幕，逐镜对：该拍清的看不看得清，因果断没断。", "",
-            "| 镜 | 时间 | 因果 | 必须拍清 | 字幕 |", "|---|---|---|---|---|"]
-    out += [f"| {x['id']} | {x['start']}-{x['end']}s | {cell(x['logic'])} | {cell(x['must_show'])} | "
+    out += ["", "## 故事核对", "", "只看画面和字幕，逐镜对：该在的人在不在，该拍清的看不看得清，因果断没断。", "",
+            "| 镜 | 时间 | 该入画的人 | 因果 | 必须拍清 | 字幕 |", "|---|---|---|---|---|---|"]
+    out += [f"| {x['id']} | {x['start']}-{x['end']}s | {cell('、'.join(x['cast']))} | {cell(x['logic'])} | {cell(x['must_show'])} | "
             f"{cell(' / '.join(x['said']))} |" for x in r["story"]]
     out += ["", "## 逐镜数据", "", "| 镜 | 起点 | 时长 | 倍速 | 景别 | 运镜 | 源片声音 | 源片画面 | 估算字/秒 |",
             "|---|---|---|---|---|---|---|---|---|"]

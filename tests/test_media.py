@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from boomer.drama import creative, dialogue, edit, faces, listen, look, media, render, review, takes, upscale
+from boomer.drama import creative, dialogue, edit, faces, listen, look, media, render, review, takes
 from boomer.drama.project import Project, read, write
 from tests import accept_all_images
 
@@ -78,13 +78,13 @@ class MediaTest(unittest.TestCase):
         mp4 = Path(report["video"])
         info = media.probe(mp4)
         main, audio, thumb = info["streams"]
-        self.assertEqual((main["width"], main["height"], main["r_frame_rate"]), (2560, 1440, "24/1"))
+        self.assertEqual((main["width"], main["height"], main["r_frame_rate"]), (1920, 1080, "24/1"))
         self.assertEqual((main["codec_name"], main["pix_fmt"], audio["codec_name"], audio["sample_rate"]),
                          ("h264", "yuv420p", "aac", "44100"))
         self.assertEqual(thumb["disposition"]["attached_pic"], 1)
         from PIL import Image
         with Image.open(self.p.path("final", "cover.jpg")) as cover:
-            self.assertEqual(cover.size, (2560, 1440))
+            self.assertEqual(cover.size, (1920, 1080))
         self.assertEqual(int(main["nb_frames"]), 1 + sum(map(edit.frames, edl["shots"])))
         self.assertIn("无尽冬日", Path(report["subtitles"]).read_text(encoding="utf8"))
         self.assertEqual(mp4.read_bytes(), (self.p.dir.parent / mp4.name).read_bytes())
@@ -135,43 +135,10 @@ class MediaTest(unittest.TestCase):
         edl = read(self.p.path("edl.json"))
         report = read(self.p.path("review", "final_review.json"))
         main = media.probe(report["video"])["streams"][0]
-        self.assertEqual((main["width"], main["height"]), (1440, 2560))
+        self.assertEqual((main["width"], main["height"]), (1080, 1920))
         self.assertEqual(int(main["nb_frames"]), round(edit.total_seconds(edl) * edit.FPS))
         self.assertFalse(any(sound(report["audio"]["mix"])[1]))
         self.assertFalse(Path(report["subtitles"]).read_text(encoding="utf8"))
-
-    def test_upscaled_segments_are_reused_while_they_cover_the_trim(self):
-        # 24 fps with every 4th frame a copy of the one before, the way Seedance pads its motion
-        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=18:d=2", "-vf", "fps=24", "-c:v", "libx264",
-               "-pix_fmt", "yuv420p", self.first)
-        copies = upscale.repeats(self.first, 0, 48)
-        self.assertGreaterEqual(len(copies), 10)
-        self.assertTrue(all(b - a >= 2 for a, b in zip(sorted(copies), sorted(copies)[1:])))
-        dst = self.p.path("clips", "x2", "S01.mp4")
-        with redirect_stdout(io.StringIO()):
-            self.assertEqual(upscale.segment(self.first, dst, 6, 40), (dst, 5))   # 6 is a copy: from 5
-            made = dst.stat().st_mtime_ns
-            self.assertEqual(upscale.segment(self.first, dst, 10, 30), (dst, 5))   # inside: reused
-            self.assertEqual(dst.stat().st_mtime_ns, made)
-            # starts earlier: only frames 1-4 (2 is a copy) are upscaled and joined on before the cached 5-39
-            self.assertEqual(upscale.segment(self.first, dst, 2, 30), (dst, 1))
-            self.assertEqual(read(dst.with_suffix(".json"))["start"], 1)
-            self.assertEqual(upscale.segment(self.first, dst, 20, 46), (dst, 1))   # and the tail 40-47 after it (46 is a copy)
-            self.assertEqual(upscale.cached(self.first, dst, 3, 45), 1)
-            self.assertIsNone(upscale.cached(self.first, dst, 0, 45))
-        main = media.probe(dst)["streams"]
-        self.assertEqual([(x["codec_type"], x["width"], x["height"], x["nb_frames"]) for x in main],
-                         [("video", 640, 360, "46")])
-        # the joined pieces line up frame for frame with the source: its copies fall on the same frames
-        self.assertEqual(upscale.repeats(dst, 0, 46), upscale.repeats(self.first, 1, 47))
-        self.assertEqual(sorted(q.name for q in dst.parent.iterdir()), ["S01.json", "S01.mp4"])
-        # another source (the shot was reshot) starts over
-        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p",
-               self.first)
-        self.assertIsNone(upscale.cached(self.first, dst, 10, 20))
-        with redirect_stdout(io.StringIO()):
-            self.assertEqual(upscale.segment(self.first, dst, 10, 20), (dst, 10))
-        self.assertEqual(media.probe(dst)["streams"][0]["nb_frames"], "10")
 
     def test_reference_images_must_fit_seedance(self):
         from PIL import Image

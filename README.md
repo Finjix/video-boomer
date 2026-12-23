@@ -5,7 +5,7 @@
 - **参考图**　程序按脚本画站位图，Lumos 的 Nano Banana 3 画道具、空景、站位母版和关键帧，主创逐张审核。
 - **片段**　Lumos 的 Seedance 2.6 照着定妆照和这些图生成 720p 带同期声的视频。
 - **听和看**　本机 Qwen3-ASR 听台词，OpenCV 的人脸和文字检测给看片提示。
-- **成片**　FFmpeg 剪辑、混音、加字幕和封面，本机显卡 x2 超分，导出 2K、24 fps 的 MP4。
+- **成片**　FFmpeg 剪辑、混音、加字幕和封面，720p 片段放大到 1080p，导出 24 fps 的 MP4。
 
 ## 文档
 
@@ -18,7 +18,7 @@
 
 ## 准备
 
-用系统 Python，把 `ffmpeg` 和 `ffprobe` 加入 PATH。超分和听审要 NVIDIA 显卡，先装 CUDA 版 PyTorch，再装依赖并登录：
+用系统 Python，把 `ffmpeg` 和 `ffprobe` 加入 PATH。听审要 NVIDIA 显卡，先装 CUDA 版 PyTorch，再装依赖并登录：
 
 ```powershell
 python -m pip install -r requirements.txt
@@ -40,7 +40,6 @@ python -m boomer login
 |---|---|---|---|
 | 语音识别 Qwen3-ASR | 约 6 GB，8 GB 显存够用 | ModelScope 缓存 | `VIDEO_BOOMER_ASR_MODEL`、`VIDEO_BOOMER_ASR_ALIGNER` |
 | 人脸和文字检测 | 约 40 MB | `%USERPROFILE%\.cache\video-boomer\vision` | `VIDEO_BOOMER_VISION_DIR` |
-| x2 超分 | 约 64 MB | `%USERPROFILE%\.cache\video-boomer\sr` | `VIDEO_BOOMER_SR_DIR` |
 
 ## 做一条片
 
@@ -75,7 +74,7 @@ python -m boomer status <generation_id>
 ```
 
 - `v2v` 参考 1–10 段视频（每段 2–30 秒），可带图片；`i2v` 参考 1–30 张图片。两者都可带最多 10 段音频。
-- `--duration` 4–30 秒，默认 5；`--aspect` 默认 16:9，可选 `adaptive`；`--resolution` 默认 `720p`，可选 `1080p`、`4k`，不做超分；`--no-audio` 关闭同期声。
+- `--duration` 4–30 秒，默认 5；`--aspect` 默认 16:9，可选 `adaptive`；`--resolution` 默认 `720p`，可选 `1080p`、`4k`；`--no-audio` 关闭同期声。
 - 下载到工作目录的 `output/`，或用 `--out` 指定。`--no-wait` 只提交；`--timeout` 限定本地等待秒数。
 - 每 60 秒查询一次，一直等到出结果。服务端确认超时失败后隔 3 分钟重提，最多 3 次，可能产生新费用。
 

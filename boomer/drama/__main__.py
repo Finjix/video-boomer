@@ -120,6 +120,9 @@ def _final(a, p: Project) -> bool:
         print(f"warning: 草稿，{long}")
     if missing:
         print(f"warning: 草稿，未审：{'、'.join(missing)}")
+    doubts = edit.subtitle_doubts(p, edl)
+    if doubts:
+        print("字幕和脚本不一样，导出前确认是演员真这么说，不是记错：\n  " + "\n  ".join(doubts))
     if fresh:
         write(p.path("edl.json"), edl)
         if reasons:

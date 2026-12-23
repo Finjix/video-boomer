@@ -59,12 +59,6 @@
 - 普通话台词与脚本逐字一致（本地 Qwen3-ASR 转写）。
 - 模型偶尔把台词当字幕烧进画面底部，提示词写明不出现字幕也会，看片的文字检测会标出来。
 
-## x2 超分
-
-- 模型 Real-ESRGAN x2plus（RRDBNet，BSD-3），代码写在 `boomer/drama/upscale.py`，权重哈希固定，不需要安装 basicsr。
-- RTX 5060 半精度约 0.5 秒/帧，显存约 3 GB；Windows 下没有 Triton，`torch.compile` 用不了。realesr-general-x4v3 快 4 倍，但人脸发蜡、偏暗，不用。
-- 重复帧按源片判定，直接复用上一帧的放大结果：超分会把这对帧之间的噪点放大成真差异。每段的首尾和接缝也避开重复帧。
-
 ## Nano Banana 3 参考图
 
 - 模型 `gemini-nano-banana-3`。带参考图走 `/generations/image-to-image`（`generation_mode: image_generate`，图用 `lumos.upload(path, "image-to-image")` 上传），不带图走 `/generations/text-to-image`。

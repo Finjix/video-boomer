@@ -1,13 +1,15 @@
 """The picture review's measurements: motion bounds on calm takes, signalstats parsing, the stranger rule, a late
 vision error, cached hints after a script edit and the line times of the speaker check."""
+import io
 import os
 import shutil
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from boomer.drama import faces, glyphs, look, media
+from boomer.drama import faces, glyphs, listen, look, media
 from boomer.drama.project import Project, read, version, write
 
 HAS_FFMPEG = bool(shutil.which(media.FFMPEG) and shutil.which(media.FFPROBE))
@@ -166,6 +168,32 @@ class PrepareTest(unittest.TestCase):
         write(self.clip.with_suffix(".qa.json"), {"source": version(self.clip), "audio": None,
                                                   "draft_lines": [{"who": "a", "text": "开门", "start": 0.2,
                                                                    "end": 1.2}], **fields})
+
+    def test_a_shot_of_two_passes_only_with_both_counted(self):
+        write(look.record_path(self.p, "S01"), {"source": version(self.clip), "shown": version(self.clip), "hints": []})
+        self.qa(audio=None)
+        for update, why in (({"picture_ok": True}, "数过人"), (True, "数过人"), ({"picture_ok": True, "seen": ["a"]}, "没看到b"),
+                            ({"picture_ok": True, "seen": ["a", "x"]}, "cast ids")):
+            with self.subTest(update=update), self.assertRaisesRegex(ValueError, why):
+                listen.note(self.p, {"S01": update})
+        with redirect_stdout(io.StringIO()):
+            listen.note(self.p, {"S01": {"picture_issues": ["b 不见了"], "seen": ["a"]}})
+            listen.note(self.p, {"S01": {"picture_ok": True, "seen": ["a", "b"]}})
+        self.assertEqual(read(look.record_path(self.p, "S01"))["seen"], ["a", "b"])
+
+    def test_the_film_board_shows_every_shot_in_order(self):
+        with patch.object(look, "draw_rows", wraps=look.draw_rows) as drawn:
+            self.assertTrue(look.film_board(self.p, self.p.script()).is_file())
+        self.assertEqual([label for _, label in drawn.call_args.args[0][0][1]], ["S01 a、b", "结尾"])
+
+    def test_fewer_faces_than_people_and_someone_gone_are_pointed_out(self):
+        def frames(*who):
+            return {k: [{"who": w, "t": k / 4} for w in ws] for k, ws in enumerate(who)}
+        kinds = lambda *who: [h["kind"] for h in look._fewer_hints({}, ["a", "b"], frames(*who))]
+        self.assertEqual(kinds(*["ab"] * 8), [])
+        self.assertEqual(kinds(*["a"] * 8), ["fewer"])
+        self.assertEqual(kinds(*["ab"] * 4, *["a"] * 6), ["gone"])
+        self.assertEqual(kinds(*["ab"] * 6, *["a"] * 2), [])                # only just turned away
 
     def test_a_late_vision_error_drops_the_hints_made_before_it(self):
         import numpy as np

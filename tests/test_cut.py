@@ -1,7 +1,5 @@
-"""The cut: black frames under the overlay, the EDL an export was cut from, x2 segment edges off padding copies,
-frame-exact sped-up trims, the hint overlap tolerance and the voice table's extras. Local synthetic media only."""
+"""The cut: black frames under the overlay, the EDL an export was cut from, frame-exact sped-up trims, the hint overlap tolerance and the voice table's extras. Local synthetic media only."""
 import io
-import os
 import shutil
 import tempfile
 import unittest
@@ -11,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from boomer.drama import __main__ as cli
-from boomer.drama import edit, listen, look, media, review, upscale
+from boomer.drama import edit, listen, look, media, review
 from boomer.drama.project import Project, read, version, write
 
 HAS_FFMPEG = bool(shutil.which(media.FFMPEG) and shutil.which(media.FFPROBE))
@@ -23,14 +21,6 @@ def ffmpeg(*args):
 
 def silent(sid: str) -> dict:
     return {"id": sid, "seconds": 3, "location": "L", "dialogue": [], "music": "silence"}
-
-
-def has_cuda() -> bool:
-    try:
-        import torch
-    except ImportError:
-        return False
-    return torch.cuda.is_available()
 
 
 class VoiceTableTest(unittest.TestCase):
@@ -259,11 +249,10 @@ class CutTest(unittest.TestCase):
                "yuv420p", clip)
         ffmpeg("-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24:d=3", "-c:v", "libx264", "-pix_fmt", "yuv420p",
                p.path("clips", "S02.mp4"))
-        for k in (7, 10):           # in-points whose rounded start time fell just past the frame (x2 from frame 2)
+        for k in (7, 10):           # in-points whose rounded start time fell just past the frame
             with self.subTest(frame=k):
                 edl, out = self.cut(p, {"S01": {"in": k / edit.FPS, "out": 1.5}})
                 self.assertAlmostEqual(edl["shots"][0]["speed"], edit.FINAL_SPEED)
-                self.assertEqual(read(p.path("clips", "x2", "S01.json"))["start"], 2)
                 cut = media.signal(out, crop=0.5)[1]        # above the warning overlay
                 self.assertAlmostEqual(cut[0], 40 + 30 * (k % 6), delta=8)
                 self.assertEqual(len(cut), sum(map(edit.frames, edl["shots"])))
@@ -303,90 +292,6 @@ class CutTest(unittest.TestCase):
                     self.assertTrue(warning.endswith(f"剪进去的部分还有提示过的 {inside}"), warning)
                 else:
                     self.assertNotIn("剪进去的部分", warning)
-
-
-@unittest.skipUnless(HAS_FFMPEG, "requires ffmpeg and ffprobe")
-class SegmentEdgeTest(unittest.TestCase):
-    def setUp(self):
-        folder = tempfile.TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        self.root = Path(folder.name)
-        self.src = self.root / "S01.mp4"
-
-    def padded(self, noise: bool = False) -> set[int]:
-        """3 s of 18 fps motion padded to 24 fps the way Seedance pads it: frames 2, 6, 10, ... are copies."""
-        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x180:rate=18:d=3", "-vf",
-               "fps=24" + (",noise=alls=6:allf=t" if noise else ""), "-c:v", "libx264", "-pix_fmt", "yuv420p", self.src)
-        copies = upscale.repeats(self.src, 0, 72)
-        self.assertEqual(copies, set(range(2, 72, 4)))
-        return copies
-
-    def test_segment_edges_stay_off_padding_copies(self):
-        copies = self.padded()
-        self.assertEqual(upscale.off_copies(copies, 6, 30, 72), (5, 31))
-        self.assertEqual(upscale.off_copies(copies, 7, 29, 72), (7, 29))
-        self.assertEqual(upscale.off_copies(copies, 9, 70, 71), (9, 71))
-        dst = self.root / "x2" / "S01.mp4"
-        calls, real = [], upscale._upscale
-
-        def spy(src, path, a, b):
-            calls.append((a, b))
-            real(src, path, a, b)
-
-        with patch.object(upscale, "_upscale", side_effect=spy), redirect_stdout(io.StringIO()):
-            self.assertEqual(upscale.segment(self.src, dst, 18, 30), (dst, 17))   # 18 and 30 are copies
-            self.assertEqual(upscale.segment(self.src, dst, 10, 60), (dst, 9))    # head and tail joined on
-            self.assertEqual(calls, [(17, 31), (9, 17), (31, 60)])
-            self.assertEqual(upscale.repeats(dst, 0, 51), upscale.repeats(self.src, 9, 60))
-            # a segment cached with an edge on a copy is joined only at its other edge ...
-            real(self.src, dst, 17, 30)
-            write(dst.with_suffix(".json"), {**upscale._key(self.src), "start": 17, "end": 30})
-            calls.clear()
-            self.assertEqual(upscale.segment(self.src, dst, 10, 25), (dst, 9))
-            self.assertEqual(calls, [(9, 17)])
-            # ... and redone whole rather than joined at the copy
-            calls.clear()
-            self.assertEqual(upscale.segment(self.src, dst, 20, 40), (dst, 20))
-            self.assertEqual(calls, [(20, 40)])
-        self.assertEqual(media.probe(dst)["streams"][0]["nb_frames"], "20")
-        self.assertEqual(read(dst.with_suffix(".json"))["start"], 20)
-
-    def test_a_segment_asked_past_the_clip_end_is_reused(self):
-        self.padded()
-        dst = self.root / "x2" / "S01.mp4"
-        with redirect_stdout(io.StringIO()):
-            self.assertEqual(upscale.segment(self.src, dst, 40, 80), (dst, 40))
-            stamp = dst.stat().st_mtime_ns
-            with patch.object(upscale, "_upscale") as again, patch.object(upscale, "repeats") as scan:
-                self.assertEqual(upscale.segment(self.src, dst, 40, 80), (dst, 40))
-                again.assert_not_called()
-                scan.assert_not_called()
-        self.assertEqual(dst.stat().st_mtime_ns, stamp)
-
-    @unittest.skipUnless(has_cuda(), "requires CUDA PyTorch")
-    def test_a_joined_esrgan_segment_keeps_every_copy_a_copy(self):
-        """The network's first frame of each piece is its own pass; a sharpening stand-in for it turns the noise
-        between a near-copy pair into a real difference, as Real-ESRGAN does."""
-        from torch.nn import functional as F
-
-        def sharpen(x):
-            up = F.interpolate(x, scale_factor=2, mode="nearest")
-            return up + 12 * (up - F.avg_pool2d(F.pad(up, (1, 1, 1, 1), mode="replicate"), 3, 1))
-
-        copies = self.padded(noise=True)
-        folder = self.root / "x2"
-        env = {"VIDEO_BOOMER_UPSCALE": "esrgan", "VIDEO_BOOMER_SR_DIR": str(self.root / "sr")}
-        with patch.dict(os.environ, env), patch.object(upscale, "model", return_value=sharpen), \
-                redirect_stdout(io.StringIO()):
-            upscale.segment(self.src, folder / "full.mp4", 10, 60)
-            upscale.segment(self.src, folder / "joined.mp4", 18, 30)
-            upscale.segment(self.src, folder / "joined.mp4", 10, 60)
-        for name in ("full", "joined"):
-            with self.subTest(name):
-                made = read(folder / f"{name}.json")
-                a, b = made["start"], made["end"]
-                # the render's mpdecimate still finds every padding copy in the x2 frames
-                self.assertEqual(upscale.repeats(folder / f"{name}.mp4", 0, b - a), {c - a for c in copies if a < c < b})
 
 
 if __name__ == "__main__":

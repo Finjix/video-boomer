@@ -18,7 +18,8 @@ from boomer.drama.project import Project, read, version, write
 
 GAP = dialogue.GAP
 EDGE = 0.05             # a word this close to a final-cut slice's edge may be clipped or belong to the next shot
-PICTURE = {"picture_ok", "picture_issues"}
+PICTURE = {"picture_ok", "picture_issues", "seen"}
+OFF_TIME = 0.5          # a recorded line this far from where it was heard is pointed out
 PITCH_JUMP = 1.35       # a speaker this much higher or lower than in their other shots (three or more) is pointed out
 align_lines = dialogue.align_lines
 
@@ -281,7 +282,9 @@ def note(p: Project, observations: dict) -> None:
         "lines": [{"text", "start", "end"}, ...]   what was actually said ([] = no dialogue)
         "lines": "asr"                              the heard phrases as they are
         "times": [[start, end], ...] or "asr"       the scripted lines at these times / at the heard times
-      picture_ok (true / false) and picture_issues (what is wrong in the picture; required with false)
+        "text_checked": true                        with lines whose words are neither the script's nor what was heard
+      picture_ok (true / false), picture_issues (what is wrong in the picture; required with false) and
+      seen (the cast ids counted in the picture; required to pass a shot of several people)
     in clips/<shot>.qa.json and clips/<shot>.look.json. A take must have been heard (`listen`, when it has sound)
     and shown by `look` (for picture fields) in its current version. `true` does not clear picture issues already
     recorded for the take: say {"picture_ok": true} for that. Every entry is checked before any is written."""
@@ -297,7 +300,7 @@ def note(p: Project, observations: dict) -> None:
                              f"确认画面没问题就写 {{\"picture_ok\": true}}")
         update = {"matches_script": obs, **({"picture_ok": True} if obs is True else {})} if isinstance(obs, bool) \
             else dict(obs)
-        unknown = set(update) - {"matches_script", "lines", "audio_issues", "times"} - PICTURE
+        unknown = set(update) - {"matches_script", "lines", "audio_issues", "times", "text_checked"} - PICTURE
         if unknown:
             raise ValueError(f"{sid}: unknown fields {sorted(unknown)}")
         picture = {k: update.pop(k) for k in PICTURE & set(update)}
@@ -315,6 +318,9 @@ def note(p: Project, observations: dict) -> None:
         if picture:
             look.note(p, sid, picture)
         qa = read(p.path("clips", f"{sid}.qa.json"), {})
+        if sound and qa.get("lines"):
+            for doubt in _doubts(qa["lines"], read(_asr_file(p, sid), {})):
+                print(f"  {sid} 字幕核对：{doubt}")
         seen = read(look.record_path(p, sid), {})
         print(f"{sid}: {dialogue.status(qa)} · {look.status(seen)}")
         if picture.get("picture_ok") is True and seen.get("hints"):     # said back, so none is passed over unread
@@ -322,6 +328,21 @@ def note(p: Project, observations: dict) -> None:
         if qa.get("matches_script") is True and "lines" not in qa and shots[sid].get("dialogue") and qa.get("audio") \
                 and not dialogue.heard_lines(shots[sid], dialogue.heard(p, sid, qa)):
             print("  识别结果对不上脚本的每一句，字幕时间按音量估算，可能不准：用 times 写明每句的起止")
+
+
+def _doubts(lines: list[dict], heard: dict) -> list[str]:
+    """Where recorded subtitle lines differ from what was heard, in words or in time."""
+    chars = heard.get("chars") or []
+    if not chars:
+        return []
+    out = differences("".join(l["text"] for l in lines),
+                      "".join(ph["text"] for ph in heard.get("phrases") or phrases(chars) if not ph.get("suspect")))
+    try:
+        spans = align_lines([l["text"] for l in lines], chars)
+    except ValueError as error:
+        return out + [str(error)]
+    return out + [f"「{l['text']}」记在 {l['start']:.2f}–{l['end']:.2f}s，听到是在 {a:.2f}–{b:.2f}s"
+                  for l, (a, b) in zip(lines, spans) if max(abs(l["start"] - a), abs(l["end"] - b)) > OFF_TIME]
 
 
 def _sound(p: Project, shot: dict, update: dict) -> tuple[Path, dict]:
@@ -352,6 +373,14 @@ def _sound(p: Project, shot: dict, update: dict) -> tuple[Path, dict]:
     for line in update.get("lines") or []:
         if not (line.get("text") and 0 <= line["start"] < line["end"] <= qa["clip_seconds"] + 0.05):
             raise ValueError(f"{sid}: bad line {line}")
+    checked, found = update.pop("text_checked", False), heard.get("phrases") or phrases(heard.get("chars", []))
+    known = [creative.spoken("".join(texts)) for texts in ([d["line"] for d in shot.get("dialogue", [])],
+                                                           [ph["text"] for ph in found])]
+    odd = [l["text"] for l in update.get("lines") or [] if not any(creative.spoken(l["text"]) in k for k in known)]
+    if odd and checked is not True:
+        raise ValueError(f"{sid}: 字幕「{'」「'.join(odd)}」和脚本、识别结果都对不上（听到的是「"
+                         f"{''.join(ph['text'] for ph in found) or '没有人声'}」）：看是不是写错了字、写错了镜号；"
+                         f"回听过确实这么说，加 \"text_checked\": true")
     if "audio_issues" in update and not isinstance(update["audio_issues"], list):
         raise ValueError(f"{sid}: audio_issues must be a list")
     return file, {**qa, **update}

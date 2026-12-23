@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from boomer.drama import dialogue, edit, listen, media
-from boomer.drama.project import Project, write
+from boomer.drama.project import Project, read, write
 
 
 class TimingTest(unittest.TestCase):
@@ -295,6 +295,24 @@ class LocalReviewTest(unittest.TestCase):
             listen.note(self.p, {"S01": {"matches_script": True}})
         self.assertNotIn("提示", out.getvalue())
         self.assertNotIn("times", out.getvalue())
+
+    def test_a_subtitle_neither_scripted_nor_heard_is_refused(self):
+        self.hear(("无尽冬日啊", 0.5, 1.3))
+        line = lambda text, a=0.5, b=1.3: {"S01": {"matches_script": False, "lines": [{"text": text, "start": a, "end": b}]}}
+        with self.assertRaisesRegex(ValueError, "无尽东日.*都对不上"):
+            listen.note(self.p, line("无尽东日"))
+        for text in ("无尽冬日！", "无尽冬日啊"):                                 # the script's words, or the heard ones
+            with redirect_stdout(io.StringIO()):
+                listen.note(self.p, line(text))
+        with redirect_stdout(io.StringIO()) as out:
+            listen.note(self.p, line("无尽冬日啊", 0.5, 2.2))
+        self.assertIn("字幕核对：「无尽冬日啊」记在 0.50–2.20s", out.getvalue())
+        self.assertEqual(edit.subtitle_doubts(self.p, edit.build_edl(self.p)), ["S01 字幕「无尽冬日啊」，脚本「无尽冬日」"])
+        odd = line("无尽东日")
+        odd["S01"]["text_checked"] = True
+        with redirect_stdout(io.StringIO()):
+            listen.note(self.p, odd)
+        self.assertNotIn("text_checked", read(self.p.path("clips", "S01.qa.json")))
 
     def test_a_misspelt_override_is_an_error(self):
         for bad, word in (({"S9": {"in": 1}}, "S9"), ({"S01": {"int": 1}}, "int"), ({"S01": 1.2}, "S01")):

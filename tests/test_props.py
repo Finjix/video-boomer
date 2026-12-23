@@ -129,6 +129,27 @@ class PropsTest(unittest.TestCase):
 
 
 class StoryNotesTest(unittest.TestCase):
+    def test_people_at_the_place_whom_a_shot_leaves_out(self):
+        def film(*casts, **fields):
+            return {"cast": [{"id": w, "name": n} for w, n in (("a", "阿明"), ("b", "老周"), ("c", "小雨"))],
+                    "shots": [dict({"id": f"S{k}", "seconds": 2, "location": "L", "shot": "中景", "cast": list(c)},
+                                   **(fields if k == 2 else {})) for k, c in enumerate(casts, 1)]}
+        s = film("abc", "ab", "abc")
+        self.assertEqual(creative.left_out(s, s["shots"][1]), ["c"])
+        self.assertIn("会拍成没有这个人：S2 小雨。", "\n".join(creative._story_notes(s)))
+        self.assertIn("阿明、老周（小雨）", creative.script_markdown(s))
+        self.assertIn("在场但没写进 cast：小雨", "\n".join(look.checklist(s, s["shots"][1])))
+        for fields in ({"shot": "特写"}, {"background": "小雨在画外"}):         # not expected in the picture
+            self.assertNotIn("这时也在场", "\n".join(creative._story_notes(film("abc", "ab", "abc", **fields))))
+        for casts in (("ab", "ab", "abc"), ("abc", "ab", "ab")):            # not come yet, or gone
+            s = film(*casts)
+            self.assertEqual(creative.left_out(s, s["shots"][1]), [])
+        s = film("ab", "ab")                        # the stage says who stands there, and who left
+        s["locations"] = [{"id": "L", "stage": {"marks": [{"who": w, "x": 0.5, "z": 0.5} for w in "abc"]}}]
+        self.assertEqual(creative.left_out(s, s["shots"][1]), ["c"])
+        s["shots"][0]["stage"] = {"marks": [{"who": "c", "gone": True}]}
+        self.assertEqual(creative.left_out(s, s["shots"][1]), [])
+
     def notes(self, change=None) -> str:
         s = base()
         if change:

@@ -23,7 +23,6 @@ r"""A drama-ad project folder: the brief, the creative files, generated media an
                              each with a .json note of the clip it came from and the time
   clips/groups/              clip-group generations, their prompts, reference lists (.refs.json) and cut reports
   clips/takes/<shot>/v<N>/   the versions of a reshot shot, each clip with its records (boomer.drama.takes)
-  clips/x2/<shot>.mp4        the frames the cut uses, upscaled 2x for the 2K render (boomer.drama.upscale)
   edl.json                   edit decision list: trims and subtitles per shot (editable)
   final/                     the deliverables; cover.jpg is the title drawn on a frame of the cut (cover_frame.png)
   state.json                 generation ids, so an interrupted run can pick up its submissions
@@ -41,7 +40,7 @@ from boomer.common import data_dir
 
 ROOT = Path(__file__).resolve().parents[2]
 ASSETS = ROOT / "assets"
-ASPECTS = {"16:9": (2560, 1440), "9:16": (1440, 2560)}     # 2K deliveries: 720p clips upscaled 2x
+ASPECTS = {"16:9": (1920, 1080), "9:16": (1080, 1920)}     # deliveries: 720p clips scaled to 1080p
 MAX_SECONDS = 60           # no film runs longer; a brief may ask for less
 _STATE_LOCK = threading.Lock()
 

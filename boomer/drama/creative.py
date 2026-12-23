@@ -272,6 +272,32 @@ QUOTED = re.compile(r'[“「‘"]([^”」’"\n]+)[”」’"]')
 SCREEN_WORDS = ("显示", "写着", "屏幕", "面板", "字样", "标着", "牌", "字幕", "弹出", "数字")
 
 
+OUT_OF_FRAME = ("画外", "不入画", "镜头外")
+
+
+def left_out(s: dict, shot: dict) -> list[str]:
+    """Cast ids who are at the shot's place when it plays but are not in its `cast`: on the location's stage, or in the
+    shots there both before and after it (within one stay at the place). The take is told to leave them out."""
+    from boomer.drama import stage
+    shots, cast = s.get("shots", []), shot.get("cast") or []
+    here = shot.get("location")
+    if not here or not cast:
+        return []
+    k = next(i for i, x in enumerate(shots) if x["id"] == shot["id"])
+    first, last = k, k
+    while first and shots[first - 1].get("location") == here:
+        first -= 1
+    while last + 1 < len(shots) and shots[last + 1].get("location") == here:
+        last += 1
+    seen = [{w for x in part for w in x.get("cast") or []} for part in (shots[first:k], shots[k + 1:last + 1])]
+    present = seen[0] & seen[1]
+    if stage.has_stage(s, here):
+        marks = {m["who"] for m in stage.marks_at(s, shot) if m.get("who")}
+        placed = {m["who"] for m in stage._marks(stage.location_of(s, here)) if m.get("who")} | marks
+        present = marks | (present - placed)            # the stage knows who left
+    return [c["id"] for c in s.get("cast", []) if c["id"] in present and c["id"] not in cast]
+
+
 def _story_notes(s: dict) -> list[str]:
     """What a reader of the script would stop at: no cause written down, a thing or a person the shot talks about but
     is not given a picture of."""
@@ -284,6 +310,7 @@ def _story_notes(s: dict) -> list[str]:
         out.append(f"{', '.join(blank)} 没写 logic：一句话写这镜因为上一镜的什么才发生；写不出来，多半是这镜和前面没关系")
     names = {c["id"]: c.get("name") or "" for c in s.get("cast", [])}
     props = {x["id"]: x["name"] for x in s.get("props", [])}
+    unlisted = []
     for x in shots:
         text = " ".join(str(x.get(k) or "") for k in ("video_prompt", "must_show", "keyframe_prompt", "end_state", "changes"))
         missing = [n for i, n in props.items() if n in text and i not in x.get("props", [])]
@@ -293,6 +320,13 @@ def _story_notes(s: dict) -> list[str]:
                 and i not in (x.get("cast") or [])]
         if away:
             out.append(f"{x['id']}: 动作里写到{'、'.join(away)}，cast 里没有：入画就加进去（不然长相会变），不入画就写明在画外")
+        said_out = any(w in f"{x.get('video_prompt') or ''}{x.get('background') or ''}" for w in OUT_OF_FRAME)
+        gone = [names.get(i) or i for i in left_out(s, x)]
+        if gone and shot_size(x) not in ("大特写", "特写", "近景") and not said_out:
+            unlisted.append(f"{x['id']} {'、'.join(gone)}")
+    if unlisted:
+        out.append(f"这时也在场，cast 没写，会拍成没有这个人：{'；'.join(unlisted)}。逐镜想这个景别看不看得到："
+                   f"看得到就加进 cast，本来就在画外就在 background 写明「某某在画外」")
     seen: dict[str, set] = {}
     for loc in s.get("locations", []):
         marks = stage._marks(loc) + [m for x in shots if x.get("location") == loc["id"] for m in stage._marks(x)]
@@ -420,14 +454,17 @@ def script_markdown(s: dict) -> str:
     rows += [f"- {item.get('shot', '')} 交代 {item.get('fact', '')}" if isinstance(item, dict) else f"- {item}"
              for item in (must_know if isinstance(must_know, list) else [must_know])]
     rows += [f"- 道具 {x.get('name') or x['id']}：{x.get('look_zh') or x.get('asset')}" for x in s.get("props", [])]
-    rows += ["", "| 镜 | 秒 | 节拍 | 因果 | 景别与运镜 | 画面 | 台词 | 配乐 |", "|---|---|---|---|---|---|---|---|"]
+    rows += ["", "| 镜 | 秒 | 节拍 | 因果 | 景别与运镜 | 入画（在场没入画） | 画面 | 台词 | 配乐 |", "|---|---|---|---|---|---|---|---|---|"]
     names = {c["id"]: c.get("name", c["id"]) for c in s.get("cast", [])}
     for sh in shots:
         lines = " / ".join(f"{names.get(d['who']) or d.get('speaker') or d['who']}「{d['line']}」"
                            for d in sh.get("dialogue", []))
+        away = left_out(s, sh)
+        who = "、".join(names.get(w, w) for w in sh.get("cast") or []) + (
+            f"（{'、'.join(names.get(w, w) for w in away)}）" if away else "")
         picture = " ".join(sh[k] for k in ("must_show", "video_prompt") if sh.get(k))
         cells = [sh["id"], sh["seconds"], sh.get("beat", ""), sh.get("logic", ""), f"{sh.get('shot', '')} {sh.get('camera', '')}",
-                 picture, lines, sh.get("music", "suspense")]
+                 who, picture, lines, sh.get("music", "suspense")]
         rows.append("| " + " | ".join(str(c).replace("|", "/").replace("\n", " ") for c in cells) + " |")
     cover = s.get("cover") or {}
     rows += ["", f"**封面** {cover.get('title', '')} {cover.get('subtitle', '')}", s.get("review_notes", "")]

@@ -1,8 +1,6 @@
 """Offline workflow regression tests."""
 import os
 
-# The cut upscales clips 2x on the GPU; the synthetic test clips (and the `final` subprocesses) use an FFmpeg resize.
-os.environ.setdefault("VIDEO_BOOMER_UPSCALE", "lanczos")
 # The picture review's face and text detectors (downloaded models) run only in the test that asks for them.
 os.environ.setdefault("VIDEO_BOOMER_VISION", "0")
 
