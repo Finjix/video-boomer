@@ -15,8 +15,8 @@ Every Seedance 2.6 submission's generation id is written to state.json before wa
 instead of paying for a new generation (also a rerun of a `--force` command: force only replaces a generation that
 already finished). A failed request is retried 4 times, 3 minutes apart (LUMOS_RETRIES), resubmitting only after the
 generation itself failed; then the take is skipped and reported. A shot is reshot alone for quality at most
-QUALITY_RESHOOTS times (forced takes that replace its clip); a group's reshoots are neither limited nor counted. The
-clips replaced are kept to pick the best from (boomer.drama.takes). A take's listening and picture material is
+SHOT_RESHOOTS times and a group as a whole at most GROUP_RESHOOTS times (forced takes that replace clips), counted
+apart. The clips replaced are kept to pick the best from (boomer.drama.takes). A take's listening and picture material is
 prepared as soon as it is split.
 """
 from __future__ import annotations
@@ -44,7 +44,8 @@ LUMOS_RETRY_DELAY = 180    # seconds between them
 LUMOS_POLL = 60            # seconds between status checks of a submitted generation
 LUMOS_POLL_SOURCE = 20     # ... of a take whose frames later takes wait for
 LUMOS_TIMEOUT_RETRIES = 4  # independent of other failures
-QUALITY_RESHOOTS = 2       # forced reshoots of one shot alone that already has a clip, counted in state.json as reshoot:<shot>
+SHOT_RESHOOTS = 4          # forced reshoots of one shot alone that already has a clip, counted in state.json as reshoot:<shot>
+GROUP_RESHOOTS = 2         # ... of a whole group, counted as reshoot:<group>, not on its shots: it pays for every shot again
 # Seedance 2.6 takes 4-30 s, so every take of the pipeline -- auto group, manual group or solo -- is 4-30 s.
 GEN_MIN_SECONDS, GEN_MAX_SECONDS = 4, 30
 GROUP_MAX_SECONDS = 30
@@ -1034,8 +1035,9 @@ def _shoot(p: Project, s: dict, g: dict, force: bool, poll: float = LUMOS_POLL, 
     seconds, _ = group_timing(shots)
     if not GEN_MIN_SECONDS <= seconds <= GEN_MAX_SECONDS:
         raise ValueError(f"{g['id']}: {seconds}s is outside the {GEN_MIN_SECONDS}–{GEN_MAX_SECONDS}s generation range")
-    # A forced take of one shot that replaces its clip is a quality reshoot of it; a group's is not counted.
-    reworked = shots[0]["id"] if solo and force and p.path("clips", f"{shots[0]['id']}.mp4").exists() else None
+    # A forced take that replaces a clip is a quality reshoot of the shot or of the group, whichever is shot.
+    reworked = force and any(p.path("clips", f"{x['id']}.mp4").exists() for x in shots)
+    counter, limit = f"reshoot:{g['id']}", SHOT_RESHOOTS if solo else GROUP_RESHOOTS
     planned = reference_images(p, s, shots, solo and opening)
     waiting = [f"{e['id']}（{why}）" for e in stills.for_shots(s, shots)
                for ready, why in [stills.status(p, s, e)] if not ready]
@@ -1072,9 +1074,10 @@ def _shoot(p: Project, s: dict, g: dict, force: bool, poll: float = LUMOS_POLL, 
     aspect = p.brief["aspect"]
 
     def submit():
-        if reworked and p.state().get(f"reshoot:{reworked}", 0) >= QUALITY_RESHOOTS:
-            raise ValueError(f"{reworked} 已单镜返工 {QUALITY_RESHOOTS} 次，达到上限，未提交。用 pick {p.name} {reworked} "
-                             f"列出各版，选最好的一版。")
+        if reworked and p.state().get(counter, 0) >= limit:
+            raise ValueError(f"{g['id']} 已{'单镜' if solo else '整组'}返工 {limit} 次，达到上限，未提交。"
+                             + (f"用 pick {p.name} {g['id']} 列出各版，选最好的一版。" if solo else
+                                f"有问题的镜头用 --solo 单拍，或用 pick {p.name} <镜号> 逐镜选最好的一版。"))
         uploaded = [_upload(r, "image-to-video") for r in refs]
         return lumos.submit_seedance_reference(prompt, uploaded, duration=seconds, aspect_ratio=aspect,
                                                resolution=RESOLUTION)
@@ -1095,7 +1098,7 @@ def _shoot(p: Project, s: dict, g: dict, force: bool, poll: float = LUMOS_POLL, 
         if old.name not in {Path(r).name for r in refs}:
             old.unlink(missing_ok=True)
     if reworked:
-        p.remember(f"reshoot:{reworked}", p.state().get(f"reshoot:{reworked}", 0) + 1)
+        p.remember(counter, p.state().get(counter, 0) + 1)
     return result
 
 
