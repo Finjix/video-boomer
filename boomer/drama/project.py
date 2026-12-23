@@ -22,6 +22,7 @@ r"""A drama-ad project folder: the brief, the creative files, generated media an
   clips/relay/<shot>-end.png the last moving moment of a shot named in a later shot's continue_from (relay frames),
                              each with a .json note of the clip it came from and the time
   clips/groups/              clip-group generations, their prompts, reference lists (.refs.json) and cut reports
+  clips/takes/<shot>/v<N>/   the versions of a reshot shot, each clip with its records (boomer.drama.takes)
   clips/x2/<shot>.mp4        the frames the cut uses, upscaled 2x for the 2K render (boomer.drama.upscale)
   edl.json                   edit decision list: trims and subtitles per shot (editable)
   final/                     the deliverables; cover.jpg is the title drawn on a frame of the cut (cover_frame.png)

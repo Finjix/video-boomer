@@ -20,7 +20,7 @@ import subprocess
 import threading
 from pathlib import Path
 
-from boomer.drama import creative, dialogue, faces, glyphs, media, stage
+from boomer.drama import creative, dialogue, faces, glyphs, media, stage, takes
 from boomer.drama.project import Project, read, version, write
 
 FREEZE_DIFF = 0.15        # a frame this close to the one before is a copy
@@ -184,7 +184,7 @@ def _plan_hints(p: Project, sid: str, seconds: float) -> list[dict]:
     src = read(p.path("clips", f"{sid}.src.json"), {})
     if not src:
         return []
-    info = read(p.path("clips", "groups", f"{src['group']}.json"), {})
+    info = src.get("kept") or read(p.path("clips", "groups", f"{src['group']}.json"), {})
     hints = []
     planned = info.get("planned", [])
     if src["index"] < len(planned):
@@ -341,11 +341,6 @@ def _speaker_hints(s: dict, shot: dict, lines: list[dict], motion: dict) -> list
 
 # ---------------------------------------------------------------- measuring a take
 
-def _take_refs(p: Project, sid: str) -> Path:
-    src = read(p.path("clips", f"{sid}.src.json"), {})
-    return p.path("clips", "groups", f"{src['group']}.refs.json") if src else p.path("clips", f"{sid}.refs.json")
-
-
 def _previous_here(p: Project, s: dict, shot: dict) -> str | None:
     """The shot before this one at its location that has a clip."""
     order = s.get("shots", [])
@@ -371,7 +366,7 @@ def _speaker_lines(qa: dict, shot: dict, timed: list[dict] | None = None) -> lis
 def _inputs(p: Project, s: dict, shot: dict, sheets: dict, vision: bool, lines: list[dict]) -> dict:
     """Everything besides the clip that the record depends on: a change re-measures the take (the verdict stays)."""
     prev = _previous_here(p, s, shot)
-    refs = _take_refs(p, shot["id"])
+    refs = takes.refs_path(p, shot["id"])
     return {"vision": vision,
             "sheets": sorted([who, str(path), path.stat().st_mtime_ns] for who, path in sheets.items()),
             "cast": sorted(shot.get("cast", [])),
@@ -530,7 +525,7 @@ def _continuity(p: Project, s: dict, shot: dict, clip: Path) -> list:
     previous shot at the location, and this shot's own first and last moments: props, costumes and lasting changes
     side by side."""
     items = []
-    for path in read(_take_refs(p, shot["id"]), {}).get("images", []):
+    for path in read(takes.refs_path(p, shot["id"]), {}).get("images", []):
         path = Path(path)
         if path.exists() and ("relay" in path.parts or path.name.endswith(".first.png")):
             items.append((_thumb(path), f"给的参考 {path.stem}"))

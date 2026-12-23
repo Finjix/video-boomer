@@ -851,7 +851,7 @@ class GenerationTest(unittest.TestCase):
             render._shoot(self.p, s, render.clip_groups(s)[0], False)
         self.api.submit_seedance_reference.assert_not_called()
 
-    def test_quality_reshoots_stop_after_four(self):
+    def test_quality_reshoots_of_one_shot_stop_after_two(self):
         sheet = self.picture(self.p.path("assets", "a.png"))
         write(self.p.path("brief.json"), {"aspect": "16:9", "assets": [{"id": "a", "path": str(sheet)}]})
         s = {"cast": [{"id": "a", "asset": "a"}], "shots": [shot("A", cast=["a"])]}
@@ -863,16 +863,31 @@ class GenerationTest(unittest.TestCase):
                     p.path("clips", f"{sid}.first.png"))), redirect_stdout(io.StringIO()):
             render._shoot(self.p, s, group, True)        # the first take replaces nothing
             self.assertNotIn("reshoot:A", self.p.state())
-            for n in range(1, 5):
+            for n in range(1, 3):
                 render._shoot(self.p, s, group, True)
                 self.assertEqual(self.p.state()["reshoot:A"], n)
-            with self.assertRaisesRegex(ValueError, "A 已质量返工 4 次"):
+            with self.assertRaisesRegex(ValueError, "A 已单镜返工 2 次"):
                 render._shoot(self.p, s, group, True)
             render._shoot(self.p, s, group, False)       # a resume or plain rerun is not a reshoot
-        self.assertEqual(self.api.submit_seedance_reference.call_count, 5)
+        self.assertEqual(self.api.submit_seedance_reference.call_count, 3)
         # a solo reshoot is shown the opening of the clip it replaces
         self.assertIn("这个镜头上一版的开头画面", self.api.submit_seedance_reference.call_args.args[0])
         self.sleep.assert_not_called()
+
+    def test_group_reshoots_are_neither_limited_nor_counted(self):
+        sheet = self.picture(self.p.path("assets", "a.png"))
+        write(self.p.path("brief.json"), {"aspect": "16:9", "assets": [{"id": "a", "path": str(sheet)}]})
+        s = {"cast": [{"id": "a", "asset": "a"}], "shots": [shot("A", cast=["a"]), shot("B", cast=["a"])]}
+        for sid in "AB":
+            write(self.p.path("clips", f"{sid}.mp4"), "old")
+        self.p.remember("reshoot:A", 2)                  # a shot at its own limit does not hold its group back
+        self.api.submit_seedance_reference.side_effect = [{"id": f"g{n}"} for n in range(3)]
+        self.api.wait.return_value = {}
+        with patch.object(render, "_upload"), patch.object(render, "split_group"), redirect_stdout(io.StringIO()):
+            for _ in range(3):
+                render._shoot(self.p, s, {"id": "A-B", "shots": s["shots"]}, True)
+        self.assertEqual(self.api.submit_seedance_reference.call_count, 3)
+        self.assertEqual({k: v for k, v in self.p.state().items() if k.startswith("reshoot:")}, {"reshoot:A": 2})
 
     def test_changed_prompt_or_finished_reroll_gets_new_id(self):
         for fingerprint, done in (("different", False), ("same", True)):

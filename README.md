@@ -60,7 +60,7 @@ python -m boomer.drama note demo heard.json    # 记录听到和看到的
 python -m boomer.drama final demo              # 剪辑、导出、准备复核材料
 ```
 
-其他命令：`groups` 预览每次生成，`qa` 准备已有视频的听看材料，`edl` 只剪不导出，`cover` 预览封面，`review` 重做复核材料，`variant` 转横竖版。`python -m boomer.drama --help` 列出全部参数。
+其他命令：`groups` 预览每次生成，`qa` 准备已有视频的听看材料，`pick` 在返工的各版里选一版，`edl` 只剪不导出，`cover` 预览封面，`review` 重做复核材料，`variant` 转横竖版。`python -m boomer.drama --help` 列出全部参数。
 
 配乐放在项目的 `bgm/`，用 `library.json` 记录来源和授权。字体为思源黑体 SC Heavy（SIL OFL）。团队内部经验只留在本机 `%USERPROFILE%\.video-boomer\playbook-private.md`，不进公开仓库。
 

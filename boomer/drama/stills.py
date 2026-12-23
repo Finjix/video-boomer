@@ -29,7 +29,7 @@ import os
 import shutil
 from pathlib import Path
 
-from boomer.drama import media, render, stage
+from boomer.drama import media, render, stage, takes
 from boomer.drama.project import Project, read, write
 
 MODEL = "nano-banana-3"            # in the fingerprint: another model never reuses an old image
@@ -596,10 +596,7 @@ def _shot_without(p: Project, sid: str, shot: str) -> bool:
     """Whether shot `shot` has a clip whose take was not given the current stills/<sid>.png."""
     if not p.path("clips", f"{shot}.mp4").exists():
         return False
-    src = read(p.path("clips", f"{shot}.src.json"), {})
-    refs = p.path("clips", "groups", f"{src['group']}.refs.json") if src.get("group") else \
-        p.path("clips", f"{shot}.refs.json")
-    return read(refs, {}).get("stills", {}).get(sid) != render._content(path(p, sid))
+    return read(takes.refs_path(p, shot), {}).get("stills", {}).get(sid) != render._content(path(p, sid))
 
 
 def accept(p: Project, ids: list[str]) -> list[str]:

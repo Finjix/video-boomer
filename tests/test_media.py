@@ -14,7 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from boomer.drama import creative, dialogue, edit, faces, listen, look, media, render, review, upscale
+from boomer.drama import creative, dialogue, edit, faces, listen, look, media, render, review, takes, upscale
 from boomer.drama.project import Project, read, write
 from tests import accept_all_images
 
@@ -258,6 +258,20 @@ class MediaTest(unittest.TestCase):
             self.assertNotIn("上一个镜头结束时的画面", prompt)
             self.assertEqual(read(self.p.path("clips", "S02.refs.json"))["relay"], {})
             self.assertEqual(render.stale(self.p, sample), [])
+            # The version cut out of the group take was kept, and comes back with its verdict and references.
+            self.assertEqual(list(takes.versions(self.p, "S02")), [1])
+            group_refs = read(self.p.path("clips", "groups", "S01-S02.refs.json"))
+            write(self.p.path("clips", "groups", "S01-S02.refs.json"), {"images": [], "relay": {}, "stills": {}})
+            takes.pick(self.p, "S02", 1)
+            self.assertEqual(list(takes.versions(self.p, "S02")), [1, 2])
+            self.assertTrue(render.qa(self.p, ["S02"])["S02"]["matches_script"])
+            self.assertEqual(read(self.p.path("clips", "S02.src.json"))["index"], 1)
+            self.assertEqual(read(takes.refs_path(self.p, "S02")), group_refs)
+            takes.pick(self.p, "S02", 2)
+            self.assertFalse(self.p.path("clips", "S02.src.json").exists())
+            self.assertEqual(list(takes.versions(self.p, "S02")), [1, 2])
+            with self.assertRaisesRegex(ValueError, "no version 3"):
+                takes.pick(self.p, "S02", 3)
 
     def test_relay_frames_come_from_clean_moments_or_are_left_out(self):
         from PIL import Image, ImageStat

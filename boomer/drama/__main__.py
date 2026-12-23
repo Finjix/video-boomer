@@ -19,6 +19,7 @@
   look NAME... [--shots ID ...] [--force]    each take's checklist, picture hints and boards; faces, places and props
                             across shots (review/people.jpg, review/places.jpg)
   note NAME JSON_OR_FILE    record what was heard and seen (clips/<shot>.qa.json, clips/<shot>.look.json)
+  pick NAME SHOT [N]        list the versions of a reshot shot with their verdicts, or put version N back as its clip
   cover NAME...             preview the cover: a frame of the cut with the title (final/cover.jpg)
   edl NAME...               edit from dialogue timings and review/edl_overrides.json
   final NAME... [--rebuild] [--unreviewed] [--no-review]  render, then export review material
@@ -43,7 +44,7 @@ import traceback
 from pathlib import Path
 
 from boomer.common import DATA_ENV, data_dir, use_data_dir
-from boomer.drama import creative, edit, listen, look, media, render, review, stage, stills
+from boomer.drama import creative, dialogue, edit, listen, look, media, render, review, stage, stills, takes
 from boomer.drama.project import Project, collect_assets, read, write
 
 MULTI = ("check", "qa", "cover", "edl", "final", "review")
@@ -188,6 +189,25 @@ def _clips(a) -> None:
                          indent=1, default=str), flush=True)
     if not ok:
         raise SystemExit(3)
+
+
+def _pick(p: Project, sid: str, n: int | None) -> None:
+    """List a shot's versions (its current clip becomes one of them), or put version `n` back."""
+    if sid not in {x["id"] for x in p.script().get("shots", [])}:
+        raise SystemExit(f"error: unknown shot {sid}")
+    try:
+        if n is not None:
+            takes.pick(p, sid, n)
+        current = takes.keep(p, sid)
+    except ValueError as error:
+        raise SystemExit(f"error: {error}") from None
+    if current is None:
+        raise SystemExit(f"error: {sid} has no clip yet")
+    for k, clip in takes.versions(p, sid).items():
+        qa, seen = read(clip.with_suffix(".qa.json"), {}), read(clip.with_suffix(".look.json"), {})
+        issues = [*(qa.get("audio_issues") or []), *(seen.get("picture_issues") or [])]
+        print(f"{'*' if k == current else ' '} {sid} v{k}  {dialogue.status(qa)} · {look.status(seen)}"
+              + (f"  {'；'.join(issues)}" if issues else "") + f"  {clip}")
 
 
 def _stills(a, p: Project) -> None:
@@ -363,6 +383,8 @@ def main() -> None:
     li.add_argument("--final", action="store_true", help="each shot of the exported mix, beside its subtitles")
     li.add_argument("--range", nargs=2, type=float, metavar=("START", "END"), help="a stretch, in seconds")
     li.add_argument("--source", default="final", help="for --range: final (timeline), sample or a shot id")
+    pk = add("pick"); pk.add_argument("name"); pk.add_argument("shot")
+    pk.add_argument("version", nargs="?", type=int, help="put this version back (default: list them)")
     g = add("note"); g.add_argument("name"); g.add_argument("observations", help="JSON text or a .json file")
     a = ap.parse_args()
     if a.cmd == "clips" and a.fresh and not a.shots:
@@ -418,6 +440,9 @@ def main() -> None:
         print(json.dumps(creative.prepare_analysis(p), ensure_ascii=False, indent=1))
     elif a.cmd == "stills":
         _stills(a, p)
+
+    elif a.cmd == "pick":
+        _pick(p, a.shot, a.version)
 
     elif a.cmd == "note":
         try:

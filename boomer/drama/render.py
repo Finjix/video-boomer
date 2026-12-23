@@ -14,9 +14,10 @@ image at all falls back to the end of the film's first shot, for the look.
 Every Seedance 2.6 submission's generation id is written to state.json before waiting, so a rerun resumes the wait
 instead of paying for a new generation (also a rerun of a `--force` command: force only replaces a generation that
 already finished). A failed request is retried 4 times, 3 minutes apart (LUMOS_RETRIES), resubmitting only after the
-generation itself failed; then the take is skipped and reported. A shot is reshot for quality at most
-QUALITY_RESHOOTS times (forced takes that replace its clip). A take's listening and picture material is prepared as
-soon as it is split.
+generation itself failed; then the take is skipped and reported. A shot is reshot alone for quality at most
+QUALITY_RESHOOTS times (forced takes that replace its clip); a group's reshoots are neither limited nor counted. The
+clips replaced are kept to pick the best from (boomer.drama.takes). A take's listening and picture material is
+prepared as soon as it is split.
 """
 from __future__ import annotations
 
@@ -31,7 +32,7 @@ import time
 import traceback
 from pathlib import Path
 
-from boomer.drama import creative, dialogue, faces, look, media, stage, stills
+from boomer.drama import creative, dialogue, faces, look, media, stage, stills, takes
 from boomer.drama.project import Project, cache_dir, file_lock, read, write
 
 NO_TEXT = "画面里不出现字幕、水印、台标和多余的文字（脚本写明的牌子和屏幕除外）。"
@@ -43,7 +44,7 @@ LUMOS_RETRY_DELAY = 180    # seconds between them
 LUMOS_POLL = 60            # seconds between status checks of a submitted generation
 LUMOS_POLL_SOURCE = 20     # ... of a take whose frames later takes wait for
 LUMOS_TIMEOUT_RETRIES = 4  # independent of other failures
-QUALITY_RESHOOTS = 4       # forced reshoots of a shot that already has a clip, counted in state.json as reshoot:<shot>
+QUALITY_RESHOOTS = 2       # forced reshoots of one shot alone that already has a clip, counted in state.json as reshoot:<shot>
 # Seedance 2.6 takes 4-30 s, so every take of the pipeline -- auto group, manual group or solo -- is 4-30 s.
 GEN_MIN_SECONDS, GEN_MAX_SECONDS = 4, 30
 GROUP_MAX_SECONDS = 30
@@ -71,8 +72,9 @@ def _content(path: Path) -> str:
 
 
 def _wait_download(p: Project, key: str, submit, dst: Path, *, fingerprint: str, reroll: bool = False,
-                   poll: float = LUMOS_POLL) -> Path:
-    """Keep confirmed timeouts separate from other errors. Only terminal failures clear a saved ID."""
+                   poll: float = LUMOS_POLL, replacing=None) -> Path:
+    """Keep confirmed timeouts separate from other errors. Only terminal failures clear a saved ID. `replacing` is
+    called once the new file is here, just before it takes the place of `dst`."""
     from lumos_api import lumos
     errors = []
     failures = 0
@@ -81,7 +83,8 @@ def _wait_download(p: Project, key: str, submit, dst: Path, *, fingerprint: str,
         try:
             # A retry resumes the new job once one was submitted, never the one being replaced.
             again = reroll and (p.state().get(key) or {}).get("generation_id") == replaced
-            return _wait_download_once(p, key, submit, dst, fingerprint=fingerprint, reroll=again, poll=poll)
+            return _wait_download_once(p, key, submit, dst, fingerprint=fingerprint, reroll=again, poll=poll,
+                                       replacing=replacing)
         except Exception as error:
             if isinstance(error, ValueError) and not isinstance(error, (json.JSONDecodeError, UnicodeError)):
                 raise
@@ -102,7 +105,7 @@ def _wait_download(p: Project, key: str, submit, dst: Path, *, fingerprint: str,
 
 
 def _wait_download_once(p: Project, key: str, submit, dst: Path, *, fingerprint: str, reroll: bool = False,
-                        poll: float = LUMOS_POLL) -> Path:
+                        poll: float = LUMOS_POLL, replacing=None) -> Path:
     """Resume the saved job directly. Polling or download errors must not trigger a new paid submission."""
     from lumos_api import lumos, net
     state = p.state().get(key) or {}
@@ -131,6 +134,8 @@ def _wait_download_once(p: Project, key: str, submit, dst: Path, *, fingerprint:
         raise
     tmp = dst.with_suffix(".download" + dst.suffix)
     net.download(lumos.result_urls(done)[0], tmp, timeout=600)
+    if replacing:
+        replacing()
     tmp.replace(dst)
     p.remember(key, {**state, "done": True})
     _log(f"{p.name} {key}: saved {dst.name}")
@@ -819,15 +824,14 @@ def plan_notes(s: dict, takes: list[dict]) -> list[str]:
 
 def stale(p: Project, s: dict) -> list[str]:
     """Takes behind the current clips that were shot from relay frames of a clip replaced since. A shot cut out of
-    a group take (clips/<shot>.src.json) has its group's references; any other shot was shot alone and has its own."""
-    takes: dict[str, tuple[Path, list[dict]]] = {}
+    a group take has its group's references, any other its own (takes.refs_path)."""
+    shot_from: dict[str, tuple[Path, list[dict]]] = {}
     for x in s.get("shots", []):
         if not p.path("clips", f"{x['id']}.mp4").exists():
             continue
-        src = read(p.path("clips", f"{x['id']}.src.json"), {})
-        take = src.get("group") or x["id"]
-        refs = p.path("clips", "groups", f"{take}.refs.json") if src else p.path("clips", f"{take}.refs.json")
-        takes.setdefault(take, (refs, []))[1].append(x)
+        refs = takes.refs_path(p, x["id"])
+        take = refs.name.removesuffix(".refs.json")
+        shot_from.setdefault(take, (refs, []))[1].append(x)
     by_id = {st["id"]: st for st in stills.entries(s)}
     known: dict[str, tuple[bool, str]] = {}
 
@@ -837,7 +841,7 @@ def stale(p: Project, s: dict) -> list[str]:
         return known[sid]
 
     out = []
-    for take, (refs, shots) in takes.items():
+    for take, (refs, shots) in shot_from.items():
         given = read(refs, {})
         for sid, digest in given.get("relay", {}).items():
             clip = p.path("clips", f"{sid}.mp4")
@@ -922,6 +926,7 @@ def split_group(p: Project, g: dict, src: Path) -> dict:
                    "-af", f"atrim=start={a / fps:.4f}:end={b / fps:.4f},asetpts=PTS-STARTPTS",
                    "-r", f"{fps:g}", "-c:v", "libx264", "-crf", "12", "-preset", "veryfast", "-pix_fmt", "yuv420p",
                    "-c:a", "aac", "-b:a", "192k", tmp])
+        takes.keep(p, x["id"])
         tmp.replace(dst)
         _discard_review(dst)
         write(p.path("clips", f"{x['id']}.src.json"), {"group": g["id"], "index": k, "of": len(shots),
@@ -936,7 +941,7 @@ def split_group(p: Project, g: dict, src: Path) -> dict:
 
 def _discard_review(clip: Path) -> None:
     """Called only after a successful replacement, including when local review is deferred."""
-    for suffix in (".qa.json", ".sheet.jpg", ".audio.wav", ".asr.json", ".look.json", ".look.jpg"):
+    for suffix in takes.REVIEW:
         clip.with_suffix(suffix).unlink(missing_ok=True)
 
 
@@ -1029,8 +1034,8 @@ def _shoot(p: Project, s: dict, g: dict, force: bool, poll: float = LUMOS_POLL, 
     seconds, _ = group_timing(shots)
     if not GEN_MIN_SECONDS <= seconds <= GEN_MAX_SECONDS:
         raise ValueError(f"{g['id']}: {seconds}s is outside the {GEN_MIN_SECONDS}–{GEN_MAX_SECONDS}s generation range")
-    # A forced take that replaces existing clips is a quality reshoot of each of those shots.
-    reworked = [x["id"] for x in shots if force and p.path("clips", f"{x['id']}.mp4").exists()]
+    # A forced take of one shot that replaces its clip is a quality reshoot of it; a group's is not counted.
+    reworked = shots[0]["id"] if solo and force and p.path("clips", f"{shots[0]['id']}.mp4").exists() else None
     planned = reference_images(p, s, shots, solo and opening)
     waiting = [f"{e['id']}（{why}）" for e in stills.for_shots(s, shots)
                for ready, why in [stills.status(p, s, e)] if not ready]
@@ -1067,17 +1072,17 @@ def _shoot(p: Project, s: dict, g: dict, force: bool, poll: float = LUMOS_POLL, 
     aspect = p.brief["aspect"]
 
     def submit():
-        spent = [sid for sid in reworked if p.state().get(f"reshoot:{sid}", 0) >= QUALITY_RESHOOTS]
-        if spent:
-            raise ValueError(f"{'、'.join(spent)} 已质量返工 {QUALITY_RESHOOTS} 次，达到上限，未提交。回到脚本、分镜或参考画面"
-                             f"找原因，再请用户决定是否继续（计数在 state.json 的 reshoot:<镜号>）。")
+        if reworked and p.state().get(f"reshoot:{reworked}", 0) >= QUALITY_RESHOOTS:
+            raise ValueError(f"{reworked} 已单镜返工 {QUALITY_RESHOOTS} 次，达到上限，未提交。用 pick {p.name} {reworked} "
+                             f"列出各版，选最好的一版。")
         uploaded = [_upload(r, "image-to-video") for r in refs]
         return lumos.submit_seedance_reference(prompt, uploaded, duration=seconds, aspect_ratio=aspect,
                                                resolution=RESOLUTION)
 
     fp = _fingerprint(prompt, seconds, MODEL, RESOLUTION, "reference", aspect, *(_content(r) for r in refs))
     relay = {i["shot"]: i["source"] for i in images if i["kind"] == "relay"}     # the clips the frames came from
-    _wait_download(p, f"clip:{g['id']}", submit, dst, fingerprint=fp, reroll=force, poll=poll)
+    _wait_download(p, f"clip:{g['id']}", submit, dst, fingerprint=fp, reroll=force, poll=poll,
+                   replacing=(lambda: takes.keep(p, shots[0]["id"])) if solo else None)
     if solo:
         result = dst
         dst.with_suffix(".src.json").unlink(missing_ok=True)
@@ -1089,8 +1094,8 @@ def _shoot(p: Project, s: dict, g: dict, force: bool, poll: float = LUMOS_POLL, 
     for old in folder.glob(f"{g['id']}.still-*.jpg"):             # copies the take is no longer shot from
         if old.name not in {Path(r).name for r in refs}:
             old.unlink(missing_ok=True)
-    for sid in reworked:
-        p.remember(f"reshoot:{sid}", p.state().get(f"reshoot:{sid}", 0) + 1)
+    if reworked:
+        p.remember(f"reshoot:{reworked}", p.state().get(f"reshoot:{reworked}", 0) + 1)
     return result
 
 
