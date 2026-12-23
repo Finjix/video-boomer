@@ -17,7 +17,7 @@ python -m boomer.drama new demo --direction 'D:\方向.txt' --assets 'D:\角色'
 python -m boomer.drama analyze demo
 ```
 
-方向也可直接传文字；没有样片、脚本或角色图就省略。没指定画幅时出横版 16:9，要竖版加 `--aspect 9:16`。脚本和未加速（1.1 倍速之前）的成片都在 60 秒以内，含 60 秒，里面自由发挥，按剧情收尾；要更短用 `--max-seconds`。已有项目从需要的阶段继续。
+方向也可直接传文字；没有样片、脚本或角色图就省略。没指定画幅时出竖版 9:16，要横版加 `--aspect 16:9`。脚本和未加速（1.1 倍速之前）的成片都在 60 秒以内，含 60 秒，里面自由发挥，按剧情收尾；要更短用 `--max-seconds`。已有项目从需要的阶段继续。
 
 只有 `stills` 和 `clips` 需要 Lumos 登录：`python -m boomer auth` 检查，失效时运行 `python -m boomer login` 让用户飞书扫码。安装依赖见 [README](../../../README.md#准备)。
 
@@ -150,4 +150,4 @@ python -m boomer.drama note demo D:\本批剧情\demo\review\heard.json
 - `check`、`clips`、`qa`、`look`、`listen`、`edl`、`final`、`review`、`cover` 都可同时带多个项目。`clips` 把所有项目的组放进同一个队列同时提交。
 - 整批脚本写完放进一次 `check`，最后会并排列出每条的梗概、开场和首尾台词。看着像同一条片换了人和景的，改掉冲突或办法。
 - 按项目流水推进，不等整批：哪个项目的脚本和参考图审完就先拍哪个，等待时找曲、配乐或听看已完成的片段。
-- 同一条片要另一画幅：`variant demo demo_v --aspect 9:16`，故事、台词、时长和音乐不变，按新画幅改构图、站位、机位和 `keyframe_prompt`，再从 `check` 走一遍（[改什么](../../../docs/drama-script-spec.md#7-横竖版)）。两个画幅可以同时拍，分别听看。只有现成视频时，从原片还原镜头和台词再拍，不裁切原片。
+- 同一条片要另一画幅：`variant demo demo_h --aspect 16:9`，故事、台词、时长和音乐不变，按新画幅改构图、站位、机位和 `keyframe_prompt`，再从 `check` 走一遍（[改什么](../../../docs/drama-script-spec.md#7-横竖版)）。两个画幅可以同时拍，分别听看。只有现成视频时，从原片还原镜头和台词再拍，不裁切原片。

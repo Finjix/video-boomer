@@ -1,10 +1,10 @@
 """Drama-ad workflow. Give projects as paths, or use --data DIR / VIDEO_BOOMER_DATA.
 
   new NAME --direction TEXT_OR_FILE [--assets DIR ...] [--sample-video MP4] [--sample-script TEXT_OR_FILE]
-      [--aspect 16:9|9:16] [--max-seconds 60] [--notes TEXT_OR_FILE]
+      [--aspect 9:16|16:9] [--max-seconds 60] [--notes TEXT_OR_FILE]
   analyze NAME              sample sheets, audio for direct listening and asset paths
   check NAME...             check inputs, compare a batch's stories, write script.md (keeping changed script versions), draw stage/ diagrams
-  variant SRC NAME --aspect 9:16    copy the story and music for reframing
+  variant SRC NAME --aspect 16:9    copy the story and music for reframing
   groups NAME               each take: length, shot timing, counts of sheets / diagrams / drawn images / relay frames, the
                             takes it waits for, how long the waiting chain is, takes that could merge, stale references
   stills NAME [--ids ID ...] [--force] | --ok ID ...
@@ -356,7 +356,7 @@ def main() -> None:
     new = add("new"); new.add_argument("name")
     new.add_argument("--direction", required=True, help="file or text: outline / plan / direction")
     new.add_argument("--sample-video"); new.add_argument("--sample-script")
-    new.add_argument("--assets", nargs="*", default=[]); new.add_argument("--aspect", choices=("16:9", "9:16"), default="16:9")
+    new.add_argument("--assets", nargs="*", default=[]); new.add_argument("--aspect", choices=("9:16", "16:9"), default="9:16")
     new.add_argument("--max-seconds", type=int, default=MAX_SECONDS, help=f"at most {MAX_SECONDS}"); new.add_argument("--notes")
     va = add("variant"); va.add_argument("source"); va.add_argument("name")
     va.add_argument("--aspect", choices=("16:9", "9:16"), required=True)
