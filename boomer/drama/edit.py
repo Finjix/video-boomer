@@ -46,9 +46,10 @@ TARGET_CPS = 4.8               # characters per second of dialogue, excluding ga
                                # before FINAL_SPEED, i.e. ~5.3 c/s heard; generated speech runs ~4-5 c/s
 MAX_SPEED = 1.55               # automatic speed ceiling, including FINAL_SPEED
 POST = 0.25                    # at least this much after the voice dies away before a cut (when the clip has it)
-TAIL_KEEP = 2.5                # the generated clip is used as it is, from its first moving frame: a dialogue shot only
-                               # loses what lingers more than this after the last word, and every shot ends on its
-                               # last moving frame (a frozen tail reads as a stall before the cut)
+# a shot is only trimmed at its ends: still or black frames, a pause after the last word, and what has not settled
+# (the first 0.1 s of a take, a stray piece of another composition)
+TAIL_KEEP = 2.5                # what lingers more than this after the last word is a pause
+EDGE = 1.0                     # a piece up to this long, split off by a hard cut at either end, is a stray one
 AUDIO_TAIL = 0.3               # L-cut: a shot's sound may run this far past its picture, fading under the next shot
 
 
@@ -168,9 +169,8 @@ def read_overrides(p: Project) -> dict:
 
 
 def build_edl(p: Project, save: bool = True) -> dict:
-    """Time the cut from source dialogue and motion. Apply persistent editorial overrides last. A take the picture
-    review has not passed is trimmed off a burned-in subtitle at its head or tail when no speech is lost (unless the
-    overrides set the trim). `save` False plans the cut without writing edl.json."""
+    """Time the cut from source dialogue and motion. Apply persistent editorial overrides last.
+    `save` False plans the cut without writing edl.json."""
     s = p.script()
     style = SUB_STYLE[p.brief["aspect"]]
     overrides = read_overrides(p)
@@ -220,12 +220,10 @@ def build_edl(p: Project, save: bool = True) -> dict:
             speed = speech_speed(captions)
         else:
             a, b = first, still_end
-        a, b = one_side_of_cuts(sid, a, b, motion.get("cuts", []), voice)
+        a, b = off_stray_ends(sid, a, b, motion.get("cuts", []), voice)
         seen = read(look.record_path(p, sid), {})
         current = seen.get("source") == version(clip)
         override = dict(overrides.get(sid, {}))
-        if current and look.status(seen) != "画面已看" and not {"in", "out", "segments", "keep"} & set(override):
-            a, b = off_subtitles(sid, a, b, look.spans(seen, ("subtitle",), pad=0.25), voice)
         base = {"id": sid, "clip": f"clips/{sid}.mp4", "source": version(clip), "in": a, "out": b, "speed": speed,
                 "audio_end": dur, "voice": voice, "motion": motion, "music": shot.get("music", "suspense"),
                 "qa": {"status": status, "matches_script": qa.get("matches_script"), "audio_issues": issues,
@@ -316,24 +314,10 @@ def inputs(p: Project) -> dict:
         chars = dialogue.heard(p, x["id"], qa)
         shots[x["id"]] = _digest([file(clip),
                                   {k: qa.get(k) for k in ("source", "lines", "draft_lines", "matches_script", "audio_issues")},
-                                  {k: seen.get(k) for k in ("source", "picture_ok", "picture_issues")},
-                                  look.spans(seen, ("subtitle",)), *([chars] if chars else [])])
+                                  {k: seen.get(k) for k in ("source", "picture_ok", "picture_issues")}, *([chars] if chars else [])])
     return {"shots": shots, "overrides": file(p.path("review", "edl_overrides.json")),
             "script": _digest(p.script()), "music": file(bgm_dir(p) / "library.json"),
             "speed": FINAL_SPEED}
-
-
-def off_subtitles(sid: str, a: float, b: float, spans: list[tuple[float, float]], voice: list | None) -> tuple[float, float]:
-    """Move the trim [a, b] off a burned-in subtitle that covers its start or end, when no speech is lost and at
-    least half a second is left."""
-    for x, y in spans:
-        if x <= a < y and (voice is None or y <= voice[0]) and b - y >= 0.5:
-            print(f"note: {sid}: the cut starts at {y:.2f}s, after the subtitle the model drew ({x:.2f}-{y:.2f}s)")
-            a = y
-        if x < b <= y and (voice is None or x >= voice[1]) and x - a >= 0.5:
-            print(f"note: {sid}: the cut ends at {x:.2f}s, before the subtitle the model drew ({x:.2f}-{y:.2f}s)")
-            b = x
-    return a, b
 
 
 def stale_reasons(p: Project, edl: dict) -> list[str]:
@@ -366,20 +350,25 @@ def unreviewed(edl: dict) -> list[str]:
     return list(dict.fromkeys(out))
 
 
-def one_side_of_cuts(sid: str, a: float, b: float, cuts: list[float], voice: list | None) -> tuple[float, float]:
-    """Keep the trim [a, b] on one side of every hard cut inside the clip. A generation sometimes cuts on its own
-    near its end, or a group split misses a cut by a few frames; those frames of another composition read as the
-    picture jumping. The side with more of the line wins (more of the shot when nobody speaks); a word that runs
-    past the cut is still heard through the L-cut tail."""
+def off_stray_ends(sid: str, a: float, b: float, cuts: list[float], voice: list | None) -> tuple[float, float]:
+    """Drop a piece of another composition at the head or tail of the trim [a, b]: up to EDGE seconds split off by a
+    hard cut the model or a group split left there. The piece stays when it holds more of the line than the rest does;
+    a word that runs past a cut at the tail is still heard through the L-cut. A cut deeper inside is left alone (the
+    caller warns about it)."""
     for c in sorted(cuts):
         if not a + 1e-3 < c < b - 1e-3:
             continue
         lo, hi = voice or (a, b)
         before, after = max(0.0, min(hi, c) - max(lo, a)), max(0.0, min(hi, b) - max(lo, c))
+        if c - a <= EDGE + 1e-3 and after > before:
+            kept, a = "end", c
+        elif b - c <= EDGE + 1e-3 and before >= after:
+            kept, b = "start", c
+        else:
+            continue
         if voice and lo < c < hi:
             print(f"warning: {sid}: hard cut inside the line at {c:.2f}s ({lo:.2f}-{hi:.2f}s) -- the cut keeps the "
-                  f"{'start' if before >= after else 'end'}; listen to it, reshoot the shot if a word is lost")
-        a, b = (a, c) if before >= after else (c, b)
+                  f"{kept}; listen to it, reshoot the shot if a word is lost")
     return a, b
 
 
@@ -400,8 +389,9 @@ def over_limit(p: Project, edl: dict) -> float:
 
 
 def _fit(p: Project, edl: dict, keep: set = frozenset()) -> None:
-    """Keep the cut under the limit: speed dialogue up further (to MAX_SPEED at most), then shorten silent shots, then tails.
-    Shots in `keep` (reviewer overrides) are left alone."""
+    """Keep the cut under the limit: speed dialogue up further (to MAX_SPEED at most), then shorten the pauses after
+    the last words. Shots without lines are all action and are not shortened. Shots in `keep`
+    (reviewer overrides) are left alone."""
     over = over_limit(p, edl)
     if over <= 0:
         return
@@ -412,18 +402,15 @@ def _fit(p: Project, edl: dict, keep: set = frozenset()) -> None:
         for r in talk:
             r["speed"] = round(min(MAX_SPEED, max(r.get("speed", 1.0), r.get("speed", 1.0) * factor)), 4)
             r["shot_speed"] = round(r["speed"] / FINAL_SPEED, 4)
-    for silent_first in (True, False):
-        for r in sorted(edl["shots"], key=lambda r: -span(r)):
-            over = over_limit(p, edl)
-            if over <= 0:
-                return
-            if r["id"] in keep or (silent_first and has_speech(r)):
-                continue
-            last_word = max([x["end"] for x in r["subs"]] + [(r.get("voice") or [0, 0])[1]])
-            floor = max(r["in"] + 1.0, last_word + POST, float((r.get("keep") or [0, 0])[1]))
-            new_out = max(floor, r["out"] - over * r.get("speed", 1.0))
-            if new_out < r["out"]:          # only ever shorten: a floor past the current out-point must not lengthen it
-                r["out"] = _q(new_out)
+    for r in sorted(talk, key=lambda r: -span(r)):
+        over = over_limit(p, edl)
+        if over <= 0:
+            return
+        last_word = max([x["end"] for x in r["subs"]] + [(r.get("voice") or [0, 0])[1]])
+        floor = max(r["in"] + 1.0, last_word + POST, float((r.get("keep") or [0, 0])[1]))
+        new_out = max(floor, int((r["out"] - over * r.get("speed", 1.0)) * FPS) / FPS)     # a frame down: within
+        if new_out < r["out"]:              # only ever shorten: a floor past the current out-point must not lengthen it
+            r["out"] = _q(new_out)
     if over_limit(p, edl) > 0:
         print(f"warning: the cut is {natural_seconds(edl):.1f}s before the {FINAL_SPEED}x speed-up, over the "
               f"{p.max_seconds:g}s limit: only a draft can be exported; drop or "

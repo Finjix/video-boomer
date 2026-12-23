@@ -49,13 +49,15 @@ class TimingTest(unittest.TestCase):
                     patch.object(media, "fps", return_value=24):
                 self.assertEqual(media.motion_stats(Path("clip.mp4"))["dedup"], expected)
 
-    def test_trim_stays_on_one_side_of_a_hard_cut(self):
+    def test_only_a_short_stray_piece_at_an_end_is_cut_off(self):
         with redirect_stdout(io.StringIO()) as out:
             # the line ends just past a cut 0.2 s before the clip's end (S08 of a 27 s group): keep the shot, drop the jump
-            self.assertEqual(edit.one_side_of_cuts("S08", 0.2, 3.08, [2.875], [1.2, 3.04]), (0.2, 2.875))
-            self.assertEqual(edit.one_side_of_cuts("S08", 0.0, 3.0, [0.25], [0.8, 2.5]), (0.25, 3.0))
-            self.assertEqual(edit.one_side_of_cuts("S08", 0.0, 3.0, [0.0, 3.0, 4.0], None), (0.0, 3.0))
-            self.assertEqual(edit.one_side_of_cuts("S08", 0.0, 3.0, [2.0], None), (0.0, 2.0))
+            self.assertEqual(edit.off_stray_ends("S08", 0.2, 3.08, [2.875], [1.2, 3.04]), (0.2, 2.875))
+            self.assertEqual(edit.off_stray_ends("S08", 0.0, 3.0, [0.25], [0.8, 2.5]), (0.25, 3.0))
+            self.assertEqual(edit.off_stray_ends("S08", 0.0, 3.0, [0.0, 3.0, 4.0], None), (0.0, 3.0))
+            self.assertEqual(edit.off_stray_ends("S08", 0.0, 3.0, [2.0], None), (0.0, 2.0))
+            self.assertEqual(edit.off_stray_ends("S08", 0.0, 6.0, [0.5, 3.0, 5.5], None), (0.5, 5.5))   # deeper: left alone
+            self.assertEqual(edit.off_stray_ends("S08", 0.0, 6.0, [0.9], [0.1, 0.8]), (0.0, 6.0))       # it holds the line
         self.assertIn("inside the line", out.getvalue())
 
     def test_final_check_reports_a_hard_cut_inside_a_shot(self):

@@ -182,7 +182,7 @@ class CutTest(unittest.TestCase):
 
     def test_the_length_limit_is_for_the_cut_before_the_speed_up(self):
         p = self.project([silent("S01"), silent("S02")])
-        row = lambda sid, out: {"id": sid, "in": 0.0, "out": out, "speed": edit.FINAL_SPEED, "subs": []}
+        row = lambda sid, out, **more: {"id": sid, "in": 0.0, "out": out, "speed": edit.FINAL_SPEED, "subs": [], **more}
         edl = {"cover_frame": True, "shots": [row("S01", 30.0), row("S02", 30.0)]}
         self.assertAlmostEqual(edit.natural_seconds(edl), 60)
         self.assertEqual(edit.over_limit(p, edl), 0)                # 60 s is allowed
@@ -190,9 +190,17 @@ class CutTest(unittest.TestCase):
         self.assertEqual([r["out"] for r in edl["shots"]], [30.0, 30.0])
         edl["shots"][1]["out"] = 33.0                               # 63 s before the speed-up
         self.assertAlmostEqual(edit.over_limit(p, edl), 3 / edit.FINAL_SPEED)
+        with redirect_stdout(io.StringIO()) as out:
+            edit._fit(p, edl)
+        self.assertEqual([r["out"] for r in edl["shots"]], [30.0, 33.0])        # shots without lines are never shortened
+        self.assertIn("over the 60s limit", out.getvalue())
+
+        scale = edit.MAX_SPEED / edit.FINAL_SPEED                   # a line already as fast as it may go: its pause gives
+        edl["shots"][1] = row("S02", 33.0 * scale, speed=edit.MAX_SPEED, voice=[0.5, 30.0])
         edit._fit(p, edl)
         self.assertEqual(edit.over_limit(p, edl), 0)
-        edl["shots"][1]["out"] += 60 - edit.natural_seconds(edl) + 0.01      # a part of a frame over still comes off
+        self.assertEqual(edl["shots"][0]["out"], 30.0)
+        edl["shots"][1]["out"] += (60 - edit.natural_seconds(edl) + 0.01) * scale       # a part of a frame over still comes off
         edit._fit(p, edl)
         self.assertEqual(edit.over_limit(p, edl), 0)
         self.assertGreater(edit.natural_seconds(edl), 59.8)
