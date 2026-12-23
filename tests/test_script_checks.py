@@ -55,7 +55,8 @@ class ScriptChecksTest(unittest.TestCase):
         s["shots"][0]["seconds"] += 0.5
         self.assertReports(s, "plans 60.5s, over the 60s limit")
         s["shots"][0].update(seconds=1, dialogue=[{"who": "extra", "line": "一" * 240}])     # the lines take longer
-        self.assertReports(s, "over the 60s limit")
+        self.assertNotIn("the script plans", self.check(s))                 # an estimate: only noted
+        self.assertIn("over the 60s limit", " ".join(creative.notes(self.p)))
         for asked, limit in ((90, 60), (30, 30)):                            # a brief may only ask for less
             write(self.p.path("brief.json"), {"max_seconds": asked, "aspect": "16:9"})
             self.assertEqual(self.p.max_seconds, limit)

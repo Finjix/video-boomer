@@ -63,7 +63,8 @@ def metrics(p: Project, edl: dict, video: Path) -> dict:
     quiet = [(a, b) for a, b in zip(*edges) if b - a >= QUIET]
     group = [x for x in rows if x["cast_in_frame"] >= 2]
     rates = [x["cps"] for x in rows if x["cps"]]
-    return {"duration": round(total, 2), "limit": p.max_seconds, "within_limit": total <= p.max_seconds,
+    return {"duration": round(total, 2), "natural": round(edit.natural_seconds(edl), 2), "limit": p.max_seconds,
+            "within_limit": edit.over_limit(p, edl) <= 0,
             "lufs": mix.get("input_i"), "true_peak": mix.get("input_tp"),
             "shots": len(rows), "avg_shot": round(sum(x["seconds"] for x in rows) / max(1, len(rows)), 2),
             "first_line": round(lines[0][0], 1) if lines else None,
@@ -191,7 +192,7 @@ def run(p: Project, video: Path | None = None) -> dict:
 def markdown(r: dict) -> str:
     m = r["metrics"]
     out = [f"# 成片复核 {Path(r['video']).name}", "",
-           f"- 时长 {m['duration']}s，{'符合' if m['within_limit'] else '超过'} {m['limit']}s 上限",
+           f"- 时长 {m['duration']}s，未加速 {m['natural']}s，{'符合' if m['within_limit'] else '超过'} {m['limit']}s 上限",
            f"- 共 {m['shots']} 镜，平均 {m['avg_shot']}s，多人同框 {m['group_shots']}，无对白 {len(m['silent_shots'])} 镜",
            f"- 第一句台词在 {m['first_line']}s" if m["first_line"] is not None else "- 全片没有台词",
            f"- 成片混音 {r['audio']['mix'] or '无音轨'}",

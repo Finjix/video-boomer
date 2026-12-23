@@ -17,7 +17,7 @@ python -m boomer.drama new demo --direction 'D:\方向.txt' --assets 'D:\角色'
 python -m boomer.drama analyze demo
 ```
 
-方向也可直接传文字；没有样片、脚本或角色图就省略。没指定画幅时出横版 16:9，要竖版加 `--aspect 9:16`。成片最长 60 秒，写脚本时就控制在内，按剧情收尾；要更短用 `--max-seconds`。已有项目从需要的阶段继续。
+方向也可直接传文字；没有样片、脚本或角色图就省略。没指定画幅时出横版 16:9，要竖版加 `--aspect 9:16`。脚本和未加速（1.2 倍速之前）的成片都在 60 秒以内，含 60 秒，里面自由发挥，按剧情收尾；要更短用 `--max-seconds`。已有项目从需要的阶段继续。
 
 只有 `stills` 和 `clips` 需要 Lumos 登录：`python -m boomer auth` 检查，失效时运行 `python -m boomer login` 让用户飞书扫码。安装依赖见 [README](../../../README.md#准备)。
 

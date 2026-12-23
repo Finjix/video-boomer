@@ -229,10 +229,10 @@ def check(p: Project) -> list[str]:
             errors.append("cover: at needs shot (it counts seconds into that shot's clip)")
     errors += stage.problems(s)
     if not errors:
-        total = planned_seconds(s)
+        total = sum(x["seconds"] for x in shots)
         if total > p.max_seconds + 1e-6:
             errors.append(f"the script plans {total:.1f}s, over the {p.max_seconds:g}s limit: cut {total - p.max_seconds:.1f}s "
-                          f"of action or lines (each shot counts its seconds, or its lines at 4 characters a second if longer)")
+                          f"of action or lines")
         errors += render.group_problems(s)
     if not errors:
         errors += stills.problems(s)
@@ -319,6 +319,10 @@ def notes(p: Project) -> list[str]:
     """Quick editing cues, never prerequisites for generation."""
     s, out = p.script(), []
     shots = s["shots"]
+    spoken_total = planned_seconds(s)
+    if spoken_total > p.max_seconds + 1e-6:
+        out.append(f"with the lines at 4 characters a second the film runs about {spoken_total:.1f}s, over the "
+                   f"{p.max_seconds:g}s limit: shorten lines, or the cut has to be squeezed")
     names = {c["id"]: c.get("name") or c["id"] for c in s.get("cast", [])}
     seen = set()
     for k, x in enumerate(shots):

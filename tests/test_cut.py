@@ -190,6 +190,19 @@ class CutTest(unittest.TestCase):
             problems = edit.check_cuts(p, p.path("x.mp4"), rows)
         self.assertIn("S02: black frames at the end of the film at 4.00s (a dip to black, not a hard cut)", problems)
 
+    def test_the_length_limit_is_for_the_cut_before_the_speed_up(self):
+        p = self.project([silent("S01"), silent("S02")])
+        row = lambda sid, out: {"id": sid, "in": 0.0, "out": out, "speed": edit.FINAL_SPEED, "subs": []}
+        edl = {"cover_frame": True, "shots": [row("S01", 30.0), row("S02", 30.0)]}
+        self.assertEqual((edit.natural_seconds(edl), edit.over_limit(p, edl)), (60.0, 0))     # 60 s is allowed
+        edit._fit(p, edl)
+        self.assertEqual([r["out"] for r in edl["shots"]], [30.0, 30.0])
+        edl["shots"][1]["out"] = 33.0                               # 52.5 s on the timeline, 63 s before the speed-up
+        self.assertAlmostEqual(edit.over_limit(p, edl), 2.5)
+        edit._fit(p, edl)
+        self.assertLessEqual(edit.over_limit(p, edl), 0)
+        self.assertGreater(edit.natural_seconds(edl), 59.8)
+
     def test_the_review_reads_the_edl_the_export_was_cut_from(self):
         p = self.project([dict(silent("S01"), dialogue=[{"who": "extra", "line": "无尽冬日"}]),
                           dict(silent("S02"), dialogue=[{"who": "extra", "line": "开门"}])])
@@ -211,10 +224,11 @@ class CutTest(unittest.TestCase):
         self.assertIn("edl.json 未改", out.getvalue())
         self.assertEqual(p.path("edl.json").read_bytes(), plan)
         self.assertEqual(mp4.read_bytes(), video)
-        # nor is a cut over the length limit exported, not even as a draft
-        with patch.object(edit, "total_seconds", return_value=60.5), redirect_stdout(io.StringIO()) as out:
-            self.assertFalse(cli._final(Namespace(rebuild=True, unreviewed=True, no_review=True), p))
-        self.assertIn("超过 60s 上限，不导出", out.getvalue())
+        # nor is a cut over the length limit exported
+        with patch.object(edit, "natural_seconds", return_value=60.5), patch.object(edit, "unreviewed", return_value=[]), \
+                redirect_stdout(io.StringIO()) as out:
+            self.assertFalse(cli._final(Namespace(rebuild=True, unreviewed=False, no_review=True), p))
+        self.assertIn("60.5s，超过 60s 上限，不导出", out.getvalue())
         self.assertEqual(p.path("edl.json").read_bytes(), plan)
         self.assertEqual(mp4.read_bytes(), video)
         # `edl` moves edl.json ahead of the MP4: the review and the final listen stay with the exported cut

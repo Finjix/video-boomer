@@ -111,11 +111,13 @@ def _final(a, p: Project) -> bool:
         print(f"final: 还没审完：{'、'.join(missing)}。listen / look 之后用 note 记录；要先出一版草稿看，加 --unreviewed"
               + (f"（edl.json 未改：{'; '.join(reasons)}）" if reasons else ""))
         return False
-    total = edit.total_seconds(edl)
-    if total > p.max_seconds + 1e-6:
-        print(f"final: 成片 {total:.1f}s，超过 {p.max_seconds:g}s 上限，不导出。在 review/edl_overrides.json 里剪短，或删减脚本内容"
+    long = f"未加速的成片 {edit.natural_seconds(edl):.1f}s，超过 {p.max_seconds:g}s 上限" if edit.over_limit(p, edl) > 0 else ""
+    if long and not a.unreviewed:
+        print(f"final: {long}，不导出。在 review/edl_overrides.json 里剪短，或删减脚本内容；要先出一版草稿看，加 --unreviewed"
               + (f"（edl.json 未改：{'; '.join(reasons)}）" if reasons else ""))
         return False
+    if long:
+        print(f"warning: 草稿，{long}")
     if missing:
         print(f"warning: 草稿，未审：{'、'.join(missing)}")
     if fresh:
@@ -148,7 +150,7 @@ def _one(a, p: Project, workers: int) -> bool:
         for r in e["shots"]:
             print(f"{r['id']} {r['in']:.2f}-{r['out']:.2f} x{r.get('speed', 1.0):.2f} = {edit.span(r):.2f}s {r['music']:9} {r['qa']['status']} "
                   + " | ".join(x["text"] for x in r["subs"]))
-        print(f"total {edit.total_seconds(e):.2f}s; bgm: " + ", ".join(
+        print(f"total {edit.total_seconds(e):.2f}s ({edit.natural_seconds(e):.2f}s before the speed-up, limit {p.max_seconds:g}s); bgm: " + ", ".join(
             f"{b['mood']}:{b.get('track')}@{b['start']:.1f}-{b['end']:.1f}" for b in e["bgm"]))
     elif a.cmd == "final":
         return _final(a, p)
@@ -367,7 +369,7 @@ def main() -> None:
     fi.add_argument("--no-review", action="store_true", help="skip local review material")
     fi.add_argument("--rebuild", action="store_true", help="rebuild an existing edl.json from current clips and timings")
     fi.add_argument("--unreviewed", action="store_true",
-                    help="export even though some shots are not listened to or looked at yet (a draft)")
+                    help="export a draft: some shots not listened to or looked at yet, or the cut over the length limit")
     add("review").add_argument("names", nargs="+")
     for name in ("clips", "qa", "look"):
         g = add(name); g.add_argument("names", nargs="+"); g.add_argument("--shots", nargs="+")

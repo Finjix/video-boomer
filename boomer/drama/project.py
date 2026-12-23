@@ -140,7 +140,7 @@ class Project:
 
     @property
     def max_seconds(self) -> float:
-        """The film's length limit: the script is planned within it and a longer cut is not exported."""
+        """The film's length limit before the global speed-up: for the script's seconds and for the cut (edit.natural_seconds)."""
         return min(MAX_SECONDS, self.brief.get("max_seconds") or MAX_SECONDS)
 
     def script(self) -> dict:

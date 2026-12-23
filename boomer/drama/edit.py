@@ -391,11 +391,20 @@ def total_seconds(edl: dict) -> float:
     return count / FPS
 
 
+def natural_seconds(edl: dict) -> float:
+    """The cut's length before the global FINAL_SPEED (without the cover frame): what the length limit is for."""
+    return sum(frames(r) for r in edl["shots"]) * FINAL_SPEED / FPS
+
+
+def over_limit(p: Project, edl: dict) -> float:
+    """Timeline seconds the cut must lose to be within the length limit (0 or less: it is)."""
+    return round((natural_seconds(edl) - p.max_seconds) / FINAL_SPEED, 6)
+
+
 def _fit(p: Project, edl: dict, keep: set = frozenset()) -> None:
     """Keep the cut under the limit: speed dialogue up further (to MAX_SPEED at most), then shorten silent shots, then tails.
     Shots in `keep` (reviewer overrides) are left alone."""
-    limit = p.max_seconds
-    over = total_seconds(edl) - limit
+    over = over_limit(p, edl)
     if over <= 0:
         return
     talk = [r for r in edl["shots"] if has_speech(r) and r["id"] not in keep]
@@ -407,7 +416,7 @@ def _fit(p: Project, edl: dict, keep: set = frozenset()) -> None:
             r["shot_speed"] = round(r["speed"] / FINAL_SPEED, 4)
     for silent_first in (True, False):
         for r in sorted(edl["shots"], key=lambda r: -span(r)):
-            over = total_seconds(edl) - limit
+            over = over_limit(p, edl)
             if over <= 0:
                 return
             if r["id"] in keep or (silent_first and has_speech(r)):
@@ -417,8 +426,9 @@ def _fit(p: Project, edl: dict, keep: set = frozenset()) -> None:
             new_out = max(floor, r["out"] - over * r.get("speed", 1.0))
             if new_out < r["out"]:          # only ever shorten: a floor past the current out-point must not lengthen it
                 r["out"] = _q(new_out)
-    if total_seconds(edl) > limit:
-        print(f"warning: cut is {total_seconds(edl):.1f}s, over the {limit:.1f}s limit and cannot be exported; drop or "
+    if over_limit(p, edl) > 0:
+        print(f"warning: the cut is {natural_seconds(edl):.1f}s before the {FINAL_SPEED}x speed-up, over the "
+              f"{p.max_seconds:g}s limit: only a draft can be exported; drop or "
               f"shorten shots in review/edl_overrides.json, or cut the script")
 
 
