@@ -257,7 +257,7 @@ class SizeTest(unittest.TestCase):
 
     def test_a_shot_passes_only_with_a_size_that_agrees_with_the_others(self):
         self.shown("S01", "S03")
-        good = {"picture_ok": True}
+        good = {"picture_ok": True, "touch": ["手扶在雪橇外沿"]}
         for update, why in ((good, "scale 写量出的米数"), ({**good, "scale": {"sled": "大"}}, "metres"),
                             ({**good, "scale": {"cup": 1}}, "metres"), ({**good, "scale": {"sled": 0}}, "metres")):
             with self.subTest(update=update), self.assertRaisesRegex(ValueError, why):

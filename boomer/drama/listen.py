@@ -18,7 +18,7 @@ from boomer.drama.project import Project, read, version, write
 
 GAP = dialogue.GAP
 EDGE = 0.05             # a word this close to a final-cut slice's edge may be clipped or belong to the next shot
-PICTURE = {"picture_ok", "picture_issues", "seen", "scale"}
+PICTURE = {"picture_ok", "picture_issues", "seen", "scale", "touch"}
 OFF_TIME = 0.5          # a recorded line this far from where it was heard is pointed out
 PITCH_JUMP = 1.35       # a speaker this much higher or lower than in their other shots (three or more) is pointed out
 align_lines = dialogue.align_lines
@@ -286,7 +286,8 @@ def note(p: Project, observations: dict) -> None:
       picture_ok (true / false), picture_issues (what is wrong in the picture; required with false) and
       seen (the cast ids counted in the picture; required to pass a shot of several people) and
       scale ({prop id: metres judged against the people in the picture, or null}; required to pass a shot of people
-      with a prop that has a size, and the film's shots must agree)
+      with a prop that has a size, and the film's shots must agree) and
+      touch (what people touch or stand against and which is in front, in words; required to pass a shot with people)
     in clips/<shot>.qa.json and clips/<shot>.look.json. A take must have been heard (`listen`, when it has sound)
     and shown by `look` (for picture fields) in its current version. `true` does not clear picture issues already
     recorded for the take: say {"picture_ok": true} for that. Every entry is checked before any is written."""

@@ -11,7 +11,8 @@ hints go to clips/<shot>.look.json, each with the stretch it covers (t to until)
 clips/<shot>.look.jpg. `run` prints them under the shot's checklist, compares each person's face across the shots and
 draws review/people.jpg (every person's face and costume in every shot, side by side) and review/places.jpg (the
 same for every location and prop), and review/film.jpg, the whole film in order with who should be in each shot. The
-verdict is recorded with `note` (picture_ok / picture_issues, and who was seen in a shot of several people) against this exact take, once `look` has shown it.
+verdict is recorded with `note` (picture_ok / picture_issues, who was seen in a shot of several people, and `touch`: what
+people touch and what is in front) against this exact take, once `look` has shown it.
 """
 from __future__ import annotations
 
@@ -33,6 +34,10 @@ SLOW_STRETCH = 0.1        # ... or less than this for a whole second of it, howe
 SCALE_DRIFT = 1.25        # a prop judged this many times larger or smaller than in the film's other shots changed size
 FLASH_LEVEL = 10.0        # a jump of mean luma (0-255) that comes back within 3 frames: a flash
 STRIPS = 5                # 6 fps strips drawn around motion hints, the most telling kinds first
+SUDDEN_STEP = 25.0       # mean colour change (0-255) of a small block within 3 frames that counts as sudden ...
+SUDDEN_CALM = 10.0       # ... when it changed less than this over the 3 frames before
+SUDDEN_WIDE = 0.25       # more of the picture than this at once is a cut or a change of light, not a thing
+SPOTS = 3                # places per shot drawn large because the picture changes most suddenly there
 CROWD_WORDS = ("群演", "路人", "人群", "众人", "行人", "顾客", "观众", "围观", "排队")
 # height of the largest face over the frame height, per shot size, and how far off is reported
 SIZE_RATIO = {"大特写": (0.45, 1.0), "特写": (0.3, 0.7), "近景": (0.2, 0.45), "中近景": (0.15, 0.36),
@@ -47,7 +52,7 @@ SPEAKER_SAMPLES = 6       # mouth samples of each face needed during the line
 AVOID = {"subtitle", "text", "flash", "black", "still"}        # stretches no later take may copy
 DOUBT = {"extra", "twin", "stranger", "count", "freeze", "worn"}  # ... nor these, where there is a choice
 GENERIC = ("字幕、乱码文字或水印", "手指、手臂和腿是否畸形或多出来", "脸和服装是否跟定妆照一致、前后镜头是否换了样",
-           "人或道具凭空出现、消失或穿过别的东西", "人和物比例是否真实、和前后镜头是否一样大", "视线方向和左右关系是否接得上",
+           "穿模：东西从人身上冒出来，手、身体、衣服、道具、墙和家具互相穿过，前后遮挡中途颠倒；人或道具凭空出现、消失", "人和物比例是否真实、和前后镜头是否一样大", "视线方向和左右关系是否接得上",
            "口型是否对上说话的人", "动作有没有做完、做对")
 _GALLERIES: dict = {}
 _GALLERY_LOCK = threading.Lock()
@@ -425,11 +430,45 @@ def _speaker_lines(qa: dict, shot: dict, timed: list[dict] | None = None) -> lis
     return next((rows for rows in (heard, timed, draft) if rows and len(rows) == scripted), [])
 
 
+def sudden(clip: Path) -> list[dict]:
+    """Where to look closely: the places whose picture changes most suddenly from a calm state, largest first, as
+    {"t", "box" (x, y, w, h as shares of the frame)}. A thing popping out of someone's body is among them, but so are
+    ordinary quick moves, so this only picks what the board enlarges and is not a hint."""
+    import cv2
+    import numpy as np
+    v = next(x for x in media.probe(clip)["streams"] if x["codec_type"] == "video")
+    w, h = int(v["width"]), int(v["height"])
+    cols, rows = (18, max(1, round(18 * h / w))) if w <= h else (max(1, round(18 * w / h)), 18)
+    raw = subprocess.run([media.FFMPEG, "-v", "error", "-i", str(clip), "-map", "0:v:0", "-vf",
+                          f"fps=24,scale={cols}:{rows}:flags=area", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                         capture_output=True).stdout
+    size = cols * rows * 3
+    n = len(raw) // size
+    f = np.frombuffer(raw[:n * size], np.uint8).reshape(n, rows, cols, 3).astype(np.float32)
+    found = []
+    for t in range(4, n - 2):
+        step = np.abs(f[t + 2] - f[t - 1]).mean(-1) > SUDDEN_STEP
+        mask = step & (np.abs(f[t - 1] - f[t - 4]).mean(-1) < SUDDEN_CALM)
+        if not mask.any() or step.mean() > SUDDEN_WIDE:
+            continue
+        _, _, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=4)
+        x, y, bw, bh, area = max(stats[1:].tolist(), key=lambda r: r[4])
+        if area >= 4:
+            found.append((area, t, (x / cols, y / rows, bw / cols, bh / rows)))
+    out = []
+    for area, t, box in sorted(found, key=lambda r: (-r[0], r[1])):
+        if all(abs(t - o["frame"]) > 8 for o in out):
+            out.append({"frame": t, "t": round(t / 24, 2), "box": box})
+        if len(out) == SPOTS:
+            break
+    return sorted(out, key=lambda o: o["t"])
+
+
 def _inputs(p: Project, s: dict, shot: dict, sheets: dict, vision: bool, lines: list[dict]) -> dict:
     """Everything besides the clip that the record depends on: a change re-measures the take (the verdict stays)."""
     prev = _previous_here(p, s, shot)
     refs = takes.refs_path(p, shot["id"])
-    return {"vision": vision,
+    return {"vision": vision, "spots": 1,
             "sheets": sorted([who, str(path), path.stat().st_mtime_ns] for who, path in sheets.items()),
             "cast": sorted(shot.get("cast", [])),
             # the script text the hints read: names, the shot size and crowd words, who says which line
@@ -512,7 +551,7 @@ def prepare(p: Project, shot: dict, force: bool = False) -> dict:
                   "hints": [{k: v for k, v in h.items() if k != "face"} for h in sorted(hints, key=lambda h: h["t"])],
                   "people": people, "picture_ok": None, "picture_issues": []}
         if old.get("source") == current:
-            result.update({k: old[k] for k in ("picture_ok", "picture_issues", "seen", "scale", "shown") if k in old})
+            result.update({k: old[k] for k in ("picture_ok", "picture_issues", "seen", "scale", "touch", "shown") if k in old})
         write(record, result)
         return result
 
@@ -664,19 +703,33 @@ def _board(p, s, shot, sheets, samples, found, hints, clip: Path, dst: Path) -> 
         strip = _strip(clip, max(0.0, h["t"] - 0.5), h["t"] + 0.5)
         if strip:
             rows.append((h["text"], strip))
+    try:
+        spots = sudden(clip)
+    except Exception:                    # an aid: the take is still looked at without it
+        spots = []
+    for spot in spots:
+        rows.append((f"查穿模 {spot['t']:.2f}s：这里变化最突然，看东西是不是从身上冒出来、互相穿过",
+                     _strip(clip, max(0.0, spot["t"] - 0.4), spot["t"] + 0.2, fps=10, box=spot["box"])))
     if not rows:
         rows.append(("没有自动提示，按联系表和检查项看", []))
     draw_rows(rows, dst)
 
 
-def _strip(clip: Path, a: float, b: float, fps: float = 6, width: int = 280):
+def _strip(clip: Path, a: float, b: float, fps: float = 6, width: int = 280, box=None):
+    """Up to 6 frames of a stretch, whole or, with `box` (shares of the frame), the surroundings of that place."""
     from PIL import Image
     import numpy as np
     v = next(x for x in media.probe(clip)["streams"] if x["codec_type"] == "video")
     w, h = int(v["width"]), int(v["height"])
+    cut = ""
+    if box:
+        side = min(w, h)                 # as wide as the picture allows: the cause is often beside the place
+        x = min(max(0, (box[0] + box[2] / 2) * w - side / 2), w - side)
+        y = min(max(0, (box[1] + box[3] / 2) * h - side / 2), h - side)
+        cut, w, h = f"crop={int(side)}:{int(side)}:{int(x)}:{int(y)},", side, side
     th = round(h * width / w / 2) * 2
     raw = subprocess.run([media.FFMPEG, "-v", "error", "-ss", f"{a:.3f}", "-to", f"{b:.3f}", "-i", str(clip),
-                          "-map", "0:v:0", "-vf", f"setpts=PTS-STARTPTS,fps={fps}:round=up,scale={width}:{th}",
+                          "-map", "0:v:0", "-vf", f"setpts=PTS-STARTPTS,fps={fps}:round=up,{cut}scale={width}:{th}",
                           "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True).stdout
     size = width * th * 3
     return [(Image.fromarray(np.frombuffer(raw[k * size:(k + 1) * size], np.uint8).reshape(th, width, 3).copy()),
@@ -899,7 +952,21 @@ def checked(p: Project, sid: str, update: dict, batch: dict | None = None) -> di
         raise ValueError(f"{sid}: picture_ok false needs picture_issues (what is wrong, in words)")
     _count(p, sid, update)
     _scale(p, sid, update, batch or {})
+    _touch(p, sid, update)
     return {**rec, **update}
+
+
+def _touch(p: Project, sid: str, update: dict) -> None:
+    """A shot with people passes only with `touch`: what they touch or stand against and which is in front, in words,
+    so that things passing through each other are looked for and not ticked off with the rest."""
+    touch = update.get("touch")
+    if touch is not None and not (isinstance(touch, list) and touch and all(isinstance(t, str) and t.strip() for t in touch)):
+        raise ValueError(f"{sid}: touch is a list of what touches or covers what, in words")
+    shot = next((x for x in p.script()["shots"] if x["id"] == sid), {})
+    if update.get("picture_ok") is True and shot.get("cast") and touch is None:
+        raise ValueError(f"{sid}: 还没写穿模检查。看联系表和细看图里“查穿模”几行，用 touch 逐条写谁碰着、挡着什么，谁在前，"
+                         "从头到尾有没有变，例如 {\"touch\": [\"双手握在阀门外圈\", \"铜管在他身前，从开头就在\"]}；"
+                         "有东西冒出来或互相穿过，写进 picture_issues")
 
 
 def _scale(p: Project, sid: str, update: dict, batch: dict) -> None:

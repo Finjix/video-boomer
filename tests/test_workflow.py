@@ -323,6 +323,7 @@ class WorkflowTest(unittest.TestCase):
         prompt = render.take_prompt(self.p, s, s["shots"], images=[])
         self.assertIn(render.SCALE, prompt)
         self.assertIn(render.NO_TEXT, prompt)
+        self.assertIn(render.SOLID, prompt)
         write(self.p.path("brief.json"), dict(self.p.brief, aspect="9:16"))
         self.assertIn(render.VERTICAL_SAFE, render.take_prompt(Project(self.p.dir), s, s["shots"], images=[]))
 

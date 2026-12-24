@@ -36,6 +36,8 @@ from boomer.drama.project import Project, cache_dir, file_lock, read, write
 
 NO_TEXT = "画面里不出现字幕、水印、台标和多余的文字（脚本写明的牌子和屏幕除外）。"
 SCALE = "人和物比例真实协调，像实拍一样，不为效果放大缩小；人坐进去的东西要装得下整个人，看得到腿或撑着边的手。"
+SOLID = ("人和东西都是实心的：手握在东西外面，身体、衣服和管子、桌椅、门、墙互不穿过；挡在前面的一直在前面；"
+         "固定的东西从开头就在原位，不中途冒出来。")
 REAL_TIME = "所有动作都是真实的正常速度，没有慢动作。"
 # 9:16: subtitles sit at y~1530-1610 and the warning banner at y~1818-1894 of 1920
 VERTICAL_SAFE = "竖版构图：人脸和关键道具放在画面中段，最上面约15%和最下面四分之一不放人脸和关键道具，那里要压字幕和警示条。"
@@ -573,7 +575,7 @@ def gen_seconds(shot: dict) -> int:
 
 
 def _style_tail(s: dict, shots: list[dict], aspect: str) -> str:
-    parts = ["写实真人短剧，动作连贯，保留现场环境音。", REAL_TIME, SCALE, NO_TEXT]
+    parts = ["写实真人短剧，动作连贯，保留现场环境音。", REAL_TIME, SCALE, SOLID, NO_TEXT]
     if aspect == "9:16":
         parts.append(VERTICAL_SAFE)
     if any(x.get("cast") for x in shots):

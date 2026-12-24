@@ -173,13 +173,30 @@ class PrepareTest(unittest.TestCase):
         write(look.record_path(self.p, "S01"), {"source": version(self.clip), "shown": version(self.clip), "hints": []})
         self.qa(audio=None)
         for update, why in (({"picture_ok": True}, "数过人"), (True, "数过人"), ({"picture_ok": True, "seen": ["a"]}, "没看到b"),
-                            ({"picture_ok": True, "seen": ["a", "x"]}, "cast ids")):
+                            ({"picture_ok": True, "seen": ["a", "x"]}, "cast ids"),
+                            ({"picture_ok": True, "seen": ["a", "b"]}, "穿模"),
+                            ({"picture_ok": True, "seen": ["a", "b"], "touch": []}, "touch is a list")):
             with self.subTest(update=update), self.assertRaisesRegex(ValueError, why):
                 listen.note(self.p, {"S01": update})
         with redirect_stdout(io.StringIO()):
             listen.note(self.p, {"S01": {"picture_issues": ["b 不见了"], "seen": ["a"]}})
-            listen.note(self.p, {"S01": {"picture_ok": True, "seen": ["a", "b"]}})
-        self.assertEqual(read(look.record_path(self.p, "S01"))["seen"], ["a", "b"])
+            listen.note(self.p, {"S01": {"picture_ok": True, "seen": ["a", "b"], "touch": ["a 的手按在门外侧"]}})
+        rec = read(look.record_path(self.p, "S01"))
+        self.assertEqual((rec["seen"], rec["touch"]), (["a", "b"], ["a 的手按在门外侧"]))
+
+    def test_a_thing_that_pops_up_is_drawn_large(self):
+        ffmpeg("-f", "lavfi", "-i", "color=gray:s=360x640:r=24:d=2[bg];color=orange:s=80x80:r=24:d=2[box];"
+               "[bg][box]overlay=x=200:y=300:enable='gte(t,1)'", "-c:v", "libx264", "-pix_fmt", "yuv420p", self.clip)
+        spots = look.sudden(self.clip)
+        self.assertEqual(len(spots), 1)
+        self.assertAlmostEqual(spots[0]["t"], 1.0, delta=0.15)
+        x, y, w, h = spots[0]["box"]
+        self.assertTrue(x < 240 / 360 < x + w and y < 340 / 640 < y + h, spots)
+        with patch.object(look, "draw_rows", wraps=look.draw_rows) as drawn:
+            look.prepare(self.p, self.shot)
+        self.assertTrue(any("查穿模" in title and cells for title, cells in drawn.call_args.args[0]))
+        ffmpeg("-f", "lavfi", "-i", "color=gray:s=360x640:r=24:d=1", "-c:v", "libx264", self.clip)
+        self.assertEqual(look.sudden(self.clip), [])
 
     def test_the_film_board_shows_every_shot_in_order(self):
         with patch.object(look, "draw_rows", wraps=look.draw_rows) as drawn:
