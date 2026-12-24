@@ -1,26 +1,18 @@
-"""Staging diagrams drawn from the script: where people, doors and props are, for the video model and the reviewer.
+"""The staging of each location: where people, doors and props are, and how the shots change it.
 
 A location's `stage` lists marks on its floor, seen from the main camera: x from 0 (left) to 1 (right), z from 0
 (near the camera) to 1 (the back wall). A shot's own `stage` moves, adds or removes marks from that shot on (a lasting
-change). Each state is drawn once as stage/<location>.png (the opening) or stage/<location>@<shot>.png (after that
-shot): a plan from above on the left and a flat sketch from the main camera on the right, plain shapes and names only,
-so the generated picture borrows the positions and none of the look.
+change). Each state has a staging diagram for the video model, drawn by Nano Banana 3 from the state in words
+(`describe`) like the other reference images (boomer.drama.stills): a plan from above on the left and a flat sketch
+from the main camera on the right, plain shapes and names only, so the picture borrows the positions and no look.
 """
 from __future__ import annotations
 
-import hashlib
-import json
-import math
-from pathlib import Path
-
-from boomer.drama.project import ASSETS, Project, read, write
+from boomer.drama.project import ASSETS
 
 FONT = ASSETS / "fonts" / "source-han-sans-sc" / "SourceHanSansSC-Heavy.otf"
-SIZE = (1800, 900)                    # two 900x900 panels, 2:1
-PEOPLE_COLORS = ["#d94841", "#2f6fdf", "#e0a100", "#2e9e5b", "#8e44ad", "#e67e22", "#16a6b6", "#c2185b"]
-HEIGHTS = {"站": 1.7, "坐": 1.2, "蹲": 1.0, "跪": 1.1, "趴": 0.5, "躺": 0.45}
-FACINGS = {"镜头": (0, -1), "后": (0, 1), "左": (-1, 0), "右": (1, 0)}
-HAIR = "#4a3a30"                      # the head of a person facing away
+PEOPLE_COLORS = ["红色", "蓝色", "黄色", "绿色", "紫色", "橙色", "青色", "玫红色"]
+FACINGS = ("镜头", "后", "左", "右")
 MARK_KEYS = {"who", "item", "x", "z", "facing", "pose", "w", "d", "h", "y", "gone"}
 STAGE_KEYS = {"location": {"width", "depth", "marks"}, "shot": {"marks"}}
 
@@ -76,12 +68,8 @@ def has_stage(s: dict, location: str | None) -> bool:
     return bool(_marks(location_of(s, location)))
 
 
-def path(p: Project, location: str, after: str | None = None) -> Path:
-    return p.path("stage", f"{location}@{after}.png" if after else f"{location}.png")
-
-
 def states(s: dict) -> list[tuple[str, str | None]]:
-    """(location, shot id after which the state holds; None = opening) for every state to draw."""
+    """(location, shot id after which the state holds; None = opening) for every state."""
     out = []
     for loc in s.get("locations", []):
         if has_stage(s, loc["id"]):
@@ -194,182 +182,62 @@ def problems(s: dict) -> list[str]:
     return out
 
 
-def draw_all(p: Project, s: dict) -> list[Path]:
-    """Draw every state whose marks changed since it was last drawn; returns all the diagrams."""
-    return [draw(p, s, loc, after) for loc, after in states(s)]
-
-
-def draw(p: Project, s: dict, location: str, after: str | None) -> Path:
-    marks = _after(s, after) if after else marks_at(s, None, location)
-    loc = location_of(s, location)
-    names = {c["id"]: c.get("name") or c["id"] for c in s.get("cast", [])}
-    width = float(_stage(loc).get("width", 6))
-    depth = float(_stage(loc).get("depth", 5))
-    # colours follow the cast order, so a person keeps one colour in every state of the location
-    data = {"marks": marks, "names": {m["who"]: names.get(m["who"], m["who"]) for m in marks if m.get("who")},
-            "order": [c["id"] for c in s.get("cast", [])], "width": width, "depth": depth,
-            "aspect": p.brief.get("aspect")}
-    dst = path(p, location, after)
-    digest = hashlib.sha1(json.dumps(data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-    note = dst.with_suffix(".json")
-    if dst.exists() and read(note, {}).get("digest") == digest:
-        return dst
-    _render(data, dst)
-    write(note, {"digest": digest})
-    return dst
-
-
 def _after(s: dict, after: str) -> list[dict]:
     """The marks once shot `after`'s own update has been applied."""
     shot = next(x for x in s["shots"] if x["id"] == after)
     return apply(marks_at(s, shot), _marks(shot))
 
 
-def _render(data: dict, dst: Path) -> None:
-    from PIL import Image
-    order = data.get("order") or []
-    people = [m["who"] for m in data["marks"] if m.get("who")]
-    color = {who: PEOPLE_COLORS[(order.index(who) if who in order else len(order) + i) % len(PEOPLE_COLORS)]
-             for i, who in enumerate(people)}
-    img = Image.new("RGB", SIZE, "#eceae4")
-    img.paste(_plan(data, color), (0, 0))
-    img.paste(_front(data, color), (SIZE[0] // 2, 0))
-    from PIL import ImageDraw
-    ImageDraw.Draw(img).line([(SIZE[0] // 2, 30), (SIZE[0] // 2, SIZE[1] - 30)], fill="#bbb", width=2)
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    img.save(dst)
+def describe(s: dict, location: str, after: str | None) -> list[str]:
+    """One state of the stage in words, for the model that draws its diagram: the floor, the order from left to right
+    and from near to far, then each mark with its place in metres and percent, size, pose and facing."""
+    loc = location_of(s, location)
+    marks = _after(s, after) if after else marks_at(s, None, location)
+    width, depth = float(_stage(loc).get("width", 6)), float(_stage(loc).get("depth", 5))
+    cast = [c["id"] for c in s.get("cast", [])]
+    names = labels(s)
 
+    def label(name: str) -> str:
+        return f"「{names.get(name, name)}」"
 
-class _Labels:
-    """Text that never covers other text: a label moves up (then down) until it is clear."""
-    def __init__(self, draw, font):
-        self.draw, self.font, self.boxes = draw, font, []
-
-    def put(self, xy, text, fill, halo):
-        x, y = xy
-        for k in range(12):
-            dy = (k + 1) // 2 * (1 if k % 2 else -1) * 30
-            box = self.draw.textbbox((x, y + dy), text, font=self.font, stroke_width=3)
-            if not any(box[0] < b[2] and b[0] < box[2] and box[1] < b[3] and b[1] < box[3] for b in self.boxes):
-                break
-        self.boxes.append(box)
-        self.draw.text((x, y + dy), text, font=self.font, fill=fill, stroke_width=3, stroke_fill=halo)
-
-
-def _label(data: dict, m: dict) -> str:
-    return data["names"].get(m["who"], m["who"]) if m.get("who") else m["item"]
-
-
-def _plan(data: dict, color: dict):
-    """The floor from above, the main camera at the bottom looking up."""
-    from PIL import Image, ImageDraw, ImageFont
-    W, D = data["width"], data["depth"]
-    img = Image.new("RGB", (SIZE[0] // 2, SIZE[1]), "#eceae4")
-    draw = ImageDraw.Draw(img)
-    labels = _Labels(draw, ImageFont.truetype(str(FONT), 28))
-    side = 700
-    scale = side / max(W, D)
-    rw, rd = W * scale, D * scale
-    x0, y0 = 100 + (side - rw) / 2, 50 + (side - rd) / 2
-    px = lambda m: x0 + float(m["x"]) * rw
-    pz = lambda m: y0 + (1 - float(m["z"])) * rd
-    draw.rectangle([x0, y0, x0 + rw, y0 + rd], fill="#fbfaf7", outline="#555", width=4)
-    for k in range(1, 5):
-        draw.line([x0 + rw * k / 5, y0, x0 + rw * k / 5, y0 + rd], fill="#e1ded6", width=1)
-        draw.line([x0, y0 + rd * k / 5, x0 + rw, y0 + rd * k / 5], fill="#e1ded6", width=1)
-    cam = (x0 + rw / 2, y0 + rd + 60)
-    draw.polygon([cam, (cam[0] - rw * 0.42, y0 + rd), (cam[0] + rw * 0.42, y0 + rd)], fill="#dcd8ce")
-    draw.rectangle([cam[0] - 26, cam[1] - 14, cam[0] + 26, cam[1] + 14], fill="#333")
-    labels.put((cam[0] + 36, cam[1] - 20), "主机位", "#333", "#eceae4")
-    for m in data["marks"]:
-        if m.get("item"):
-            w, d = float(m.get("w", 0.12)) * rw, max(8.0, float(m.get("d", 0.12)) * rd)
-            box = [px(m) - w / 2, pz(m) - d / 2, px(m) + w / 2, pz(m) + d / 2]
-            draw.rectangle(box, fill="#b9b2a2", outline="#6b6455", width=3)
-    for m in [m for m in data["marks"] if m.get("who")]:
-        cx, cy, r = px(m), pz(m), 22
-        draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=color[m["who"]], outline="#222", width=3)
-        dx, dz = _facing(m, data["marks"])
-        if dx or dz:
-            n = math.hypot(dx, dz)
-            ux, uy = dx / n, -dz / n
-            tip = (cx + ux * (r + 32), cy + uy * (r + 32))
-            draw.line([(cx, cy), tip], fill="#222", width=6)
-            ang = math.atan2(uy, ux)
-            draw.polygon([tip, (tip[0] - 18 * math.cos(ang - 0.5), tip[1] - 18 * math.sin(ang - 0.5)),
-                          (tip[0] - 18 * math.cos(ang + 0.5), tip[1] - 18 * math.sin(ang + 0.5))], fill="#222")
-    for m in data["marks"]:
-        if m.get("item"):
-            d = max(8.0, float(m.get("d", 0.12)) * rd)
-            labels.put((px(m) - float(m.get("w", 0.12)) * rw / 2 + 4, pz(m) - d / 2 - 34), _label(data, m),
-                       "#3c372e", "#fbfaf7")
+    out = [f"场地：宽 {width:g} 米（左右），深 {depth:g} 米（前后）。主机位在场地前边的正中间，朝后墙拍；左右都以主机位看过去为准。"]
+    if not marks:
+        return out + ["场地里没有人，也没有要标的东西。"]
+    if len(marks) > 1:
+        out.append("从左到右依次是：" + "、".join(label(_name(m)) for m in sorted(marks, key=lambda m: m["x"])) + "。")
+        out.append("从近（靠镜头）到远（靠后墙）依次是："
+                   + "、".join(label(_name(m)) for m in sorted(marks, key=lambda m: m["z"])) + "。")
+    for m in marks:
+        at = (f"中心离左边 {round(m['x'] * width, 1):g} 米（宽度的 {m['x'] * 100:.0f}%），"
+              f"离前边 {round(m['z'] * depth, 1):g} 米（深度的 {m['z'] * 100:.0f}%）")
+        facing = m.get("facing")
+        if m.get("who"):
+            # colours follow the cast order, so a person keeps one colour in every state of the location
+            colour = PEOPLE_COLORS[cast.index(m["who"]) % len(PEOPLE_COLORS)] if m["who"] in cast else PEOPLE_COLORS[0]
+            toward = {"镜头": "面朝镜头，肤色的脸上画两只眼睛", "后": "背对镜头，整个头涂成深棕色的后脑勺，不画脸", "左": "面朝画面左边，肤色的侧脸，只在靠左一侧画一只眼睛",
+                      "右": "面朝画面右边，肤色的侧脸，只在靠右一侧画一只眼睛"}.get(facing) or (f"面朝{label(facing)}" if facing else "没写朝向，画没有五官的脸，不画箭头")
+            out.append(f"- 人{label(m['who'])}，{colour}：{at}；姿势：{m.get('pose') or '站'}；{toward}。")
         else:
-            labels.put((px(m) + 26, pz(m) + 2), _label(data, m), color[m["who"]], "#fbfaf7")
-    return img
+            size = [f"宽 {round(float(m.get('w', 0.12)) * width, 2):g} 米", f"深 {round(float(m.get('d', 0.12)) * depth, 2):g} 米",
+                    f"高 {float(m.get('h', 0.8)):g} 米"] + ([f"底边离地 {m['y']:g} 米"] if m.get("y") else [])
+            out.append(f"- 物件{label(m['item'])}，灰褐色方块：{at}；{'、'.join(size)}"
+                       + (f"；正面朝{facing if facing in FACINGS else label(facing)}" if facing else "") + "。")
+    return out
 
 
-def _front(data: dict, color: dict):
-    """A flat sketch of the same marks from the main camera: who is left or right, near or far, standing or not."""
-    from PIL import Image, ImageDraw, ImageFont
-    W, D = data["width"], data["depth"]
-    pw, ph = SIZE[0] // 2, SIZE[1]
-    img = Image.new("RGB", (pw, ph), "#eceae4")
-    draw = ImageDraw.Draw(img)
-    labels = _Labels(draw, ImageFont.truetype(str(FONT), 28))
-    small = ImageFont.truetype(str(FONT), 24)
-    back = 0.8 * W                                  # the camera stands this far in front of the near edge (m)
-    focal = 1.02 * pw * back / W
-    eye, horizon = 1.5, ph * 0.36
-    sx = lambda x, z: pw / 2 + focal * (x - W / 2) / (z + back)
-    sy = lambda y, z: horizon - focal * (y - eye) / (z + back)
-    draw.polygon([(sx(0, 0), sy(0, 0)), (sx(W, 0), sy(0, 0)), (sx(W, D), sy(0, D)), (sx(0, D), sy(0, D))],
-                 fill="#f6f4ef", outline="#777")
-    draw.polygon([(sx(0, D), sy(0, D)), (sx(W, D), sy(0, D)), (sx(W, D), sy(2.6, D)), (sx(0, D), sy(2.6, D))],
-                 fill="#e3dfd5", outline="#777")
-    tags = []
-    for m in sorted(data["marks"], key=lambda m: -float(m.get("z", 0.5))):
-        x, z = float(m["x"]) * W, float(m["z"]) * D
-        if m.get("item"):
-            w = float(m.get("w", 0.12)) * W
-            y, h = float(m.get("y", 0)), float(m.get("h", 0.8))
-            box = [sx(x - w / 2, z), sy(y + h, z), sx(x + w / 2, z), sy(y, z)]
-            draw.rectangle(box, fill="#cfc8b8", outline="#6b6455", width=3)
-            tags.append(((box[0] + 4, box[1] + 2), m, "#3c372e"))
-            continue
-        h = next((v for k, v in HEIGHTS.items() if k in m.get("pose", "")), 1.7)
-        half, head = 0.24, 0.26
-        body = [sx(x - half, z), sy(h - head, z), sx(x + half, z), sy(0, z)]
-        draw.rounded_rectangle(body, radius=max(4, (body[2] - body[0]) / 3), fill=color[m["who"]], outline="#222",
-                               width=3)
-        cx, r = sx(x, z), (sx(x + head / 2, z) - sx(x - head / 2, z)) / 2
-        cy = sy(h - head / 2, z)
-        dx, dz = _facing(m, data["marks"])
-        toward = dz < 0 and abs(dz) >= abs(dx)              # facing the camera: both eyes
-        away = dz > 0 and abs(dz) >= abs(dx)                # facing away: the back of the head, all hair
-        draw.ellipse([cx - r, cy - r, cx + r, cy + r], fill=HAIR if away else "#f1d3b5", outline="#222", width=3)
-        # sideways: one eye on that side; no facing given (or none to resolve): a plain face, no direction
-        for side in (-1, 1) if toward else () if away or not dx else (1,) if dx > 0 else (-1,):
-            ex = cx + side * r * (0.38 if toward else 0.55)
-            draw.ellipse([ex - r * 0.13, cy - r * 0.2, ex + r * 0.13, cy + r * 0.06], fill="#222")
-        tags.append(((cx - r, sy(h, z) - 40), m, color[m["who"]]))
-    small_labels = _Labels(draw, small)
-    for xy, m, fill in tags:
-        if m.get("item"):
-            small_labels.put(xy, _label(data, m), fill, "#f6f4ef")
-        else:
-            labels.put(xy, _label(data, m), fill, "#f6f4ef")
-    return img
+def labels(s: dict) -> dict[str, str]:
+    """{cast id: the name written beside that person on the diagrams}."""
+    return {c["id"]: c.get("name") or c["id"] for c in s.get("cast", [])}
 
 
-def _facing(m: dict, marks: list[dict]) -> tuple[float, float]:
-    """(dx, dz) of where a person faces: 镜头/后/左/右, or toward another mark by name."""
-    facing = m.get("facing") or ""
-    if facing in FACINGS:
-        return FACINGS[facing]
-    target = next((t for t in marks if _name(t) == facing), None)
-    if target and target is not m:
-        return float(target["x"]) - float(m["x"]), float(target["z"]) - float(m["z"])
-    return 0.0, 0.0
+def updated(s: dict, after: str) -> str:
+    """What shot `after`'s update did to the marks: who and what moved or came, who and what is gone."""
+    names = labels(s)
+    marks = _marks(next(x for x in s["shots"] if x["id"] == after))
+    label = lambda m: f"「{names.get(_name(m), _name(m))}」"
+    moved, gone = [label(m) for m in marks if not m.get("gone")], [label(m) for m in marks if m.get("gone")]
+    return "；".join(filter(None, [f"{'、'.join(moved)}按下面写的重新画" if moved else "",
+                                  f"去掉{'、'.join(gone)}" if gone else ""])) or "没有标记变动"
 
 
 def changes_before(s: dict, shot: dict) -> list[tuple[str, str]]:

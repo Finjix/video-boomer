@@ -120,7 +120,7 @@ class ScriptChecksTest(unittest.TestCase):
                 self.assertFalse(self.print_check(t))
         s["shots"][1].update(cast=["b"], changes="b 进门", stage={"marks": [{"who": "b", "x": 0.4, "z": 0.5}]})
         self.assertEqual(self.check(s), "")
-        self.assertEqual([x.name for x in stage.draw_all(self.p, s)], ["L.png", "L@S01.png", "L@S02.png"])
+        self.assertEqual(stage.states(s), [("L", None), ("L", "S01"), ("L", "S02")])
 
     def test_dialogue_line_must_be_text(self):
         for entry in ({"who": "a", "emotion": "叹气"}, {"who": "a", "line": 3}, {"who": "a", "line": None}):
@@ -228,20 +228,25 @@ class ScriptChecksTest(unittest.TestCase):
         s["shots"][1]["stage"]["marks"][1]["facing"] = "a"
         self.assertReports(s, "S02: stage mark a facing 'a'")
 
-    def test_a_person_with_no_facing_is_not_drawn_in_profile(self):
-        def front(facing=None):
-            mark = dict({"who": "a", "x": 0.5, "z": 0.5}, **({"facing": facing} if facing else {}))
-            data = {"marks": [mark], "names": {"a": "a"}, "width": 6, "depth": 5}
-            return stage._front(data, {"a": stage.PEOPLE_COLORS[0]})
-
-        neutral = front()
-        cues = {f: front(f).tobytes() for f in stage.FACINGS}
-        self.assertNotIn(neutral.tobytes(), cues.values())
-        self.assertEqual(front("窗").tobytes(), neutral.tobytes())       # a target not on the stage: no cue either
-        hair = tuple(int(stage.HAIR[k:k + 2], 16) for k in (1, 3, 5))
-        colours = lambda im: {c for _, c in im.convert("RGB").getcolors(1 << 20)}
-        self.assertIn(hair, colours(front("后")))                         # facing away reads as the back of the head
-        self.assertNotIn(hair, colours(neutral))
+    def test_a_state_in_words_says_where_everyone_stands_and_faces(self):
+        s = {"cast": [{"id": "a", "name": "小胖"}, {"id": "b"}],
+             "locations": [{"id": "L", "stage": {"width": 10, "depth": 5, "marks": [
+                 {"who": "b", "x": 0.7, "z": 0.2, "pose": "坐", "facing": "a"}, {"who": "a", "x": 0.25, "z": 0.6},
+                 {"item": "窗", "x": 0.5, "z": 1, "w": 0.2, "d": 0.02, "h": 1.2, "y": 0.9}]}}],
+             "shots": [{"id": "A", "location": "L", "changes": "b 走了",
+                        "stage": {"marks": [{"who": "b", "gone": True}, {"who": "a", "facing": "后"}]}}]}
+        text = "\n".join(stage.describe(s, "L", None))
+        self.assertIn("宽 10 米（左右），深 5 米", text)
+        self.assertIn("从左到右依次是：「小胖」、「窗」、「b」。", text)
+        self.assertIn("到远（靠后墙）依次是：「b」、「小胖」、「窗」。", text)
+        self.assertIn("人「b」，蓝色：中心离左边 7 米（宽度的 70%），离前边 1 米（深度的 20%）；姿势：坐；面朝「小胖」。", text)
+        self.assertIn("人「小胖」，红色：中心离左边 2.5 米", text)
+        self.assertIn("没写朝向，画没有五官的脸", text)
+        self.assertIn("宽 2 米、深 0.1 米、高 1.2 米、底边离地 0.9 米", text)
+        after = "\n".join(stage.describe(s, "L", "A"))
+        self.assertNotIn("「b」", after)
+        self.assertIn("背对镜头", after)
+        self.assertEqual(stage.updated(s, "A"), "「小胖」按下面写的重新画；去掉「b」")
 
     def test_must_know_may_be_plain_sentences(self):
         for must_know, row in [(["S01 交代门锁着"], "- S01 交代门锁着"), ("门锁着", "- 门锁着"),

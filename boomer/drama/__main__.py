@@ -3,12 +3,13 @@
   new NAME --direction TEXT_OR_FILE [--assets DIR ...] [--sample-video MP4] [--sample-script TEXT_OR_FILE]
       [--aspect 9:16|16:9] [--max-seconds 60] [--notes TEXT_OR_FILE]
   analyze NAME              sample sheets, audio for direct listening and asset paths
-  check NAME...             check inputs, compare a batch's stories, write script.md (keeping changed script versions), draw stage/ diagrams
+  check NAME...             check inputs, compare a batch's stories, write script.md (keeping changed script versions)
   variant SRC NAME --aspect 16:9    copy the story and music for reframing
   groups NAME               each take: length, shot timing, counts of sheets / diagrams / drawn images / relay frames, the
                             takes it waits for, how long the waiting chain is, takes that could merge, stale references
   stills NAME [--ids ID ...] [--force] | --ids ID --edit TEXT_OR_FILE | --ok ID ...
-                            draw the reference images (Nano Banana 3): props, plates, staging and stage masters, keyframes,
+                            draw the reference images (Nano Banana 3): props, staging diagrams, plates, staging and
+                            stage masters, keyframes,
                             each one image with a board and clues, once what it builds on is accepted; looked at and
                             accepted (--ok), it is what the takes of its shots get; --edit changes one flaw and keeps the rest
   clips NAME... [--shots ID ...] [--force] [--solo] [--fresh] [--no-qa] [--workers N]
@@ -45,7 +46,7 @@ import traceback
 from pathlib import Path
 
 from boomer.common import DATA_ENV, data_dir, use_data_dir
-from boomer.drama import creative, dialogue, edit, listen, look, media, render, review, stage, stills, takes
+from boomer.drama import creative, dialogue, edit, listen, look, media, render, review, stills, takes
 from boomer.drama.project import MAX_SECONDS, Project, collect_assets, read, write
 
 MULTI = ("check", "qa", "cover", "edl", "final", "review")
@@ -81,8 +82,6 @@ def _print_check(p: Project) -> bool:
     p.snapshot_script()
     write(p.path("script.md"), creative.script_markdown(p.script()))
     print(f"CHECK: ok  {p.path('script.md')}")
-    for diagram in stage.draw_all(p, p.script()):
-        print("stage:", diagram)
     for note in creative.notes(p):
         print("note:", note)
     return True
@@ -492,11 +491,12 @@ def main() -> None:
         for g in takes:
             total, spans = render.group_timing(g["shots"])
             images = render.reference_images(p, s, g["shots"])
-            kinds = {k: sum(i["kind"] == k for i in images) for k in ("sheet", "stage", "still", "prop", "relay")}
+            kinds = {k: sum(i["kind"] == k for i in images) for k in ("sheet", "still", "prop", "relay")}
+            diagrams = sum(i.get("drawn") == "diagram" for i in images)
             waits = render.waits_for(s, takes, g)
             unready = [st["id"] for st in stills.for_shots(s, g["shots"]) if not stills.status(p, s, st)[0]]
             print(f"{g['id']:8} {total:2d}s  " + "  ".join(f"{x['id']} {a:g}-{b:g}" for x, (a, b) in zip(g["shots"], spans))
-                  + f"  | 定妆照 {kinds['sheet']} 站位图 {kinds['stage']} 参考图 {kinds['still']} 接力帧 {kinds['relay']}"
+                  + f"  | 定妆照 {kinds['sheet']} 站位图 {diagrams} 参考图 {kinds['still'] - diagrams} 接力帧 {kinds['relay']}"
                   + (f" | 等 {', '.join(waits)}" if waits else "")
                   + (f" | 参考图还不能用 {', '.join(unready)}（不拍）" if unready else ""))
         for note in render.plan_notes(s, takes):

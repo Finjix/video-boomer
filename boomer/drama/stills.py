@@ -3,9 +3,12 @@
   prop-<id>            a prop of the script's `props` some shot uses and no asset shows: three views on a plain ground,
                        given to every image that names it and every shot that lists it, so it stays one and the same
                        thing across locations and takes (a variant in the other aspect keeps the image)
+  diagram-<loc>        the location's staging diagram, from the marks of its `stage` (boomer.drama.stage): a plan and
+                       a flat sketch, plain shapes and names; diagram-<loc>@<shot> after that shot's `stage` update,
+                       drawn over the diagram before it
   plate-<loc>          the location's empty plate, from its `place` (no people)
   master-<loc>         the staging master: a wide frame from the main camera with the location's people in their places
-                       (their character sheets, the plate and the code-drawn staging diagram as references), for a
+                       (their character sheets, the plate and the staging diagram as references), for a
                        location with two or more shots with people
   master-<loc>@<shot>  the stage master after that shot's lasting `changes`, drawn over the master before it, so a
                        cut back to the wide shot shows the changed place instead of the opening layout
@@ -17,7 +20,7 @@ references, with clues from the faces against the character sheets and drawn tex
 ID`), edited (`--edit`: one flaw changed, the rest kept) or drawn again, MAX_REDRAWS times at most; then the best of
 its kept versions is picked (`pick NAME ID N`). An image that builds on another (a master on its plate, a keyframe on its master) waits until
 that one is accepted, and a take is shot only once every image it gets is accepted and still matches the script.
-The staging diagrams (boomer.drama.stage) and the cover (a frame of the cut) are not generated.
+The cover (a frame of the cut) is not generated.
 
   stills/<id>.png         the image the takes get        stills/<id>.board.jpg   the image beside its references
   stills/<id>.json        the record                     stills/<id>.prompt.txt  the prompt it was drawn from
@@ -39,11 +42,13 @@ MAX_REDRAWS = 4                    # redraws and edits of one image, whatever it
 MAX_CAST = 4                       # character sheets per image: Nano Banana keeps at most 4 people consistent
 PHOTO = ("真实摄影的电影剧照，像用电影摄影机实拍的一帧：自然的皮肤质感和真实的材质细节，干净、不油腻，不过度锐化、不磨皮，"
          "没有塑料感、CG 感、噪点和脏污的色块。")
-DIAGRAM = ("程序画的站位示意图（左半是俯视平面，右半是从主机位看过去的简图）：只说明每个人站在哪、朝哪边、门窗和主要道具在哪，"
+DIAGRAM = ("站位示意图（左半是俯视平面，右半是从主机位看过去的简图）：只说明每个人站在哪、朝哪边、门窗和主要道具在哪，"
            "左右以主机位为准；画面里不出现这张图的线条、色块、名字和文字")
+DIAGRAM_LOOK = ("干净的平面示意图：浅米色底，纯色块和细线，简单图形，没有质感、光影、透视装饰和真实场景。图上的字只有下面写到的名字和"
+                "“主机位”，用清楚的简体中文，每个名字写一次在左半、一次在右半，紧挨着它的图形，不互相遮挡；不写坐标、尺寸和别的说明。")
 PROP_PHOTO = "真实摄影的道具照：自然的材质细节，干净，不过度锐化，没有塑料感、CG 感和噪点。"
 MAX_PROPS = 6                      # prop images per drawn image (with 2 images, 4 sheets and the diagram: 13 of 14)
-KINDS = {"prop": "道具图", "plate": "空镜", "master": "站位母版", "stage": "状态母版", "key": "关键帧"}
+KINDS = {"prop": "道具图", "diagram": "站位图", "plate": "空镜", "master": "站位母版", "stage": "状态母版", "key": "关键帧"}
 
 
 # ---------------------------------------------------------------- what is drawn, worked out from the script
@@ -128,12 +133,17 @@ def keyframe_needed(s: dict) -> list[str]:
     return [g["shots"][0]["id"] for g in render.clip_groups(s)]
 
 
+def _diagram_id(location: str, after: str | None) -> str:
+    return f"diagram-{location}@{after}" if after else f"diagram-{location}"
+
+
 def entries(s: dict) -> list[dict]:
     """Every image to draw, each after the ones it builds on: {"id", "kind", "location", "shot" (the change or the
     keyframe's shot), "shots" (whose takes get it), "cast" (sheets drawn from, at most MAX_CAST), "named" (people in
     it with no sheet given: described in words), "props" (whose pictures it is given: those its own text names, for
-    a keyframe of those its shot lists: one that only comes in later must not be in the opening frame), "deps", "diagram" (the stage state drawn as a reference: the shot
-    id after which it holds, "" for the opening, or False)}. A plate is drawn only for a location some shot is at."""
+    a keyframe of those its shot lists: one that only comes in later must not be in the opening frame), "deps", and for a
+    diagram "after" (the stage state it shows: the shot id after which it holds, None for the opening)}. A plate is
+    drawn only for a location some shot is at, a diagram only for a state some shot starts in."""
     own = {x["id"] for x in s.get("props", []) if not x.get("asset")}       # props drawn here, not given as an asset
     sheets = {c["id"] for c in s.get("cast", []) if c.get("asset")}
 
@@ -147,15 +157,23 @@ def entries(s: dict) -> list[dict]:
         if x["id"] in own:
             out.append({"id": f"prop-{x['id']}", "kind": "prop", "location": None, "shot": None,
                         "shots": [y["id"] for y in s["shots"] if x["id"] in y.get("props", [])], "cast": [], "named": [],
-                        "props": [], "deps": [], "diagram": False})
+                        "props": [], "deps": []})
     for loc in s.get("locations", []):
         lid = loc.get("id") if isinstance(loc, dict) else None
         here = _shots_at(s, lid)
+        before = None                        # a diagram after a change is drawn over the one before it
+        for _, after in [st for st in stage.states(s) if st[0] == lid]:
+            starts = [x["id"] for x in here if stage.current(s, x) == after]
+            if starts:
+                sid = _diagram_id(lid, after)
+                out.append({"id": sid, "kind": "diagram", "location": lid, "shot": after, "after": after,
+                            "shots": starts, "cast": [], "named": [], "props": [], "deps": [before] if before else []})
+                before = sid
         if not _place(s, lid) or not here:
             continue
         out.append({"id": f"plate-{lid}", "kind": "plate", "location": lid, "shot": None,
                     "shots": [x["id"] for x in here], "cast": [], "named": [], "props": _named_props(s, _place(s, lid)),
-                    "deps": [], "diagram": False})
+                    "deps": []})
         before = f"plate-{lid}"              # the image each master builds on
         for m in _masters(s, lid):
             drawn, named = split(m["people"])
@@ -163,10 +181,10 @@ def entries(s: dict) -> list[dict]:
                                              if stage.has_stage(s, lid) else [])]
             out.append({"id": m["id"], "kind": "stage" if m["change"] else "master", "location": lid,
                         "shot": m["change"]["id"] if m["change"] else None, "shots": [x["id"] for x in m["shots"]],
-                        "cast": drawn, "named": named, "deps": [before],
+                        "cast": drawn, "named": named,
+                        "deps": [before] + ([_diagram_id(lid, m["after"])] if stage.has_stage(s, lid) else []),
                         "props": _named_props(s, _place(s, lid), loc.get("blocking"), *marks,
-                                              m["change"]["changes"] if m["change"] else None),
-                        "diagram": stage.has_stage(s, lid) and m["after"]})
+                                              m["change"]["changes"] if m["change"] else None)})
             staged_from.update({x["id"]: m["id"] for x in m["shots"]})
             before = m["id"]
     known = {e["id"] for e in out}
@@ -176,7 +194,7 @@ def entries(s: dict) -> list[dict]:
         drawn, named = split(list(dict.fromkeys(x.get("cast", []))))
         deps = [d for d in (f"plate-{x.get('location')}", staged_from.get(x["id"])) if d in known]
         out.append({"id": f"key-{x['id']}", "kind": "key", "location": x.get("location"), "shot": x["id"],
-                    "shots": [x["id"]], "cast": drawn, "named": named, "deps": deps, "diagram": False,
+                    "shots": [x["id"]], "cast": drawn, "named": named, "deps": deps,
                     "props": [i for i in _named_props(s, x["keyframe_prompt"], _place(s, x.get("location")), *_staging(s, x))
                               if i in x.get("props", [])]})
     for e in out:                       # after the image it builds on, which stays [图片1]
@@ -220,7 +238,7 @@ def _sources(p: Project, s: dict, e: dict) -> list[dict]:
     names = render._who(s)
     cast = {c["id"]: c for c in s.get("cast", [])}
     by_id = {x["id"]: x for x in entries(s)}
-    out = []
+    out, diagram = [], None
     for dep in e["deps"]:
         ready, why = status(p, s, by_id[dep])
         if not ready:
@@ -228,6 +246,11 @@ def _sources(p: Project, s: dict, e: dict) -> list[dict]:
             raise NotReady(f"waits for {dep} to be accepted ({dep}: {why})")
         if by_id[dep]["kind"] == "prop":
             continue                    # given with the props below
+        if by_id[dep]["kind"] == "diagram":
+            diagram = {"path": path(p, dep), "kind": "diagram", "part": render._content(path(p, dep)),
+                       "label": f"{KINDS['diagram']} {dep}",
+                       "text": "这个地点在这次变化之前的站位示意图：版式、场地、颜色和没变的标记都照这张" if e["kind"] == "diagram" else DIAGRAM}
+            continue                    # given last
         what = {"plate": "这个地点的空镜：场地、陈设、光线和色调都照这张",
                 "master": "这个地点的站位母版：场地、光线、色调，每个人站在哪、朝哪边、谁高谁矮，门窗和主要道具在哪都照这张",
                 "stage": "这个地点现在的状态母版（之前的持久变化都已经发生）：场地、光线、色调，人物和道具的位置都照这张"}
@@ -254,11 +277,7 @@ def _sources(p: Project, s: dict, e: dict) -> list[dict]:
                                 + (f"真实大小：{x['size'].strip().rstrip('。')}，近景里也按这个大小画，不缩小；" if x.get("size")
                                    else "大小、")
                                 + "位置和角度按下面写的来，不照搬这张图的背景和排列，下面没写到就不画"})
-    if e["diagram"] is not False:
-        diagram = stage.draw(p, s, e["location"], e["diagram"] or None)
-        out.append({"path": diagram, "kind": "diagram", "part": render._content(diagram), "label": "站位示意图",
-                    "text": DIAGRAM})
-    return out
+    return out + ([diagram] if diagram else [])
 
 
 def _staging(s: dict, shot: dict) -> list[str]:
@@ -282,8 +301,9 @@ def _staging(s: dict, shot: dict) -> list[str]:
 
 
 def _aspect(p: Project, e: dict) -> str:
-    """A prop's picture is the same for both aspects of a film; every other image is framed for this one."""
-    return "16:9" if e["kind"] == "prop" else p.brief["aspect"]
+    """A prop's picture and a diagram (two panels side by side) are wide in both aspects of a film; every other image
+    is framed for this one."""
+    return "16:9" if e["kind"] in ("prop", "diagram") else p.brief["aspect"]
 
 
 def _prop_prompt(prop: dict) -> str:
@@ -294,9 +314,27 @@ def _prop_prompt(prop: dict) -> str:
                       f"横构图（16:9）。{render.NO_TEXT}"])
 
 
+def _diagram_prompt(s: dict, e: dict, refs: list[dict]) -> str:
+    lines = ["画一张横构图（16:9）的站位示意图，给摄影组看每个人和每件东西在哪。中间一条竖线把画面分成一样大的左右两半，两半画的是同一个场面。",
+             "左半是俯视平面图：一个按场地宽深比例画的矩形，上边是后墙，下边靠镜头，下边外面正中画一个小摄影机，写“主机位”，镜头朝上。"
+             "人画成纯色圆点，用一个黑色箭头指出面朝哪边；物件画成方块，左右的边长是宽，上下的边长是深，宽大于深的画成横的。",
+             "右半是从主机位平视看过去的简图：地面和后墙各一个色块，身体是纯色的简单人形，头是肤色的圆，近大远小，姿势看得出来；"
+             "朝向靠头来认：朝镜头画两只眼睛，朝一侧只画那一侧的一只眼睛，背对镜头把整个头涂成深棕色；"
+             "物件画成方块，高矮按尺寸和人比。左右次序和左半完全一致。",
+             DIAGRAM_LOOK]
+    if refs:
+        lines.append("；".join(f"[图片{n}]是{r['text']}" for n, r in enumerate(refs, 1))
+                     + f"。只改这次的变化：{stage.updated(s, e['after'])}。")
+    lines += stage.describe(s, e["location"], e["after"])
+    lines.append("只画上面列出的人和物件，一个不多，一个不少，每个在左右两半各出现一次。")
+    return "\n".join(lines)
+
+
 def image_prompt(p: Project, s: dict, e: dict, refs: list[dict]) -> str:
     if e["kind"] == "prop":
         return _prop_prompt(next(x for x in s["props"] if f"prop-{x['id']}" == e["id"]))
+    if e["kind"] == "diagram":
+        return _diagram_prompt(s, e, refs)
     aspect = p.brief["aspect"]
     names = render._who(s)
     loc = stage.location_of(s, e["location"])
@@ -346,6 +384,8 @@ def edit_prompt(e: dict, change: str, refs: list[dict]) -> str:
              f"修改：{change.strip()}"]
     if refs[1:]:
         lines.append("；".join(f"[图片{n}]是{r['text']}" for n, r in enumerate(refs[1:], 2)) + "。这些图只用来画对要改的地方。")
+    if e["kind"] == "diagram":              # its names are meant to be there
+        return "\n".join(lines + [DIAGRAM_LOOK.replace("下面写到的", "[图片1]里和修改里写到的")])
     lines.append((PROP_PHOTO if e["kind"] == "prop" else PHOTO) + render.NO_TEXT)
     return "\n".join(lines)
 
@@ -398,6 +438,8 @@ def hints(p: Project, s: dict, e: dict, image: Path) -> tuple[list[str], list[li
     """Clues on a generated image, and boxes to draw on the board (720p coordinates): a person drawn from a sheet
     whose face is not found, faces like nobody on the sheets (a plate should have none), text in the picture and text
     on or behind people (costume prints from the sheets included). Only clues: the image itself is what is judged."""
+    if e["kind"] == "diagram":              # drawn shapes with names: no faces to know, and the text belongs there
+        return ["对着脚本 stage 的坐标逐个看：人和东西齐不齐、有没有多，左右远近、朝向和名字对不对，左右两半是否一致"], []
     if os.environ.get("VIDEO_BOOMER_VISION", "1") == "0":
         return ["人脸和文字检测已关（VIDEO_BOOMER_VISION=0）：认人和找字全靠眼睛看"], []
     from boomer.drama import faces, glyphs

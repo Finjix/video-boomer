@@ -1,8 +1,7 @@
 """Shoot the takes with Magi-2, split clip groups and prepare each shot for listening and looking.
 
-Every take runs in 参考图片 mode with the people's character sheets, the location's staging diagrams
-(boomer.drama.stage, drawn by code from the script) and the reference images Nano Banana 3 draws for it
-(boomer.drama.stills): the location's plate, the staging master or the stage master of the moment it is in, and the
+Every take runs in 参考图片 mode with the people's character sheets and the reference images
+Nano Banana 3 draws for it (boomer.drama.stills): the location's staging diagrams and plate, the staging master or the stage master of the moment it is in, and the
 keyframes of its shots. A take is shot only once each of those images was looked at and accepted by the agent, so
 every take of a location shares one place, light, layout and props, and the takes run at the same time.
 A shot that names `continue_from` is also given the end of those shots (a relay frame), for what the people wear
@@ -249,17 +248,16 @@ def relay_sources(s: dict, shots: list[dict]) -> list[tuple[str, str, str]]:
 
 
 def own_images(s: dict, shots: list[dict]) -> bool:
-    """Whether a take has images of its own: a character sheet of someone in it, its location's stage or a drawn
-    reference image (a plate, master or keyframe)."""
+    """Whether a take has images of its own: a character sheet of someone in it or a drawn reference image (a staging
+    diagram, plate, master or keyframe)."""
     sheets = {c["id"] for c in s.get("cast", []) if c.get("asset")}
-    return (any(w in sheets for x in shots for w in x.get("cast", [])) or stage.has_stage(s, shots[0].get("location"))
+    return (any(w in sheets for x in shots for w in x.get("cast", []))
             or bool(stills.for_shots(s, shots)))
 
 
 def reference_images(p: Project, s: dict, shots: list[dict], solo: bool = False) -> list[dict]:
     """A take's images in upload order, each {"path", "text" (what the prompt calls it), "kind", "shot"}: the
-    character sheets of its people, the staging diagrams of its location, the drawn reference images of its shots
-    (the plate, the staging and stage masters, the keyframes), the relay frames, and for a solo reshoot of a shot with
+    character sheets of its people, the drawn reference images of its shots (the staging diagrams, the plate, the staging and stage masters, the keyframes), the relay frames, and for a solo reshoot of a shot with
     no keyframe (`solo`) the opening of its current clip. Relay frames and openings are extracted only when the take
     is shot; one with no usable moment is left out then."""
     sheets = {c["id"]: c for c in s.get("cast", []) if c.get("asset")}
@@ -272,14 +270,6 @@ def reference_images(p: Project, s: dict, shots: list[dict], solo: bool = False)
                            "text": f"{names[who]}（{c.get('name') or who}）的定妆照（三视图和脸部特写）："
                                    "脸、发型、体型和服装都照这张，图里手上拿的东西不用带"})
     location = shots[0].get("location")
-    if stage.has_stage(s, location):
-        images.append({"path": stage.path(p, location, stage.current(s, shots[0])), "kind": "stage", "shot": None,
-                       "text": "这个地点的站位示意图（程序画的线框图，左半是俯视平面，右半是从主机位看过去）：只说明每个人"
-                               "站在哪、朝哪边、门窗和主要道具在哪，左右以主机位为准；画面里不出现这张图的线条、色块和文字"})
-        for k, x in enumerate(shots[:-1], 1):
-            if x.get("stage"):
-                images.append({"path": stage.path(p, location, x["id"]), "kind": "stage", "shot": None,
-                               "text": f"镜头{k}之后的站位示意图（{x.get('changes', '')}），镜头{k + 1}起照这张"})
     drawn = stills.for_shots(s, shots)
     staged = any(stage.changes_before(s, x) or x.get("changes") for x in shots)
     for e in drawn:
@@ -287,7 +277,13 @@ def reference_images(p: Project, s: dict, shots: list[dict], solo: bool = False)
             continue                                    # with the props below
         mine = [k for k, x in enumerate(shots, 1) if x["id"] in e["shots"]]
         since = f"，镜头{mine[0]}起照这张" if len(shots) > 1 and mine[0] > 1 else ""
-        if e["kind"] == "plate":
+        if e["kind"] == "diagram":
+            before = [k for k, x in enumerate(shots, 1) if x["id"] == e["after"]]
+            text = (f"镜头{before[0]}之后的站位示意图（{shots[before[0] - 1].get('changes', '')}），镜头{before[0] + 1}起照这张"
+                    if before else
+                    "这个地点的站位示意图（线框图，左半是俯视平面，右半是从主机位看过去）：只说明每个人"
+                    "站在哪、朝哪边、门窗和主要道具在哪，左右以主机位为准；画面里不出现这张图的线条、色块和文字")
+        elif e["kind"] == "plate":
             text = ("这个地点的空景：场地布局、陈设、光线和色调都照这张"
                     + ("" if not staged else "（只是开场的布局，后面的变化以状态母版为准）"
                        if any(d["kind"] == "stage" for d in drawn) else "（只是开场的布局，持久变化照镜头里写的画）"))
@@ -330,8 +326,7 @@ def image_count(s: dict, shots: list[dict], drawn: list[dict] | None = None) -> 
     script alone. `drawn` is stills.entries(s), when the caller has it."""
     ids = {x["id"] for x in shots}
     sheets = {c["id"] for c in s.get("cast", []) if c.get("asset")}
-    diagrams = 1 + sum(bool(x.get("stage")) for x in shots[:-1]) if stage.has_stage(s, shots[0].get("location")) else 0
-    return (len(sheets.intersection(w for x in shots for w in x.get("cast", []))) + diagrams
+    return (len(sheets.intersection(w for x in shots for w in x.get("cast", [])))
             + sum(bool(ids.intersection(e["shots"])) for e in (stills.entries(s) if drawn is None else drawn))
             + sum(bool(x.get("asset")) for x in stills.props_of(s, shots)) + len(relay_sources(s, shots)))
 
@@ -365,7 +360,7 @@ def reference_legend(images: list[dict]) -> str:
     tail = []
     if "sheet" in kinds:
         tail.append("人物的脸、发型、体型和服装全程照定妆照，不换衣服")
-    if any(i["kind"] == "still" and i["drawn"] != "prop" for i in images):
+    if any(i["kind"] == "still" and i["drawn"] not in ("prop", "diagram") for i in images):
         tail.append("画出来的参考图（空景、母版、开头画面）是同一部片的设定，场地、光线、色调和道具都照它们保持一致，"
                     "画面质感按真实电影实拍，不照搬参考图的锐度")
     if kinds & {"relay", "opening"}:
@@ -985,7 +980,6 @@ def clips_many(projects: list[Project], only: list[str] | None = None, force: bo
     for p in projects:
         s = p.script()
         p.path("clips", "groups").mkdir(parents=True, exist_ok=True)
-        stage.draw_all(p, s)
         plans.append((p, s, _selected_groups(p, s, only, solo)))
     owner = {}
 

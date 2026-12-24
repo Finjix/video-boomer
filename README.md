@@ -2,7 +2,7 @@
 
 批量制作《无尽冬日》真人剧情广告。主创在当前对话里写故事和分镜、看画面、决定怎么剪，程序负责其余的事：
 
-- **参考图**　程序按脚本画站位图，Lumos 的 Nano Banana 3 画道具、空景、站位母版和关键帧，主创逐张审核。
+- **参考图**　Lumos 的 Nano Banana 3 按脚本画道具、站位图、空景、站位母版和关键帧，主创逐张审核。
 - **片段**　Lumos 的 Magi-2 照着定妆照和这些图生成 1080p 带同期声的视频。
 - **听和看**　本机 Qwen3-ASR 听台词，OpenCV 的人脸和文字检测给看片提示。
 - **成片**　FFmpeg 剪辑、混音、加字幕和封面，导出 1080p、24 fps 的 MP4。
@@ -50,7 +50,7 @@ $env:VIDEO_BOOMER_DATA = 'D:\本批剧情'
 python -m boomer.drama new demo --direction 'D:\方向.txt' --sample-video 'D:\样片.mp4' --assets 'D:\角色'
 python -m boomer.drama analyze demo
 # 主创写 demo/script.json
-python -m boomer.drama check demo              # 查脚本，画站位图
+python -m boomer.drama check demo              # 查脚本
 python -m boomer.drama stills demo             # 画参考图，审过的用 --ok 认可，再跑下一轮
 python -m boomer.drama clips demo              # 生成片段
 python -m boomer.drama listen demo             # 听台词

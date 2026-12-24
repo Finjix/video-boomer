@@ -58,8 +58,7 @@ class WorkflowTest(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as out:
             self.assertTrue(cli._print_check(self.p))
             self.assertTrue(cli._print_check(self.p))
-        self.assertIn("stage:", out.getvalue())
-        self.assertTrue(stage.path(self.p, "L").is_file())
+        self.assertIn("CHECK: ok", out.getvalue())
         self.assertEqual(len(list(self.p.dir.glob("script.v*.json"))), 1)
         self.assertIn("第一站到哪儿", self.p.path("script.md").read_text(encoding="utf8"))
 
@@ -167,12 +166,12 @@ class WorkflowTest(unittest.TestCase):
         # Every take at a place: its people's sheets, the staging diagram and the drawn plate, staging master and
         # the keyframe of its first shot.
         self.assertEqual(listed(render.reference_images(self.p, s, first["shots"])),
-                         [("sheet", "assets/a.png"), ("sheet", "assets/b.png"), ("stage", "stage/L.png"),
+                         [("sheet", "assets/a.png"), ("sheet", "assets/b.png"), ("still", "stills/diagram-L.png"),
                           ("still", "stills/plate-L.png"), ("still", "stills/master-L.png"),
                           ("still", "stills/key-A.png")])
         # A later take there gets the same plate and master, not frames of the takes before it, so it waits for none.
         self.assertEqual(listed(render.reference_images(self.p, s, solo["shots"])),
-                         [("sheet", "assets/a.png"), ("stage", "stage/L.png"), ("still", "stills/plate-L.png"),
+                         [("sheet", "assets/a.png"), ("still", "stills/diagram-L.png"), ("still", "stills/plate-L.png"),
                           ("still", "stills/master-L.png"), ("still", "stills/key-D.png")])
         # A take with nobody in it has the plate and keyframe of its own place: no frame of the first shot for the look.
         self.assertEqual(listed(render.reference_images(self.p, s, outside["shots"])),
@@ -222,17 +221,15 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual([stage.current(s, x) for x in s["shots"]], [None, "A", "A", "A", "A"])
         self.assertEqual(next(m for m in stage.marks_at(s, b) if m.get("item") == "墙")["x"], 0.7)
         self.assertFalse(any(m.get("who") for m in stage._after(s, "E")))
-        drawn = stage.draw_all(self.p, s)
-        self.assertEqual([x.name for x in drawn], ["L.png", "L@A.png", "L@E.png"])
-        made = drawn[0].stat().st_mtime_ns
-        stage.draw_all(self.p, s)                                    # unchanged marks are not drawn again
-        self.assertEqual(drawn[0].stat().st_mtime_ns, made)
+        self.assertEqual([(x["id"], x["shots"], x["deps"]) for x in stills.entries(s) if x["kind"] == "diagram"],
+                         [("diagram-L", ["A"], []), ("diagram-L@A", ["B", "C", "D", "E"], ["diagram-L"])])
+        # E's own state is not drawn: no shot comes after it
 
         g = render.clip_groups(s)[0]
         self.assertEqual(g["id"], "A-C")
         images = render.reference_images(self.p, s, g["shots"])
         self.assertEqual([i["path"].name for i in images],
-                         ["a.png", "L.png", "L@A.png", "plate-L.png", "master-L.png", "master-L@A.png", "key-A.png"])
+                         ["a.png", "diagram-L.png", "diagram-L@A.png", "plate-L.png", "master-L.png", "master-L@A.png", "key-A.png"])
         prompt = render.take_prompt(self.p, s, g["shots"], images)
         self.assertIn("图3是镜头1之后的站位示意图（两道墙右移，右屋只剩一半），镜头2起照这张", prompt)
         self.assertIn("开场站位（左右以主机位为准", prompt)
@@ -244,7 +241,7 @@ class WorkflowTest(unittest.TestCase):
         # (C's, drawn although C moved no mark), not a frame of the take before it.
         solo = render.reference_images(self.p, s, [d])
         self.assertEqual([(i["kind"], i["path"].name) for i in solo],
-                         [("sheet", "a.png"), ("stage", "L@A.png"), ("still", "plate-L.png"),
+                         [("sheet", "a.png"), ("still", "diagram-L@A.png"), ("still", "plate-L.png"),
                           ("still", "master-L@C.png"), ("still", "key-D.png")])
         self.assertIn("这个镜头之前的场景状态母版（第二道墙推到隧道口）", solo[3]["text"])
         self.assertIn("只是开场的布局，后面的变化以状态母版为准", solo[2]["text"])
@@ -275,17 +272,10 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(next(m for m in stage.marks_at(s, None, "L") if m.get("item") == "墙")["x"], 0.4)
         self.assertEqual(next(m for m in stage.marks_at(s, s["shots"][2]) if m.get("item") == "墙")["x"], 0.8)
         # a person keeps one colour in every state of the location (cast order), even after others leave
-        from PIL import Image
-        opening, _, after_b = stage.draw_all(self.p, s)
-        self.assertEqual(after_b.name, "L@B.png")
-
-        def has(path, colour):
-            rgb = tuple(int(colour[k:k + 2], 16) for k in (1, 3, 5))
-            with Image.open(path) as im:
-                return rgb in {c for _, c in im.convert("RGB").getcolors(1 << 20)}
-        self.assertTrue(has(opening, stage.PEOPLE_COLORS[0]) and has(opening, stage.PEOPLE_COLORS[1]))
-        self.assertFalse(has(after_b, stage.PEOPLE_COLORS[0]))
-        self.assertTrue(has(after_b, stage.PEOPLE_COLORS[1]))
+        opening, after_b = ("\n".join(stage.describe(s, "L", after)) for after in (None, "B"))
+        self.assertTrue(stage.PEOPLE_COLORS[0] in opening and stage.PEOPLE_COLORS[1] in opening)
+        self.assertNotIn(stage.PEOPLE_COLORS[0], after_b)
+        self.assertIn(stage.PEOPLE_COLORS[1], after_b)               # a person keeps one colour in every state
         for change, problem in [
                 ({"stage": {"marks": [{"item": "箱子", "x": 0.5}]}, "changes": "搬来箱子"},
                  "箱子 is new on the stage here (or back after gone) and needs x and z"),
@@ -488,7 +478,8 @@ class WorkflowTest(unittest.TestCase):
         s = {"cast": [{"id": n, "asset": n} for n in names],
              "locations": [room({"item": "门", "x": 0, "z": 0.5}, place="")],
              "props": [{"id": "car", "name": "车", "asset": "p0"}, {"id": "bag", "name": "包", "look_zh": "红布包"}],
-             "shots": [shot("A", location="L", cast=names[:4], stage=[{"item": "门", "x": 1, "z": 0.5}], **key()),
+             "shots": [shot("A", location="L", cast=names[:4], changes="门换到右边",
+                            stage={"marks": [{"item": "门", "x": 1, "z": 0.5}]}, **key()),
                        shot("B", location="L", cast=names[4:6], props=["car"]),        # 6 sheets, 2 diagrams, key, car: 10
                        shot("C", location="L", cast=names[:1], props=["bag"], **key()),
                        shot("D", location="L", cast=names[:2], continue_from="A")]}
@@ -832,8 +823,7 @@ class GenerationTest(unittest.TestCase):
              "locations": [room({"who": "a", "x": 0.5, "z": 0.5})],
              "shots": [shot("A", location="L", cast=["a"], solo=True),
                        shot("B", location="L", cast=["a"], solo=True, continue_from="A")]}
-        stage.draw_all(self.p, s)
-        self.assertEqual(accept_all_images(self.p, s), ["plate-L", "master-L"])
+        self.assertEqual(accept_all_images(self.p, s), ["diagram-L", "plate-L", "master-L"])
         write(self.p.path("clips", "A.mp4"), "clip of A")
 
         def extract(p, images):
@@ -851,9 +841,9 @@ class GenerationTest(unittest.TestCase):
             render._shoot(self.p, s, render.clip_groups(s)[1], False)
         prompt, uploaded = self.api.submit_image_to_video.call_args.args
         self.assertEqual([c.args[1] for c in self.api.upload.call_args_list], ["image-to-video"] * 5)
-        plate, master = (render._content(stills.path(self.p, sid)) for sid in ("plate-L", "master-L"))
+        diagram, plate, master = (render._content(stills.path(self.p, sid)) for sid in ("diagram-L", "plate-L", "master-L"))
         self.assertEqual([Path(c.args[0]).name for c in self.api.upload.call_args_list],
-                         ["a.png", "L.png", f"B.still-plate-L.{plate[:8]}.jpg", f"B.still-master-L.{master[:8]}.jpg",
+                         ["a.png", f"B.still-diagram-L.{diagram[:8]}.jpg", f"B.still-plate-L.{plate[:8]}.jpg", f"B.still-master-L.{master[:8]}.jpg",
                           "A-end.png"])
         self.assertEqual(len(uploaded), 5)
         self.assertIn("图5是前面一个镜头结束时的画面：人物的衣着、手里的东西和状态照这张接上", prompt)
@@ -862,7 +852,7 @@ class GenerationTest(unittest.TestCase):
         self.assertEqual(self.p.path("clips", "B.prompt.txt").read_text(encoding="utf8"), prompt)
         refs = read(self.p.path("clips", "B.refs.json"))
         self.assertEqual(refs["relay"], {"A": render._content(self.p.path("clips", "A.mp4"))})
-        self.assertEqual(refs["stills"], {"plate-L": plate, "master-L": master})
+        self.assertEqual(refs["stills"], {"diagram-L": diagram, "plate-L": plate, "master-L": master})
 
     def test_reference_images_outside_magi_limits_stop_before_submission(self):
         sheet = self.picture(self.p.path("assets", "a.png"), (4100, 4000))

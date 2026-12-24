@@ -103,16 +103,19 @@ class StillsTest(unittest.TestCase):
 
     def test_the_images_are_worked_out_from_the_script(self):
         s = self.p.script()
-        got = {e["id"]: (e["kind"], e["shots"], e["cast"], e["deps"], e["diagram"]) for e in stills.entries(s)}
-        self.assertEqual(list(got), ["plate-L", "master-L", "master-L@B", "plate-M", "key-A", "key-D"])
-        self.assertEqual(got["plate-L"], ("plate", ["A", "B", "C"], [], [], False))
+        got = {e["id"]: (e["kind"], e["shots"], e["cast"], e["deps"]) for e in stills.entries(s)}
+        self.assertEqual(list(got), ["diagram-L", "diagram-L@B", "plate-L", "master-L", "master-L@B", "plate-M", "key-A",
+                                     "key-D"])
+        self.assertEqual(got["diagram-L"], ("diagram", ["A", "B"], [], []))
+        self.assertEqual(got["diagram-L@B"], ("diagram", ["C"], [], ["diagram-L"]))
+        self.assertEqual(got["plate-L"], ("plate", ["A", "B", "C"], [], []))
         # The opening master has only the people of the shots staged from it (b comes in later), the stage master
         # after B's change everyone of the shots after it; each is drawn over the one before.
-        self.assertEqual(got["master-L"], ("master", ["A", "B"], ["a"], ["plate-L"], ""))
-        self.assertEqual(got["master-L@B"], ("stage", ["C"], ["a", "b"], ["master-L"], "B"))
-        self.assertEqual(got["plate-M"], ("plate", ["D"], [], [], False))         # one shot: no master
-        self.assertEqual(got["key-A"], ("key", ["A"], ["a"], ["plate-L", "master-L"], False))
-        self.assertEqual(got["key-D"], ("key", ["D"], ["a"], ["plate-M"], False))
+        self.assertEqual(got["master-L"], ("master", ["A", "B"], ["a"], ["plate-L", "diagram-L"]))
+        self.assertEqual(got["master-L@B"], ("stage", ["C"], ["a", "b"], ["master-L", "diagram-L@B"]))
+        self.assertEqual(got["plate-M"], ("plate", ["D"], [], []))         # one shot: no master
+        self.assertEqual(got["key-A"], ("key", ["A"], ["a"], ["plate-L", "master-L"]))
+        self.assertEqual(got["key-D"], ("key", ["D"], ["a"], ["plate-M"]))
         self.assertEqual(creative.check(self.p), [])
         s = self.write_script(lambda s: s["shots"][1].update(cast=["a", "b"]))    # b comes in with B's change
         self.assertEqual(self.entry("master-L", s)["cast"], ["a"])
@@ -124,7 +127,7 @@ class StillsTest(unittest.TestCase):
         s = self.write_script(lambda s: s.update(stills=[]))
         self.assertIn("unknown field 'stills' (no longer used, delete it", " ".join(creative.check(self.p)))
         s = self.write_script(place="")                       # no place: nothing to draw a plate or master from
-        self.assertEqual([e["id"] for e in stills.entries(s)], ["plate-M", "key-A", "key-D"])
+        self.assertEqual([e["id"] for e in stills.entries(s)], ["diagram-L", "diagram-L@B", "plate-M", "key-A", "key-D"])
         self.assertEqual(self.entry("key-A", s)["deps"], [])
 
     def test_who_is_in_each_state_across_changes_and_shots_with_nobody(self):
@@ -139,7 +142,7 @@ class StillsTest(unittest.TestCase):
 
         def got(s):
             return {e["id"]: (e["shots"], e["cast"] + e["named"], e["deps"]) for e in stills.entries(s)
-                    if e["location"] == "L"}
+                    if e["location"] == "L" and e["kind"] != "diagram"}
         # Changes in a row: each arrival is left out of the state before it.
         s = shots(("A", "a", {"keyframe_prompt": "中景"}), ("B", "ab", {"changes": "史密斯进来了"}),
                   ("C", "abc", {"changes": "老王进来了"}), ("E", "abc", {}))
@@ -163,10 +166,10 @@ class StillsTest(unittest.TestCase):
                   ("C", "", {"changes": "地裂了", "keyframe_prompt": "塌了的墙"}), ("E", "a", {}))
         g = got(s)
         self.assertEqual(g["master-L@B"][:2], (["C"], ["a"]))
-        self.assertEqual(g["master-L@C"], (["E"], ["a"], ["master-L@B"]))
+        self.assertEqual(g["master-L@C"], (["E"], ["a"], ["master-L@B", "diagram-L"]))
         self.assertEqual(g["key-C"][2], ["plate-L", "master-L@B"])
         self.assertEqual([e["id"] for e in stills.for_shots(s, [s["shots"][2]])],
-                         ["plate-L", "master-L@B", "key-C"])
+                         ["diagram-L", "plate-L", "master-L@B", "key-C"])
         # A location no shot is at gets no plate.
         s = self.write_script(lambda s: s["locations"].append({"id": "X", "place": "仓库"}))
         self.assertNotIn("plate-X", [e["id"] for e in stills.entries(s)])
@@ -181,7 +184,8 @@ class StillsTest(unittest.TestCase):
         self.assertIn("持久变化照镜头里写的画", e["text"])                     # one shot with people: no masters
 
     def test_accepting_is_all_or_none_and_moved_marks_undo_a_master(self):
-        self.generate()                                       # the plates
+        self.generate()                                       # the plates and the opening diagram
+        self.accept("diagram-L")
         with self.assertRaisesRegex(ValueError, "nothing accepted: master-L: waits for plate-L"):
             self.accept("plate-L", "master-L")
         self.assertFalse(stills.status(self.p, self.p.script(), self.entry("plate-L"))[0])
@@ -189,7 +193,8 @@ class StillsTest(unittest.TestCase):
         self.generate(only=["master-L"])
         self.accept("master-L")
         self.write_script(lambda s: s["locations"][0]["stage"]["marks"][0].update(x=0.2))
-        self.assertEqual(stills.status(self.p, self.p.script(), self.entry("master-L"))[1],
+        self.assertIn("waits for diagram-L", stills.status(self.p, self.p.script(), self.entry("master-L"))[1])
+        self.assertEqual(stills.status(self.p, self.p.script(), self.entry("diagram-L"))[1],
                          "the script or a reference image changed since it was generated: generate it again")
 
     def test_more_than_four_people_keep_four_sheets_and_the_rest_in_words(self):
@@ -204,7 +209,8 @@ class StillsTest(unittest.TestCase):
 
     def test_each_layer_waits_for_the_one_it_builds_on_to_be_accepted(self):
         results = self.generate()
-        self.assertEqual(sorted(k for k, v in results.items() if not isinstance(v, Exception)), ["plate-L", "plate-M"])
+        self.assertEqual(sorted(k for k, v in results.items() if not isinstance(v, Exception)),
+                         ["diagram-L", "plate-L", "plate-M"])
         self.assertIn("waits for plate-L to be accepted (plate-L: not generated yet)",
                       str(results["master-L"]))
         plate = next(c for c in self.api.submit_nano_banana.call_args_list if "雪地空地" in c.args[0])
@@ -214,27 +220,37 @@ class StillsTest(unittest.TestCase):
         self.assertEqual(plate.kwargs, {"aspect_ratio": "16:9", "resolution": "2K", "sample_count": 1})
         self.assertTrue(self.p.path("review", "stills.jpg").exists())
 
-        self.accept("plate-L", "plate-M")
+        diagram = next(c for c in self.api.submit_nano_banana.call_args_list if "俯视平面图" in c.args[0])
+        self.assertEqual((diagram.args[1], diagram.kwargs["aspect_ratio"]), ([], "16:9"))
+        self.assertIn("人「宅男」，红色：中心离左边 2.4 米（宽度的 40%）", diagram.args[0])
+        self.assertNotIn(render.NO_TEXT, diagram.args[0])                      # the names belong on it
+        self.assertEqual(len(results["diagram-L"]["hints"]), 1)
+
+        self.accept("diagram-L", "plate-L", "plate-M")
         results = self.generate()
         self.assertEqual(sorted(k for k, v in results.items() if not isinstance(v, Exception)),
-                         ["key-D", "master-L", "plate-L", "plate-M"])       # the plates are reused, not drawn again
-        self.assertEqual(self.api.submit_nano_banana.call_count, 4)
+                         ["diagram-L", "diagram-L@B", "key-D", "master-L", "plate-L", "plate-M"])       # the plates are reused, not drawn again
+        self.assertEqual(self.api.submit_nano_banana.call_count, 6)
         master = next(c.args[0] for c in self.api.submit_nano_banana.call_args_list if "站位母版：" in c.args[0])
         self.assertIn("[图片1]是这个地点的空镜：场地、陈设、光线和色调都照这张；[图片2]是胖小伙（宅男）的定妆照", master)
-        self.assertIn("[图片3]是程序画的站位示意图", master)
+        self.assertIn("[图片3]是站位示意图", master)
         self.assertIn("这里的每个人（胖小伙）", master)
         self.assertIn("站位（左右以这个主机位为准）：胖小伙站在帐篷左边", master)
 
-        self.accept("master-L", "key-D")
+        moved = next(c.args[0] for c in self.api.submit_nano_banana.call_args_list if "只改这次的变化" in c.args[0])
+        self.assertIn("[图片1]是这个地点在这次变化之前的站位示意图", moved)
+        self.assertIn("只改这次的变化：「帐篷」按下面写的重新画。", moved)
+
+        self.accept("master-L", "key-D", "diagram-L@B")
         self.generate()
-        self.assertEqual(self.api.submit_nano_banana.call_count, 6)          # master-L@B and key-A
+        self.assertEqual(self.api.submit_nano_banana.call_count, 8)          # master-L@B and key-A
         prompts = [c.args[0] for c in self.api.submit_nano_banana.call_args_list]
         after = next(x for x in prompts if "状态母版：" in x)
         self.assertIn("[图片1]是这个地点在这次变化之前的样子", after)
         self.assertIn("画出镜头B造成的持久变化，变化已经完成：帐篷被压塌了", after)
         self.assertIn("画面里的人：胖小伙、瘦高个", after)
         self.assertEqual(read(stills._record_path(self.p, "master-L@B"))["refs"][-1],
-                         str(stage.path(self.p, "L", "B")))                  # the diagram after the change
+                         str(stills.path(self.p, "diagram-L@B")))                  # the diagram after the change
         key = next(x for x in prompts if "皱着眉看帐篷" in x)
         self.assertIn("[图片1]是这个地点的空镜", key)
         self.assertIn("[图片2]是这个地点的站位母版", key)
@@ -249,16 +265,16 @@ class StillsTest(unittest.TestCase):
 
     def test_a_take_is_shot_only_when_all_its_images_are_accepted(self):
         s = self.p.script()
-        stage.draw_all(self.p, s)
         take = render.clip_groups(s)[0]
         self.assertEqual(take["id"], "A-C")
-        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "参考图还不能用，未提交：plate-L"):
+        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "参考图还不能用，未提交：diagram-L"):
             render._shoot(self.p, s, take, False)
         self.draw_everything()
-        self.assertEqual(self.api.submit_nano_banana.call_count, 6)
+        self.assertEqual(self.api.submit_nano_banana.call_count, 8)
         images = render.reference_images(self.p, s, take["shots"])
         self.assertEqual([(i["kind"], i.get("still")) for i in images],
-                         [("sheet", None), ("sheet", None), ("stage", None), ("stage", None), ("still", "plate-L"),
+                         [("sheet", None), ("sheet", None), ("still", "diagram-L"), ("still", "diagram-L@B"),
+                          ("still", "plate-L"),
                           ("still", "master-L"), ("still", "master-L@B"), ("still", "key-A")])
         texts = [i["text"] for i in images]
         self.assertEqual(texts[4], "这个地点的空景：场地布局、陈设、光线和色调都照这张（只是开场的布局，后面的变化以状态母版为准）")
@@ -271,7 +287,7 @@ class StillsTest(unittest.TestCase):
             render._shoot(self.p, s, take, False)
         self.api.submit_image_to_video.assert_called_once()
         used = read(self.p.path("clips", "groups", "A-C.refs.json"))["stills"]
-        self.assertEqual(sorted(used), ["key-A", "master-L", "master-L@B", "plate-L"])
+        self.assertEqual(sorted(used), ["diagram-L", "diagram-L@B", "key-A", "master-L", "master-L@B", "plate-L"])
         # The other location's take runs without waiting: no relay frames from A-C.
         self.assertEqual(render.relay_sources(s, render.clip_groups(s)[1]["shots"]), [])
         self.assertEqual([i.get("still") for i in render.reference_images(self.p, s, render.clip_groups(s)[1]["shots"])],
@@ -498,7 +514,6 @@ class StillsTest(unittest.TestCase):
 
     def test_a_take_keeps_its_copy_of_an_image_until_a_reshoot_lands(self):
         s = self.p.script()
-        stage.draw_all(self.p, s)
         take = render.clip_groups(s)[1]                              # D: plate-M and key-D
         self.draw_everything()
         refs = self.p.path("clips", f"{take['id']}.refs.json")

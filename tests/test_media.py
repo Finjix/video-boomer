@@ -203,7 +203,7 @@ class MediaTest(unittest.TestCase):
         sample, *_ = [json.loads(v) for v in re.findall(r"```json\s+([\s\S]*?)\s+```", spec)]
         write(self.p.path("script.json"), sample)
         self.assertEqual(creative.check(self.p), [])
-        self.assertEqual(accept_all_images(self.p), ["plate-L1", "master-L1", "key-S01"])
+        self.assertEqual(accept_all_images(self.p), ["diagram-L1", "plate-L1", "master-L1", "key-S01"])
         group = render.clip_groups(sample)[0]
         seconds, spans = render.group_timing(group["shots"])
         cut = spans[0][1]
@@ -226,10 +226,10 @@ class MediaTest(unittest.TestCase):
             prompt, uploaded = api.submit_image_to_video.call_args.args
             self.assertIn("守夜人压低声音说", prompt)
             self.assertEqual(prompt.count(sample["shots"][0]["dialogue"][0]["line"]), 1)
-            # The first take is shown the code-drawn staging diagram and its own copies of the accepted plate,
+            # The first take is shown its own copies of the accepted staging diagram, plate,
             # staging master and opening keyframe, each named in the prompt.
             names = lambda uploaded: [re.sub(r"\.[0-9a-f]{8}\.jpg$", ".jpg", u["id"]) for u in uploaded]
-            self.assertEqual(names(uploaded), ["L1.png", "S01-S02.still-plate-L1.jpg", "S01-S02.still-master-L1.jpg",
+            self.assertEqual(names(uploaded), ["S01-S02.still-diagram-L1.jpg", "S01-S02.still-plate-L1.jpg", "S01-S02.still-master-L1.jpg",
                                                "S01-S02.still-key-S01.jpg"])
             self.assertIn("图1是这个地点的站位示意图", prompt)
             self.assertIn("图2是这个地点的空景", prompt)
@@ -249,7 +249,7 @@ class MediaTest(unittest.TestCase):
             prompt, uploaded = api.submit_image_to_video.call_args.args
             # The reshoot (S02 has no keyframe) sees the staging, the plate and master its shot is given and its own
             # last opening; no frame of the shot before it at the same location.
-            self.assertEqual(names(uploaded), ["L1.png", "S02.still-plate-L1.jpg", "S02.still-master-L1.jpg",
+            self.assertEqual(names(uploaded), ["S02.still-diagram-L1.jpg", "S02.still-plate-L1.jpg", "S02.still-master-L1.jpg",
                                                "S02.first.png"])
             self.assertIn("图4是这个镜头上一版的开头画面", prompt)
             self.assertNotIn("上一个镜头结束时的画面", prompt)

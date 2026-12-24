@@ -10,10 +10,9 @@ r"""A drama-ad project folder: the brief, the creative files, generated media an
                              final_review.md and the hand-written edl_overrides.json
   script.json                current shot script, written by the main agent (docs/drama-script-spec.md); every
                              checked version is kept as script.v<N>.json
-  stage/<location>.png       staging diagrams drawn from the script (boomer.drama.stage); <location>@<shot>.png after a
-                             shot's stage update
   stills/<id>.png            reference images Nano Banana 3 draws from the script and the agent accepts
-                             (boomer.drama.stills): prop-<prop>, plate-<location>, master-<location>,
+                             (boomer.drama.stills): prop-<prop>, diagram-<location>, diagram-<location>@<shot>
+                             (the staging after a shot's stage update), plate-<location>, master-<location>,
                              master-<location>@<shot>, key-<shot>, each with its .json record, .prompt.txt and .board.jpg
   clips/<shot>.mp4           Magi-2 clips at 1080p, 24 fps (+ <shot>.audio.wav, <shot>.sheet.jpg and <shot>.qa.json for
                              listening, <shot>.look.json and <shot>.look.jpg for looking, <shot>.src.json when cut out
