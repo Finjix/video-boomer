@@ -11,7 +11,8 @@
                             draw the reference images (Nano Banana 3): props, staging diagrams, plates, staging and
                             stage masters, keyframes,
                             each one image with a board and clues, once what it builds on is accepted; looked at and
-                            accepted (--ok), it is what the takes of its shots get; --edit changes one flaw and keeps the rest
+                            accepted (--ok), it is what the takes of its shots get; --edit changes flaws and keeps the rest,
+                            once per drawn image
   clips NAME... [--shots ID ...] [--force] [--solo] [--fresh] [--no-qa] [--workers N]
                             shoot by take, split and prepare each shot for listening and looking
   qa NAME... [--shots ID ...] [--force] [--workers N]   local audio, sheets, picture hints and subtitle timing drafts
@@ -268,8 +269,10 @@ def _stills(a, p: Project) -> None:
         print(f"{sid}: board {rec['board']}")
         print(f"  {stills.path(p, sid)}  {'；'.join(rec['hints']) or '没有自动提示'}" + ("（已认可）" if ready else ""))
         if not ready:
-            print(f"  看对照图和原图：能用就 stills {p.name} --ok {sid}；局部问题用 stills {p.name} --ids {sid} "
-                  f"--edit \"改什么\"；整体不对就改脚本里它来自的文字再生成，或加 --force 重新生成")
+            local = "这张已经改过，不能再改" if len(rec.get("edits", [])) >= stills.MAX_EDITS else \
+                f"局部问题用 stills {p.name} --ids {sid} --edit \"改什么\"，只能改一次，要改的一次写全"
+            print(f"  看对照图和原图：能用就 stills {p.name} --ok {sid}；{local}；"
+                  f"整体不对就改脚本里它来自的文字再生成，或加 --force 重新生成")
     for sid, why in waiting.items():
         print(f"{sid}: 还不能生成：{why}")
     if p.path("review", "stills.jpg").exists():
@@ -382,7 +385,7 @@ def main() -> None:
         add(name).add_argument("name")
     st = add("stills"); st.add_argument("name"); st.add_argument("--ids", nargs="+", help="only these images (prop-sled, plate-L1, master-L1, master-L1@S07, key-S01)")
     st.add_argument("--force", action="store_true", help="draw the image again even if it matches the script")
-    st.add_argument("--edit", metavar="TEXT_OR_FILE", help="change only this in the image named with --ids, keep the rest")
+    st.add_argument("--edit", metavar="TEXT_OR_FILE", help="change only this in the image named with --ids, keep the rest; once per drawn image")
     st.add_argument("--ok", nargs="+", metavar="ID", help="the image was looked at and is good enough for its takes")
     for name in ("check", "cover", "edl"):
         add(name).add_argument("names", nargs="+")

@@ -457,8 +457,24 @@ class StillsTest(unittest.TestCase):
         calls = self.api.submit_nano_banana.call_count
         self.generate(only=["key-D"])                       # the edited image is the script's: reused
         self.assertEqual(self.api.submit_nano_banana.call_count, calls)
-        self.edit("key-D", "背景里的人去掉")
+
+    def test_an_edited_image_is_not_edited_again(self):
+        jobs = itertools.count(1)
+        self.api.submit_nano_banana.side_effect = lambda *a, **k: {"generation_id": f"img{next(jobs)}"}
+        self.generate(only=["plate-M"])
+        self.edit("plate-M", "去掉车灯")
+        edited, calls = stills.path(self.p, "plate-M").read_bytes(), self.api.submit_nano_banana.call_count
+        self.assertRegex(str(self.edit("plate-M", "背景里的人去掉")["plate-M"]), "已经局部编辑过 1 次，未提交")
+        stills.pick(self.p, "plate-M", 2)                   # picking the edited version does not make it a fresh one
+        self.assertIn("未提交", str(self.edit("plate-M", "背景里的人去掉")["plate-M"]))
+        self.assertEqual(self.api.submit_nano_banana.call_count, calls)
+        self.assertEqual(stills.path(self.p, "plate-M").read_bytes(), edited)
+        self.assertEqual(self.p.state()["still-draws:plate-M"]["n"], 2)
+        stills.pick(self.p, "plate-M", 1)                   # the version before the edit takes one, nothing else given
+        self.assertEqual(self.edit("plate-M", "背景里的人去掉")["plate-M"]["edits"], ["背景里的人去掉"])
         self.assertEqual(len(self.api.submit_nano_banana.call_args.args[1]), 1)
+        self.generate(only=["plate-M"], force=True)         # and so does an image drawn from scratch
+        self.assertEqual(self.edit("plate-M", "去掉车灯")["plate-M"]["edits"], ["去掉车灯"])
 
     def test_edit_names_one_image(self):
         for args in (["--edit", "去掉车灯"], ["--ids", "a", "b", "--edit", "x"], ["--ids", "a", "--edit", "x", "--force"]):

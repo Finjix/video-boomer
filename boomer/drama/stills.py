@@ -17,8 +17,8 @@
 
 Each image is drawn once (one image per generation), then judged by the agent on its board (the image under its
 references, with clues from the faces against the character sheets and drawn text) and accepted (`stills NAME --ok
-ID`), edited (`--edit`: one flaw changed, the rest kept) or drawn again, MAX_REDRAWS times at most; then the best of
-its kept versions is picked (`pick NAME ID N`). An image that builds on another (a master on its plate, a keyframe on its master) waits until
+ID`), edited (`--edit`: flaws changed, the rest kept; an edited image is never edited again) or drawn again, MAX_REDRAWS
+times at most; then the best of its kept versions is picked (`pick NAME ID N`). An image that builds on another (a master on its plate, a keyframe on its master) waits until
 that one is accepted, and a take is shot only once every image it gets is accepted and still matches the script.
 The cover (a frame of the cut) is not generated.
 
@@ -39,6 +39,7 @@ from boomer.drama.project import Project, read, write
 MODEL = "nano-banana-3"            # in the fingerprint: another model never reuses an old image
 RESOLUTION = "2K"                  # about 2700x1500 at 16:9 (2720x1530 and 2752x1536 seen); the takes get a JPEG copy
 MAX_REDRAWS = 4                    # redraws and edits of one image, whatever its prompt: then the best version is picked
+MAX_EDITS = 1                      # edits on top of one drawn image: each redraws it all, harder and more plastic than before
 MAX_CAST = 4                       # character sheets per image: Nano Banana keeps at most 4 people consistent
 PHOTO = ("真实摄影的电影剧照，像用电影摄影机实拍的一帧：自然的皮肤质感和真实的材质细节，干净、不油腻，不过度锐化、不磨皮，"
          "没有塑料感、CG 感、噪点和脏污的色块。")
@@ -620,6 +621,10 @@ def generate_one(p: Project, s: dict, e: dict, force: bool = False, change: str 
         if n is None:
             raise ValueError(f"{e['id']}: 还没有图，没法局部编辑：先 stills {p.name} --ids {e['id']} 画一张")
         source = versions(p, e["id"])[n]        # the kept copy: the current image is replaced by the edit
+        if len(read(source.with_suffix(".json"), {}).get("edits", [])) >= MAX_EDITS:
+            raise ValueError(f"{e['id']} 这张图已经局部编辑过 {MAX_EDITS} 次，未提交：在改过的图上再改，质感会越来越油腻。"
+                             f"把要改的都写进脚本里它来自的文字，再用 stills {p.name} --ids {e['id']} --force 重画；"
+                             f"或用 pick {p.name} {e['id']} 换回没改过的一版，把要改的一次写全。")
         refs = [{"path": source, "part": render._content(source), "label": f"修改前 v{n}"}] \
             + [r for r in refs if any(name and name in change for name in r.get("names", []))]
         prompt = edit_prompt(e, change, refs)
@@ -659,7 +664,7 @@ def generate_one(p: Project, s: dict, e: dict, force: bool = False, change: str 
     image = _replace(staged, path(p, e["id"]))
     board = _replace(board, folder / f"{e['id']}.board.jpg")
     write(folder / f"{e['id']}.prompt.txt", prompt)
-    edits = [*rec.get("edits", []), change] if change else []
+    edits = [change] if change else []
     rec = {"fingerprint": fp, "edits": edits, "prompt": str(folder / f"{e['id']}.prompt.txt"), "refs": [str(r["path"]) for r in refs],
            "content": render._content(image), "hints": clues, "board": str(board), "ok": False}
     write(rec_path, rec)
